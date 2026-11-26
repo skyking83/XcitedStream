@@ -4,11 +4,13 @@
 # Zero sudo required — leaves SteamOS's read-only root filesystem untouched.
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/<OWNER>/XcitedStream/main/scripts/install-steamos.sh | bash
-#   curl -fsSL https://raw.githubusercontent.com/<OWNER>/XcitedStream/main/scripts/install-steamos.sh | bash -s -- --repo <OWNER>/XcitedStream
+#   curl -fsSL https://raw.githubusercontent.com/skyking83/XcitedStream/main/scripts/install-steamos.sh | bash
+#   # Private repo (pass a fine-grained PAT with Contents: Read):
+#   GITHUB_TOKEN=ghp_xxx bash -c 'curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" https://raw.githubusercontent.com/skyking83/XcitedStream/main/scripts/install-steamos.sh | bash'
 #
 # Options:
-#   --repo <owner/repo>         GitHub repository (or set XCITED_REPO env var)
+#   --repo <owner/repo>         GitHub repository (default: skyking83/XcitedStream or $XCITED_REPO)
+#   --token <pat>               GitHub token for private repos (or set GITHUB_TOKEN / XCITED_TOKEN)
 #   --version <tag>             Install a specific release tag (default: latest)
 #   --local <tar.gz|dir>        Install from a local tarball or extracted directory
 #   --install-dir <dir>         Target directory (default: ~/Applications/XcitedStream)
@@ -21,6 +23,7 @@ set -euo pipefail
 
 # Defaults
 REPO="${XCITED_REPO:-skyking83/XcitedStream}"
+TOKEN="${GITHUB_TOKEN:-${XCITED_TOKEN:-}}"
 VERSION="${XCITED_VERSION:-latest}"
 INSTALL_DIR="${XCITED_INSTALL_DIR:-$HOME/Applications/XcitedStream}"
 LOCAL_SOURCE=""
@@ -62,6 +65,7 @@ Usage:
 
 Options:
   --repo <owner/repo>         GitHub repository (default: $XCITED_REPO or skyking83/XcitedStream)
+  --token <pat>               GitHub token for private repos (or set GITHUB_TOKEN / XCITED_TOKEN)
   --version <tag>             Release tag to install, e.g. v1.0.0 (default: latest)
   --local <path>              Install from a local .tar.gz archive or unpacked directory
   --install-dir <dir>         Install location (default: ~/Applications/XcitedStream)
@@ -77,6 +81,9 @@ while [[ $# -gt 0 ]]; do
         --repo)
             [[ $# -ge 2 ]] || { err "--repo requires a value"; exit 1; }
             REPO="$2"; shift 2 ;;
+        --token)
+            [[ $# -ge 2 ]] || { err "--token requires a value"; exit 1; }
+            TOKEN="$2"; shift 2 ;;
         --version)
             [[ $# -ge 2 ]] || { err "--version requires a value"; exit 1; }
             VERSION="$2"; shift 2 ;;
@@ -235,13 +242,13 @@ write_desktop_entry() {
 Type=Application
 Name=XcitedStream
 GenericName=Xbox Remote Play Client
-Comment=Low-latency native Xbox Remote Play and xCloud streaming client
+Comment=Low-latency native Xbox Remote Play streaming client
 Exec="$INSTALL_DIR/XcitedStream.sh"
 Path=$INSTALL_DIR
 Icon=$icon_path
 Terminal=false
 Categories=Game;Network;
-Keywords=Xbox;RemotePlay;xCloud;Streaming;GamePass;
+Keywords=Xbox;RemotePlay;Streaming;
 StartupNotify=true
 EOF
     chmod +x "$DESKTOP_FILE"
@@ -291,17 +298,67 @@ else
         err "curl is required to download XcitedStream from GitHub Releases."
         exit 1
     fi
-    if [[ "$VERSION" == "latest" ]]; then
-        DOWNLOAD_URL="https://github.com/${REPO}/releases/latest/download/${ASSET_NAME}"
-    else
-        DOWNLOAD_URL="https://github.com/${REPO}/releases/download/${VERSION}/${ASSET_NAME}"
-    fi
     ARCHIVE_PATH="$TMP_DIR/$ASSET_NAME"
-    info "Downloading $ASSET_NAME from github.com/${REPO} (${VERSION})..."
-    if ! curl -fSL --retry 3 --retry-delay 2 --progress-bar "$DOWNLOAD_URL" -o "$ARCHIVE_PATH"; then
-        err "Download failed from: $DOWNLOAD_URL"
-        err "Verify the repository (--repo <owner/repo>) and that a release with $ASSET_NAME exists."
-        exit 1
+    if [[ -n "$TOKEN" ]]; then
+        if ! command -v python3 >/dev/null 2>&1; then
+            err "python3 is required to resolve private GitHub Release assets via API."
+            exit 1
+        fi
+        if [[ "$VERSION" == "latest" ]]; then
+            RELEASE_API_URL="https://api.github.com/repos/${REPO}/releases/latest"
+        else
+            RELEASE_API_URL="https://api.github.com/repos/${REPO}/releases/tags/${VERSION}"
+        fi
+        info "Querying GitHub Releases API for ${REPO} (${VERSION})..."
+        RELEASE_JSON="$TMP_DIR/release.json"
+        if ! curl -fsSL \
+            -H "Authorization: Bearer $TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "$RELEASE_API_URL" -o "$RELEASE_JSON"; then
+            err "GitHub API request failed for: $RELEASE_API_URL"
+            err "Verify your token has Contents: Read access to ${REPO} and that a release (${VERSION}) exists."
+            exit 1
+        fi
+        ASSET_API_URL="$(python3 - "$RELEASE_JSON" "$ASSET_NAME" <<'PYEOF'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    data = json.load(f)
+target = sys.argv[2]
+for asset in data.get("assets", []):
+    if asset.get("name") == target:
+        print(asset.get("url", ""))
+        sys.exit(0)
+sys.exit(1)
+PYEOF
+)" || ASSET_API_URL=""
+        if [[ -z "$ASSET_API_URL" ]]; then
+            err "Release asset '$ASSET_NAME' not found in ${REPO} (${VERSION})."
+            err "If you just tagged a release, wait for GitHub Actions to finish uploading the artifact."
+            exit 1
+        fi
+        info "Downloading $ASSET_NAME from private release (${REPO} ${VERSION})..."
+        if ! curl -fSL --retry 3 --retry-delay 2 --progress-bar \
+            -H "Authorization: Bearer $TOKEN" \
+            -H "Accept: application/octet-stream" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "$ASSET_API_URL" -o "$ARCHIVE_PATH"; then
+            err "Authenticated download failed for asset: $ASSET_NAME"
+            exit 1
+        fi
+    else
+        if [[ "$VERSION" == "latest" ]]; then
+            DOWNLOAD_URL="https://github.com/${REPO}/releases/latest/download/${ASSET_NAME}"
+        else
+            DOWNLOAD_URL="https://github.com/${REPO}/releases/download/${VERSION}/${ASSET_NAME}"
+        fi
+        info "Downloading $ASSET_NAME from github.com/${REPO} (${VERSION})..."
+        if ! curl -fSL --retry 3 --retry-delay 2 --progress-bar "$DOWNLOAD_URL" -o "$ARCHIVE_PATH"; then
+            err "Download failed from: $DOWNLOAD_URL"
+            err "Verify the repository (--repo <owner/repo>) and that a release with $ASSET_NAME exists."
+            err "If this is a private repository, pass --token <PAT> or set GITHUB_TOKEN."
+            exit 1
+        fi
     fi
     ok "Download complete."
     info "Extracting archive..."

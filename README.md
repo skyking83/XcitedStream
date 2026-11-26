@@ -21,7 +21,13 @@ A fast, portable, native C++20 **Xbox Remote Play** client for **Windows** and *
 Open **Konsole** in Steam Deck Desktop Mode (or SSH into your Deck) and run:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/<YOUR_GITHUB_USER>/XcitedStream/main/scripts/install-steamos.sh | bash -s -- --repo <YOUR_GITHUB_USER>/XcitedStream
+curl -fsSL https://raw.githubusercontent.com/skyking83/XcitedStream/main/scripts/install-steamos.sh | bash
+```
+
+*(If the repository is **private**, pass a GitHub fine-grained Personal Access Token with `Contents: Read`):*
+
+```bash
+GITHUB_TOKEN=ghp_YOUR_TOKEN bash -c 'curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" https://raw.githubusercontent.com/skyking83/XcitedStream/main/scripts/install-steamos.sh | bash'
 ```
 
 *(Or, if you copied `XcitedStream-linux-x86_64.tar.gz` over LAN to your Deck, run:)*
@@ -38,7 +44,7 @@ What the installer automatically does (no `sudo` required):
 
 Update or uninstall anytime using the same script:
 ```bash
-bash ~/Applications/XcitedStream/scripts/install-steamos.sh --update --repo <YOUR_GITHUB_USER>/XcitedStream
+bash ~/Applications/XcitedStream/scripts/install-steamos.sh --update
 bash ~/Applications/XcitedStream/scripts/install-steamos.sh --uninstall
 ```
 
@@ -65,7 +71,7 @@ bash ~/Applications/XcitedStream/scripts/install-steamos.sh --uninstall
 Push this repo to GitHub and tag a release (e.g. `v1.0.0`):
 
 ```bash
-git remote add origin https://github.com/<YOUR_GITHUB_USER>/XcitedStream.git
+git remote add origin https://github.com/skyking83/XcitedStream.git
 git push -u origin main
 git tag v1.0.0
 git push origin v1.0.0
