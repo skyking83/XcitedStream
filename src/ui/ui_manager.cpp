@@ -1186,6 +1186,8 @@ void UiManager::renderLauncher(AppConfig& config, UiViewState& viewState, const 
             ImGui::Spacing();
         }
 
+        renderUpdateBanner(viewState, callbacks);
+
         switch (activeNav_) {
             case 0: renderConsolesView(config, viewState, callbacks); break;
             case 1: renderSettingsView(config, viewState, callbacks); break;
@@ -1219,10 +1221,11 @@ void UiManager::renderSidebar(UiViewState& viewState, const UiCallbacks& callbac
         ImGui::TextColored(kColTextPrimary, "XcitedStream");
         ImGui::PopFont();
         ImGui::PushFont(fontSmall_);
+        const std::string verTag = AutoUpdater::currentCommit();
 #ifdef _WIN32
-        ImGui::TextColored(kColEmeraldHi, "Native D3D11 Client");
+        ImGui::TextColored(kColEmeraldHi, "D3D11 · v%s (%s)", AutoUpdater::currentVersion().c_str(), verTag.c_str());
 #else
-        ImGui::TextColored(kColEmeraldHi, "SteamOS Native Client");
+        ImGui::TextColored(kColEmeraldHi, "SteamOS · v%s (%s)", AutoUpdater::currentVersion().c_str(), verTag.c_str());
 #endif
         ImGui::PopFont();
         ImGui::EndGroup();
@@ -1811,7 +1814,7 @@ void UiManager::renderSettingsView(AppConfig& config, UiViewState& viewState, co
             case 0: renderVideoSettingsCards(config, false, changed); break;
             case 1: renderAudioSettingsCards(config, false, changed); break;
             case 2: renderInputSettingsCards(config, false, changed); break;
-            case 3: renderCaptureAppSettingsCards(config, false, changed); break;
+            case 3: renderCaptureAppSettingsCards(config, viewState, callbacks, false, changed); break;
         }
     }
     ImGui::EndChild();
@@ -2217,7 +2220,88 @@ void UiManager::renderInputSettingsCards(AppConfig& config, bool compact, bool& 
     ImGui::PopStyleColor();
 }
 
-void UiManager::renderCaptureAppSettingsCards(AppConfig& config, bool compact, bool& changed) {
+void UiManager::renderUpdateBanner(UiViewState& viewState, const UiCallbacks& callbacks) {
+    const UpdateStatus& st = viewState.updateStatus;
+    if (st.dismissed) return;
+    if (st.phase != UpdatePhase::Available &&
+        st.phase != UpdatePhase::Downloading &&
+        st.phase != UpdatePhase::Verifying &&
+        st.phase != UpdatePhase::Applying &&
+        st.phase != UpdatePhase::ReadyToRestart) {
+        return;
+    }
+
+    const bool isBusy = (st.phase == UpdatePhase::Downloading ||
+                         st.phase == UpdatePhase::Verifying ||
+                         st.phase == UpdatePhase::Applying);
+
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.06f, 0.16f, 0.12f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.133f, 0.820f, 0.392f, 0.45f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16.0f, 12.0f));
+    ImGui::BeginChild("##UpdateBanner", ImVec2(0.0f, isBusy ? 68.0f : 56.0f),
+                      ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
+    {
+        const float winW = ImGui::GetWindowWidth();
+        ImGui::PushFont(fontSemibold_);
+        if (st.phase == UpdatePhase::Available) {
+            ImGui::TextColored(kColEmeraldHi, "Update Available (%s)", st.available.shortCommit.c_str());
+            ImGui::SameLine(0.0f, 10.0f);
+            ImGui::PushFont(fontSmall_);
+            ImGui::TextColored(kColTextMuted, "New build pushed to GitHub.");
+            ImGui::PopFont();
+        } else if (st.phase == UpdatePhase::ReadyToRestart) {
+            ImGui::TextColored(kColEmeraldHi, "Update %s Verified & Ready", st.available.shortCommit.c_str());
+        } else {
+            ImGui::TextColored(kColEmeraldHi, "%s", st.statusText.empty() ? "Updating XcitedStream..." : st.statusText.c_str());
+        }
+        ImGui::PopFont();
+
+        if (isBusy) {
+            const float frac = (st.totalBytes > 0)
+                                   ? std::clamp(static_cast<float>(st.downloadedBytes) / static_cast<float>(st.totalBytes), 0.0f, 1.0f)
+                                   : 0.0f;
+            const float barW = std::max(120.0f, winW - 150.0f);
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            const ImVec2 p = ImGui::GetCursorScreenPos();
+            const float barH = 8.0f;
+            dl->AddRectFilled(p, ImVec2(p.x + barW, p.y + barH), toU32(kColSurface), 4.0f);
+            if (frac > 0.0f) {
+                dl->AddRectFilled(p, ImVec2(p.x + barW * frac, p.y + barH), toU32(kColEmeraldHi), 4.0f);
+            } else {
+                const float pulseX = static_cast<float>(std::fmod(monotonicNowSec() * 0.65, 1.0));
+                const float segW = barW * 0.25f;
+                const float x0 = p.x + pulseX * (barW - segW);
+                dl->AddRectFilled(ImVec2(x0, p.y), ImVec2(x0 + segW, p.y + barH), toU32(kColEmeraldHi), 4.0f);
+            }
+            ImGui::Dummy(ImVec2(barW, barH));
+
+            if (st.phase == UpdatePhase::Downloading) {
+                ImGui::SameLine(winW - 114.0f);
+                ImGui::SetCursorPosY(16.0f);
+                if (fluentSecondaryButton("Cancel", ImVec2(96.0f, 32.0f), true)) {
+                    if (callbacks.onCancelUpdate) callbacks.onCancelUpdate();
+                }
+            }
+        } else {
+            ImGui::SameLine(winW - 266.0f);
+            ImGui::SetCursorPosY(11.0f);
+            if (fluentPrimaryButton(st.phase == UpdatePhase::ReadyToRestart ? "Restart Now" : "Update & Restart",
+                                    ImVec2(158.0f, 32.0f), false)) {
+                if (callbacks.onInstallUpdate) callbacks.onInstallUpdate();
+            }
+            ImGui::SameLine(0.0f, 8.0f);
+            if (fluentSecondaryButton("Later", ImVec2(82.0f, 32.0f), false)) {
+                viewState.updateStatus.dismissed = true;
+            }
+        }
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor(2);
+    ImGui::Spacing();
+}
+
+void UiManager::renderCaptureAppSettingsCards(AppConfig& config, UiViewState& viewState, const UiCallbacks& callbacks, bool compact, bool& changed) {
     auto toggleRow = [&](const char* id, const char* title, const char* desc, bool* val) {
         const float startY = ImGui::GetCursorPosY();
         ImGui::BeginGroup();
@@ -2301,6 +2385,98 @@ void UiManager::renderCaptureAppSettingsCards(AppConfig& config, bool compact, b
         ImGui::TextColored(kColTextMuted, "Keyboard: F8 Overlay · F9 HUD · F10 Record · F11 Fullscreen · F12 Capture · Home Guide · F6 End");
         ImGui::TextColored(kColTextMuted, "Steam Deck Chords: View+Menu Overlay · View+LB Guide · View+RB Perf HUD · View+Y Capture");
         ImGui::PopFont();
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor();
+    ImGui::Spacing();
+
+    // Card 3: Automatic GitHub Updates
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, kColCard);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20.0f, 16.0f));
+    ImGui::BeginChild("##card_updates", ImVec2(0.0f, 0.0f),
+                      ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding);
+    {
+        ImGui::PushFont(fontSemibold_);
+        ImGui::TextColored(kColEmeraldHi, "Automatic Updates (GitHub)");
+        ImGui::PopFont();
+
+        ImGui::SameLine(0.0f, 12.0f);
+        char verPill[64]{};
+        std::snprintf(verPill, sizeof(verPill), "v%s · %s",
+                      AutoUpdater::currentVersion().c_str(), AutoUpdater::currentCommit().c_str());
+        ImGui::PushFont(fontSmall_);
+        drawPillBadge(verPill, kColSurface, kColInfo, &kColBorder);
+        ImGui::PopFont();
+        drawHairlineDivider();
+
+        toggleRow("##upd_auto_chk", "Auto-Check on Startup & Every 15 Min",
+                  "Checks GitHub Releases automatically whenever a new build is pushed.",
+                  &config.updates.autoCheck);
+        drawHairlineDivider();
+        toggleRow("##upd_auto_inst", "Auto-Install & Restart When Idle",
+                  "Downloads, SHA-256 verifies, and restarts automatically when not streaming.",
+                  &config.updates.autoInstall);
+        drawHairlineDivider();
+
+        const UpdateStatus& st = viewState.updateStatus;
+        const bool isBusy = (st.phase == UpdatePhase::Checking ||
+                             st.phase == UpdatePhase::Downloading ||
+                             st.phase == UpdatePhase::Verifying ||
+                             st.phase == UpdatePhase::Applying);
+
+        if (fluentSecondaryButton(isBusy ? "Checking..." : "Check for Updates", ImVec2(172.0f, 34.0f))) {
+            if (!isBusy && callbacks.onCheckUpdates) {
+                callbacks.onCheckUpdates();
+            }
+        }
+        if (st.phase == UpdatePhase::Available || st.phase == UpdatePhase::ReadyToRestart) {
+            ImGui::SameLine(0.0f, 10.0f);
+            if (fluentPrimaryButton("Update & Restart", ImVec2(164.0f, 34.0f), false)) {
+                if (callbacks.onInstallUpdate) callbacks.onInstallUpdate();
+            }
+        }
+
+        ImGui::SameLine(0.0f, 12.0f);
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 7.0f);
+        ImGui::PushFont(fontSmall_);
+        if (st.phase == UpdatePhase::Error && !st.errorText.empty()) {
+            ImGui::TextColored(kColWarn, "%s", st.errorText.c_str());
+        } else if (!st.statusText.empty()) {
+            ImGui::TextColored(st.phase == UpdatePhase::UpToDate ? kColEmeraldHi : kColTextMuted, "%s", st.statusText.c_str());
+        } else {
+            ImGui::TextColored(kColTextMuted, "Repo: %s", config.updates.repo.c_str());
+        }
+        ImGui::PopFont();
+
+        drawHairlineDivider();
+        ImGui::PushFont(fontSmall_);
+        ImGui::TextColored(kColTextMuted, "Private Repository Token (optional — stored encrypted in vault)");
+        if (viewState.hasStoredUpdateToken) {
+            ImGui::SameLine(0.0f, 10.0f);
+            drawPillBadge("Token Saved", kColEmeraldTint, kColEmeraldHi, &kColEmerald);
+        }
+        ImGui::PopFont();
+
+        static char sTokenBuf[256] = {};
+        ImGui::SetNextItemWidth(std::min(340.0f, ImGui::GetContentRegionAvail().x - 210.0f));
+        ImGui::InputTextWithHint("##gh_pat", "ghp_... (only needed if repo is private)",
+                                 sTokenBuf, sizeof(sTokenBuf), ImGuiInputTextFlags_Password);
+        ImGui::SameLine(0.0f, 8.0f);
+        if (fluentSecondaryButton("Save Token", ImVec2(104.0f, 32.0f))) {
+            if (callbacks.onSaveUpdateToken && sTokenBuf[0] != '\0') {
+                callbacks.onSaveUpdateToken(std::string(sTokenBuf));
+                std::memset(sTokenBuf, 0, sizeof(sTokenBuf));
+            }
+        }
+        if (viewState.hasStoredUpdateToken) {
+            ImGui::SameLine(0.0f, 8.0f);
+            if (fluentSecondaryButton("Clear", ImVec2(72.0f, 32.0f), true)) {
+                if (callbacks.onSaveUpdateToken) {
+                    callbacks.onSaveUpdateToken(std::string());
+                }
+            }
+        }
     }
     ImGui::EndChild();
     ImGui::PopStyleVar();

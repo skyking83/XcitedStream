@@ -2,6 +2,7 @@
 
 #include "core/types.h"
 #include "core/auto_tuner.h"
+#include "core/auto_updater.h"
 #include "auth/xbox_auth.h"
 #include "ui/qr_code.h"
 
@@ -38,6 +39,10 @@ struct UiCallbacks {
     std::function<void()> onToggleFullscreen;
     std::function<void(bool autoApply)> onRunAutoTune;
     std::function<void()> onApplyAutoTune;
+    std::function<void()> onCheckUpdates;
+    std::function<void()> onInstallUpdate;
+    std::function<void()> onCancelUpdate;
+    std::function<void(const std::string&)> onSaveUpdateToken;
 };
 
 struct UiViewState {
@@ -66,6 +71,9 @@ struct UiViewState {
     bool autoTuneRunning = false;
     bool showAutoTuneCard = false;
     AutoTuneReport autoTuneReport;
+
+    UpdateStatus updateStatus;
+    bool hasStoredUpdateToken = false;
 };
 
 class UiManager {
@@ -112,7 +120,8 @@ private:
     void renderVideoSettingsCards(AppConfig& config, bool compact, bool& changed);
     void renderAudioSettingsCards(AppConfig& config, bool compact, bool& changed);
     void renderInputSettingsCards(AppConfig& config, bool compact, bool& changed);
-    void renderCaptureAppSettingsCards(AppConfig& config, bool compact, bool& changed);
+    void renderCaptureAppSettingsCards(AppConfig& config, UiViewState& viewState, const UiCallbacks& callbacks, bool compact, bool& changed);
+    void renderUpdateBanner(UiViewState& viewState, const UiCallbacks& callbacks);
 
     void renderPerfHud(const AppConfig& config, const UiViewState& viewState);
     void renderInStreamDrawer(AppConfig& config, UiViewState& viewState, const UiCallbacks& callbacks);

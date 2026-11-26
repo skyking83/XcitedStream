@@ -1,6 +1,34 @@
 cmake_minimum_required(VERSION 3.24)
 project(XcitedStream VERSION 1.0.0 LANGUAGES C CXX)
 
+# Embed build version & Git commit SHA for automatic GitHub update detection
+set(XCITED_GIT_SHA "" CACHE STRING "Git commit SHA embedded into binary for auto-updates")
+if(NOT XCITED_GIT_SHA)
+    find_package(Git QUIET)
+    if(GIT_FOUND)
+        execute_process(
+            COMMAND "${GIT_EXECUTABLE}" rev-parse --short=7 HEAD
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            OUTPUT_VARIABLE XCITED_GIT_SHA_DETECTED
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET
+        )
+        if(XCITED_GIT_SHA_DETECTED)
+            set(XCITED_GIT_SHA "${XCITED_GIT_SHA_DETECTED}")
+        endif()
+    endif()
+endif()
+if(NOT XCITED_GIT_SHA)
+    set(XCITED_GIT_SHA "dev")
+endif()
+set(XCITED_UPDATE_REPO "skyking83/XcitedStream" CACHE STRING "Default GitHub owner/repo for auto-updates")
+
+add_compile_definitions(
+    XCITED_APP_VERSION="${PROJECT_VERSION}"
+    XCITED_GIT_SHA="${XCITED_GIT_SHA}"
+    XCITED_UPDATE_REPO="${XCITED_UPDATE_REPO}"
+)
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -164,6 +192,7 @@ set(XCITED_COMMON_SOURCES
     src/core/config.cpp
     src/core/http_client.cpp
     src/core/auto_tuner.cpp
+    src/core/auto_updater.cpp
     src/auth/dpapi_vault.cpp
     src/auth/xbox_auth.cpp
     src/protocol/gssv_client.cpp

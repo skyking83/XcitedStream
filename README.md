@@ -13,6 +13,9 @@ A fast, portable, native C++20 **Xbox Remote Play** client for **Windows** and *
   - Live hardware & network probes automatically detect **Steam Deck OLED (90 Hz)** vs **LCD (60 Hz)**, **Handheld (1280×800)** vs **Docked External Monitor**, **Wired Ethernet** vs **Wi-Fi**, **VA-API / NVDEC**, **VRR**, and Xbox GSSV RTT/jitter — configuring optimal settings in one click.
 - **Game Mode First Experience**:
   - Full Gamepad UI navigation (`D-pad` / stick / `A` / `B`), **scannable QR code on the Sign-In screen** for 5-second phone auth, animated `F8` / `View+Menu` glass overlay, and `F9` / `View+RB` Perf Pill HUD with live bitrate sparkline.
+- **Automatic GitHub Self-Updates (Windows & Steam Deck)**:
+  - Every push to `main` builds, tests, and publishes a rolling `latest` GitHub Release with `update-manifest.json` and SHA-256 checksums.
+  - Both Windows and SteamOS clients check automatically on launch & every 15 minutes when idle, verify SHA-256 via MbedTLS, atomically replace the binary (preserving `data/` and `captures/`), and relaunch seamlessly (using in-place `execv` on Steam Deck Game Mode so Gamescope never drops you back to the Library). Never interrupts an active stream.
 
 ---
 

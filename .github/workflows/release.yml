@@ -57,7 +57,7 @@ jobs:
 
       - name: Configure Linux Release (Ninja)
         run: |
-          cmake -S . -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          cmake -S . -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DXCITED_GIT_SHA=${GITHUB_SHA::7} -DXCITED_UPDATE_REPO=${{ github.repository }}
 
       - name: Build XcitedStream & Tests
         run: |
@@ -98,7 +98,7 @@ jobs:
       - name: Configure Windows Release (Ninja + /MT)
         shell: cmd
         run: |
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DXCITED_GIT_SHA=%GITHUB_SHA:~0,7% -DXCITED_UPDATE_REPO=${{ github.repository }}
 
       - name: Build XcitedStream & Tests
         shell: cmd
@@ -128,10 +128,16 @@ jobs:
     name: Publish GitHub Release
     needs: [build-linux-steamos, build-windows]
     if: >-
+      github.ref == 'refs/heads/main' ||
       startsWith(github.ref, 'refs/tags/v') ||
       (github.event_name == 'workflow_dispatch' && inputs.create_release == true)
     runs-on: ubuntu-22.04
     steps:
+      - name: Checkout repository (for rolling tag update)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
       - name: Download Linux / SteamOS artifact
         uses: actions/download-artifact@v4
         with:
@@ -144,30 +150,68 @@ jobs:
           name: XcitedStream-windows-x64
           path: release-assets
 
-      - name: Generate SHA256 checksums
-        run: |
-          cd release-assets
-          sha256sum XcitedStream-linux-x86_64.tar.gz XcitedStream-windows-x64.exe > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-
       - name: Resolve release tag
         id: tag
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             echo "name=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+            echo "rolling=false" >> "$GITHUB_OUTPUT"
           elif [[ -n "${{ inputs.release_tag }}" ]]; then
             echo "name=${{ inputs.release_tag }}" >> "$GITHUB_OUTPUT"
+            echo "rolling=false" >> "$GITHUB_OUTPUT"
           else
-            echo "name=v0.0.0-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+            echo "name=latest" >> "$GITHUB_OUTPUT"
+            echo "rolling=true" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Move rolling 'latest' tag to current main commit
+        if: steps.tag.outputs.rolling == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f latest "${GITHUB_SHA}"
+          git push -f origin refs/tags/latest
+
+      - name: Generate SHA256 checksums & update-manifest.json
+        run: |
+          cd release-assets
+          sha256sum XcitedStream-linux-x86_64.tar.gz XcitedStream-windows-x64.exe > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+          LINUX_SHA="$(sha256sum XcitedStream-linux-x86_64.tar.gz | awk '{print $1}')"
+          WIN_SHA="$(sha256sum XcitedStream-windows-x64.exe | awk '{print $1}')"
+          PUBLISHED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          APP_VER="$(grep -oP 'project\(XcitedStream VERSION \K[0-9.]+' ../CMakeLists.txt || echo '1.0.0')"
+
+          python3 - "$APP_VER" "${{ steps.tag.outputs.name }}" "${GITHUB_SHA}" "${GITHUB_SHA::7}" "$PUBLISHED_AT" "$WIN_SHA" "$LINUX_SHA" <<'PYEOF'
+          import json, sys
+          manifest = {
+              "version": sys.argv[1],
+              "tag": sys.argv[2],
+              "commit": sys.argv[3],
+              "shortCommit": sys.argv[4],
+              "publishedAt": sys.argv[5],
+              "windowsAsset": "XcitedStream-windows-x64.exe",
+              "windowsSha256": sys.argv[6],
+              "linuxAsset": "XcitedStream-linux-x86_64.tar.gz",
+              "linuxSha256": sys.argv[7],
+          }
+          with open("update-manifest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+              f.write("\n")
+          PYEOF
+          cat update-manifest.json
 
       - name: Create / Update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.tag.outputs.name }}
-          name: XcitedStream ${{ steps.tag.outputs.name }}
-          generate_release_notes: true
+          name: XcitedStream ${{ steps.tag.outputs.name }} (${{ github.sha }})
+          make_latest: true
+          generate_release_notes: ${{ steps.tag.outputs.rolling == 'false' }}
           body: |
+            Automated build for commit `${{ github.sha }}`.
+
             ## Downloads
             - **SteamOS / Steam Deck / Linux (x86_64):** `XcitedStream-linux-x86_64.tar.gz`
             - **Windows 10/11 (x64 standalone `/MT`):** `XcitedStream-windows-x64.exe`
@@ -180,3 +224,4 @@ jobs:
             release-assets/XcitedStream-linux-x86_64.tar.gz
             release-assets/XcitedStream-windows-x64.exe
             release-assets/SHA256SUMS.txt
+            release-assets/update-manifest.json

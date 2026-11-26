@@ -2,6 +2,7 @@
 #include "core/logger.h"
 #include "core/config.h"
 #include "core/auto_tuner.h"
+#include "core/auto_updater.h"
 #include "auth/xbox_auth.h"
 #include "protocol/gssv_client.h"
 #include "webrtc/stream_session.h"
@@ -130,10 +131,22 @@ struct LinuxAppContext {
     bool pendingAutoTuneAutoApply = false;
     AutoTuneReport pendingAutoTune;
 
+    bool hasPendingUpdateStatus = false;
+    UpdateStatus pendingUpdateStatus;
+
     std::vector<HotkeyAction> pendingHotkeys;
 
     bool triggerAutoRefreshAfterAuth = false;
     bool cliAutoConnectPending = false;
+
+    // Auto-updater state
+    std::atomic<bool> updateWorkerRunning{false};
+    std::atomic<bool> updateCancelRequested{false};
+    std::atomic<bool> restartAfterShutdown{false};
+    std::atomic<bool> sessionActiveForUpdater{false};
+    std::string stagedUpdatePath;
+    UpdateInfo stagedUpdateInfo;
+    double nextPeriodicUpdateCheckSec = 0.0;
 
     // Decode stats updated from videoDecodeThread
     std::mutex decodeStatsMutex;
@@ -151,6 +164,7 @@ struct LinuxAppContext {
     std::thread authThread;
     std::thread consolesThread;
     std::thread autoTuneThread;
+    std::thread updateThread;
 
     // Dedicated video decode queue & thread (bounded 3-frame drop-oldest, decoupled from WebRTC receive thread)
     std::mutex videoQueueMutex;
@@ -554,6 +568,204 @@ struct LinuxAppContext {
         });
     }
 
+    void postUpdateStatus(const UpdateStatus& st) {
+        std::lock_guard<std::mutex> lock(asyncMutex);
+        pendingUpdateStatus = st;
+        hasPendingUpdateStatus = true;
+    }
+
+    void runDownloadAndApplyOnWorker(const UpdateInfo& info, const std::string& token, bool allowImmediateRestart) {
+        UpdateStatus st;
+        st.available = info;
+        st.phase = UpdatePhase::Downloading;
+        st.totalBytes = info.assetSizeBytes;
+        st.statusText = "Downloading update (" + info.shortCommit + ")...";
+        postUpdateStatus(st);
+
+        std::string stagedPath;
+        std::string err;
+        bool cancelled = false;
+        double lastUiPost = 0.0;
+
+        const bool ok = AutoUpdater::downloadAndStage(
+            info, token, stagedPath, err, cancelled,
+            [this, &st, &lastUiPost](uint64_t dl, uint64_t tot) -> bool {
+                if (shuttingDown.load() || updateCancelRequested.load()) return false;
+                const double now = monotonicNowSec();
+                if (now - lastUiPost >= 0.12 || (tot > 0 && dl >= tot)) {
+                    lastUiPost = now;
+                    st.downloadedBytes = dl;
+                    st.totalBytes = tot > 0 ? tot : st.available.assetSizeBytes;
+                    if (st.totalBytes > 0) {
+                        const int pct = static_cast<int>((st.downloadedBytes * 100ull) / st.totalBytes);
+                        st.statusText = "Downloading update (" + st.available.shortCommit + ")... " + std::to_string(pct) + "%";
+                    }
+                    postUpdateStatus(st);
+                }
+                return true;
+            });
+
+        if (cancelled || shuttingDown.load()) {
+            st.phase = UpdatePhase::Available;
+            st.statusText = "Update download cancelled.";
+            postUpdateStatus(st);
+            return;
+        }
+        if (!ok) {
+            LOG_WARN("Updater", err);
+            st.phase = UpdatePhase::Error;
+            st.errorText = err;
+            postUpdateStatus(st);
+            return;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(asyncMutex);
+            stagedUpdatePath = stagedPath;
+            stagedUpdateInfo = info;
+        }
+
+        // Never interrupt an active Xbox stream — hold ready until user finishes or clicks Restart Now
+        if (!allowImmediateRestart || sessionActiveForUpdater.load()) {
+            st.phase = UpdatePhase::ReadyToRestart;
+            st.statusText = "Update " + info.shortCommit + " verified & ready.";
+            postUpdateStatus(st);
+            postToast("XcitedStream update (" + info.shortCommit + ") ready to restart.");
+            return;
+        }
+
+        st.phase = UpdatePhase::Applying;
+        st.statusText = "Installing update (" + info.shortCommit + ") and restarting...";
+        postUpdateStatus(st);
+
+        if (!AutoUpdater::applyStagedUpdate(stagedPath, info, err)) {
+            LOG_ERROR("Updater", err);
+            st.phase = UpdatePhase::Error;
+            st.errorText = err;
+            postUpdateStatus(st);
+            return;
+        }
+
+        restartAfterShutdown.store(true);
+    }
+
+    void startUpdateCheckAsync(bool allowAutoInstall, bool manualTrigger, int initialDelayMs = 0) {
+        if (updateWorkerRunning.exchange(true)) {
+            return;
+        }
+        if (updateThread.joinable()) {
+            updateThread.join();
+        }
+        updateCancelRequested.store(false);
+
+        const std::string repo = config.updates.repo.empty() ? AutoUpdater::defaultRepo() : config.updates.repo;
+        const bool autoInstall = allowAutoInstall && config.updates.autoInstall;
+
+        UpdateStatus checking;
+        checking.phase = UpdatePhase::Checking;
+        checking.statusText = "Checking GitHub for updates...";
+        postUpdateStatus(checking);
+
+        updateThread = std::thread([this, repo, autoInstall, manualTrigger, initialDelayMs]() {
+            for (int waited = 0; waited < initialDelayMs && !shuttingDown.load(); waited += 100) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            if (shuttingDown.load()) {
+                updateWorkerRunning.store(false);
+                return;
+            }
+
+            const std::string token = AutoUpdater::resolveEffectiveToken();
+            const UpdateCheckResult res = AutoUpdater::checkForUpdates(repo, token);
+            if (shuttingDown.load()) {
+                updateWorkerRunning.store(false);
+                return;
+            }
+
+            if (!res.ok) {
+                LOG_WARN("Updater", "Update check failed: " + res.error);
+                UpdateStatus st;
+                st.phase = manualTrigger ? UpdatePhase::Error : UpdatePhase::Idle;
+                st.errorText = res.error;
+                postUpdateStatus(st);
+                updateWorkerRunning.store(false);
+                return;
+            }
+
+            if (!res.updateAvailable) {
+                UpdateStatus st;
+                st.phase = UpdatePhase::UpToDate;
+                st.available = res.info;
+                st.statusText = "Up to date (v" + AutoUpdater::currentVersion() + " · " + AutoUpdater::currentCommit() + ")";
+                postUpdateStatus(st);
+                if (manualTrigger) {
+                    postToast("XcitedStream is up to date (" + AutoUpdater::currentCommit() + ").");
+                }
+                updateWorkerRunning.store(false);
+                return;
+            }
+
+            LOG_INFO("Updater", "New GitHub build detected: " + res.info.shortCommit +
+                                    " (current: " + AutoUpdater::currentCommit() + ")");
+
+            if (autoInstall && !sessionActiveForUpdater.load()) {
+                runDownloadAndApplyOnWorker(res.info, token, true);
+            } else {
+                UpdateStatus st;
+                st.phase = UpdatePhase::Available;
+                st.available = res.info;
+                st.statusText = "Update available (" + res.info.shortCommit + ")";
+                postUpdateStatus(st);
+                postToast("New XcitedStream build (" + res.info.shortCommit + ") available!");
+            }
+            updateWorkerRunning.store(false);
+        });
+    }
+
+    void startUpdateInstallAsync() {
+        if (updateWorkerRunning.exchange(true)) {
+            return;
+        }
+        if (updateThread.joinable()) {
+            updateThread.join();
+        }
+        updateCancelRequested.store(false);
+
+        const UpdateInfo info = viewState.updateStatus.available;
+        std::string preStagedPath;
+        {
+            std::lock_guard<std::mutex> lock(asyncMutex);
+            if (!stagedUpdatePath.empty() && stagedUpdateInfo.shortCommit == info.shortCommit &&
+                std::filesystem::exists(stagedUpdatePath)) {
+                preStagedPath = stagedUpdatePath;
+            }
+        }
+
+        updateThread = std::thread([this, info, preStagedPath]() {
+            if (!preStagedPath.empty()) {
+                UpdateStatus st;
+                st.available = info;
+                st.phase = UpdatePhase::Applying;
+                st.statusText = "Installing update (" + info.shortCommit + ") and restarting...";
+                postUpdateStatus(st);
+
+                std::string err;
+                if (AutoUpdater::applyStagedUpdate(preStagedPath, info, err)) {
+                    restartAfterShutdown.store(true);
+                } else {
+                    LOG_ERROR("Updater", err);
+                    st.phase = UpdatePhase::Error;
+                    st.errorText = err;
+                    postUpdateStatus(st);
+                }
+            } else {
+                const std::string token = AutoUpdater::resolveEffectiveToken();
+                runDownloadAndApplyOnWorker(info, token, true);
+            }
+            updateWorkerRunning.store(false);
+        });
+    }
+
     void connectConsole(const ConsoleInfo& c) {
         if (!auth) {
             return;
@@ -609,6 +821,14 @@ struct LinuxAppContext {
                 doApplyAutoTune = pendingAutoTuneAutoApply;
                 hasPendingAutoTune = false;
             }
+            if (hasPendingUpdateStatus) {
+                const bool wasDismissed = viewState.updateStatus.dismissed &&
+                                          viewState.updateStatus.available.shortCommit == pendingUpdateStatus.available.shortCommit &&
+                                          pendingUpdateStatus.phase == UpdatePhase::Available;
+                viewState.updateStatus = std::move(pendingUpdateStatus);
+                viewState.updateStatus.dismissed = wasDismissed;
+                hasPendingUpdateStatus = false;
+            }
             if (triggerAutoRefreshAfterAuth) {
                 triggerAutoRefreshAfterAuth = false;
                 doRefreshAfterAuth = true;
@@ -616,6 +836,13 @@ struct LinuxAppContext {
             if (!pendingHotkeys.empty()) {
                 actionsToRun.swap(pendingHotkeys);
             }
+        }
+
+        const bool sessionBusy = (viewState.sessionState != SessionState::Disconnected &&
+                                  viewState.sessionState != SessionState::Error);
+        sessionActiveForUpdater.store(sessionBusy);
+        if (restartAfterShutdown.load() && !sessionBusy) {
+            running = false;
         }
 
         for (HotkeyAction act : actionsToRun) {
@@ -689,7 +916,8 @@ int main(int argc, char** argv) {
     std::error_code ec;
     std::filesystem::create_directories(appDir, ec);
     Logger::instance().init(appDir + "/xcitedstream.log");
-    LOG_INFO("App", "XcitedStream Linux/SteamOS starting up...");
+    LOG_INFO("App", "XcitedStream Linux/SteamOS v" + AutoUpdater::currentVersion() + " (" + AutoUpdater::currentCommit() + ") starting up...");
+    AutoUpdater::cleanupPreviousUpdate();
 
     auto app = std::make_unique<LinuxAppContext>();
     app->config = ConfigManager::load();
@@ -856,9 +1084,35 @@ int main(int argc, char** argv) {
     app->callbacks.onApplyAutoTune = [ctx = app.get()]() {
         ctx->applyAutoTuneReport();
     };
+    app->callbacks.onCheckUpdates = [ctx = app.get()]() {
+        ctx->viewState.updateStatus.dismissed = false;
+        ctx->startUpdateCheckAsync(false, true, 0);
+    };
+    app->callbacks.onInstallUpdate = [ctx = app.get()]() {
+        ctx->startUpdateInstallAsync();
+    };
+    app->callbacks.onCancelUpdate = [ctx = app.get()]() {
+        ctx->updateCancelRequested.store(true);
+    };
+    app->callbacks.onSaveUpdateToken = [ctx = app.get()](const std::string& tok) {
+        if (AutoUpdater::saveStoredToken(tok)) {
+            ctx->viewState.hasStoredUpdateToken = !AutoUpdater::resolveEffectiveToken().empty();
+            ctx->showToastOnUiThread(tok.empty() ? "GitHub token cleared" : "GitHub token saved (encrypted)");
+        } else {
+            ctx->showToastOnUiThread("Failed saving GitHub token");
+        }
+    };
+
+    app->viewState.hasStoredUpdateToken = !AutoUpdater::resolveEffectiveToken().empty();
 
     // Attempt silent sign-in on background thread
     app->startSilentSignInAsync();
+
+    // Automatic GitHub update check on startup & every 15 minutes while idle
+    app->nextPeriodicUpdateCheckSec = monotonicNowSec() + 900.0;
+    if (app->config.updates.autoCheck) {
+        app->startUpdateCheckAsync(true, false, 1500);
+    }
 
     // Event-driven low-latency SDL2 / OpenGL 3.3 / ImGui render loop
     auto fpsWindowStart = std::chrono::steady_clock::now();
@@ -929,8 +1183,16 @@ int main(int argc, char** argv) {
         }
 
         app->drainAsyncUpdates();
+        if (!app->running || g_signalStopRequested.load()) {
+            break;
+        }
 
         const bool isStreaming = (app->viewState.sessionState == SessionState::Streaming);
+        if (!isStreaming && app->config.updates.autoCheck && !app->updateWorkerRunning.load() &&
+            monotonicNowSec() >= app->nextPeriodicUpdateCheckSec) {
+            app->nextPeriodicUpdateCheckSec = monotonicNowSec() + 900.0;
+            app->startUpdateCheckAsync(true, false, 0);
+        }
         app->input.setStreamingActive(isStreaming, app->viewState.showInStreamDrawer);
 
         // Keep gamepad count & chords responsive on launcher screen too
@@ -990,7 +1252,9 @@ int main(int argc, char** argv) {
 
     // Clean shutdown
     LOG_INFO("App", "XcitedStream Linux/SteamOS shutting down...");
+    const bool relaunchUpdated = app->restartAfterShutdown.load();
     app->shuttingDown.store(true);
+    app->updateCancelRequested.store(true);
     app->session.disconnect();
     app->stopVideoDecodeThread();
     app->stopStreamMedia();
@@ -998,6 +1262,7 @@ int main(int argc, char** argv) {
     if (app->authThread.joinable()) app->authThread.join();
     if (app->consolesThread.joinable()) app->consolesThread.join();
     if (app->autoTuneThread.joinable()) app->autoTuneThread.join();
+    if (app->updateThread.joinable()) app->updateThread.join();
 
     ConfigManager::save(app->config);
     app->input.shutdown();
@@ -1007,5 +1272,9 @@ int main(int argc, char** argv) {
     app.reset();
 
     SDL_Quit();
+
+    if (relaunchUpdated) {
+        AutoUpdater::relaunchLinux(argc, argv);
+    }
     return 0;
 }

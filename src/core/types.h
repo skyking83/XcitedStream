@@ -111,6 +111,12 @@ struct CaptureSettings {
     bool recordAudio = true;
 };
 
+struct UpdateSettings {
+    bool autoCheck = true;            // Automatically check GitHub Releases on startup & every 15 min
+    bool autoInstall = true;          // Automatically download, verify & relaunch when idle (never mid-stream)
+    std::string repo = "skyking83/XcitedStream";
+};
+
 struct AppConfig {
     std::string locale = "en-US";
     std::string preferredRegion;      // Empty = default region
@@ -125,6 +131,7 @@ struct AppConfig {
     InputSettings input;
     HotkeySettings hotkeys;
     CaptureSettings capture;
+    UpdateSettings updates;
 };
 
 struct CliOptions {

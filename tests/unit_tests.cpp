@@ -2,6 +2,7 @@
 #include "core/config.h"
 #include "core/logger.h"
 #include "core/auto_tuner.h"
+#include "core/auto_updater.h"
 #include "auth/dpapi_vault.h"
 #include "protocol/sdp_utils.h"
 #include "protocol/input_packet.h"
@@ -21,6 +22,7 @@
 
 #include <iostream>
 #include <filesystem>
+#include <fstream>
 #include <cassert>
 #include <cstring>
 #include <cmath>
@@ -428,6 +430,59 @@ void testPlatformVideoAndPngSmoke() {
     ++gPassed;
 }
 
+void testAutoUpdaterManifestAndSha256() {
+    const std::string manifest = R"({
+      "version": "1.0.0",
+      "tag": "latest",
+      "commit": "abcdef1234567890abcdef1234567890abcdef12",
+      "shortCommit": "abcdef1",
+      "publishedAt": "2026-11-26T23:30:00Z",
+      "windowsAsset": "XcitedStream-windows-x64.exe",
+      "windowsSha256": "1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff",
+      "linuxAsset": "XcitedStream-linux-x86_64.tar.gz",
+      "linuxSha256": "ffffeeeeddddccccbbbbaaaa0000999988887777666655554444333322221111"
+    })";
+
+    UpdateInfo winInfo;
+    EXPECT_TRUE(AutoUpdater::parseManifestJson(manifest, true, winInfo));
+    EXPECT_EQ(winInfo.shortCommit, std::string("abcdef1"));
+    EXPECT_EQ(winInfo.assetName, std::string("XcitedStream-windows-x64.exe"));
+    EXPECT_EQ(winInfo.expectedSha256, std::string("1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff"));
+
+    UpdateInfo linInfo;
+    EXPECT_TRUE(AutoUpdater::parseManifestJson(manifest, false, linInfo));
+    EXPECT_EQ(linInfo.assetName, std::string("XcitedStream-linux-x86_64.tar.gz"));
+    EXPECT_EQ(linInfo.expectedSha256, std::string("ffffeeeeddddccccbbbbaaaa0000999988887777666655554444333322221111"));
+
+    EXPECT_TRUE(!AutoUpdater::isDifferentCommit("abcdef1", "ABCDEF1234567890"));
+    EXPECT_TRUE(AutoUpdater::isDifferentCommit("58b0a81", "abcdef1234567890"));
+
+    // Verify MbedTLS SHA-256 on known test vector ("abc")
+    auto tmpFile = (std::filesystem::temp_directory_path() / "xcited_sha256_test.bin").string();
+    {
+        std::ofstream f(tmpFile, std::ios::binary | std::ios::trunc);
+        f.write("abc", 3);
+    }
+    const std::string digest = AutoUpdater::computeFileSha256Hex(tmpFile);
+    std::filesystem::remove(tmpFile);
+    EXPECT_EQ(digest, std::string("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+
+    // Verify update settings round-trip in config.json
+    auto tmpCfg = (std::filesystem::temp_directory_path() / "xcited_upd_cfg.json").string();
+    AppConfig cfg;
+    cfg.updates.autoCheck = true;
+    cfg.updates.autoInstall = false;
+    cfg.updates.repo = "skyking83/XcitedStream";
+    EXPECT_TRUE(ConfigManager::save(cfg, tmpCfg));
+    AppConfig loaded = ConfigManager::load(tmpCfg);
+    std::filesystem::remove(tmpCfg);
+    EXPECT_EQ(loaded.updates.autoCheck, true);
+    EXPECT_EQ(loaded.updates.autoInstall, false);
+    EXPECT_EQ(loaded.updates.repo, std::string("skyking83/XcitedStream"));
+
+    ++gPassed;
+}
+
 } // namespace
 
 int main() {
@@ -441,6 +496,7 @@ int main() {
     testXboxRtcpNackFciPacking();
     testQrCodeEncoder();
     testAutoTunerScenarios();
+    testAutoUpdaterManifestAndSha256();
     testPlatformVideoAndPngSmoke();
 
     std::cout << "========================================\n";

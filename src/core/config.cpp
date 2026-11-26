@@ -239,6 +239,13 @@ AppConfig ConfigManager::load(const std::string& path) {
             cfg.capture.recordBitrateMbps = c.value("recordBitrateMbps", cfg.capture.recordBitrateMbps);
             cfg.capture.recordAudio = c.value("recordAudio", cfg.capture.recordAudio);
         }
+
+        if (j.contains("updates")) {
+            auto& u = j["updates"];
+            cfg.updates.autoCheck = u.value("autoCheck", cfg.updates.autoCheck);
+            cfg.updates.autoInstall = u.value("autoInstall", cfg.updates.autoInstall);
+            cfg.updates.repo = u.value("repo", cfg.updates.repo);
+        }
     } catch (const std::exception& ex) {
         LOG_WARN("Config", std::string("Failed parsing config.json, using defaults: ") + ex.what());
     }
@@ -322,6 +329,12 @@ bool ConfigManager::save(const AppConfig& cfg, const std::string& path) {
             {"outputDir", cfg.capture.outputDir},
             {"recordBitrateMbps", cfg.capture.recordBitrateMbps},
             {"recordAudio", cfg.capture.recordAudio},
+        };
+
+        j["updates"] = {
+            {"autoCheck", cfg.updates.autoCheck},
+            {"autoInstall", cfg.updates.autoInstall},
+            {"repo", cfg.updates.repo},
         };
 
         std::ofstream f(path, std::ios::out | std::ios::trunc);
