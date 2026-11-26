@@ -1,0 +1,450 @@
+#include "core/types.h"
+#include "core/config.h"
+#include "core/logger.h"
+#include "core/auto_tuner.h"
+#include "auth/dpapi_vault.h"
+#include "protocol/sdp_utils.h"
+#include "protocol/input_packet.h"
+#include "webrtc/h264_depacketizer.h"
+#include "webrtc/xbox_rtcp_session.h"
+#include "ui/qr_code.h"
+
+#ifdef _WIN32
+#include "video/d3d11_renderer.h"
+#include "video/mf_decoder.h"
+#include "capture/media_capture.h"
+#include <windows.h>
+#else
+#include "platform/linux/vaapi_decoder.h"
+#include "platform/linux/gl_renderer.h"
+#endif
+
+#include <iostream>
+#include <filesystem>
+#include <cassert>
+#include <cstring>
+#include <cmath>
+
+using namespace xcited;
+
+namespace {
+
+int gPassed = 0;
+int gFailed = 0;
+
+#define EXPECT_TRUE(cond) do { \
+    if (!(cond)) { \
+        std::cerr << "[FAIL] " << __FUNCTION__ << ":" << __LINE__ << " expected true: " #cond << "\n"; \
+        ++gFailed; \
+        return; \
+    } \
+} while (0)
+
+#define EXPECT_EQ(a, b) do { \
+    auto _a = (a); auto _b = (b); \
+    if (!(_a == _b)) { \
+        std::cerr << "[FAIL] " << __FUNCTION__ << ":" << __LINE__ << " expected " #a " == " #b << "\n"; \
+        ++gFailed; \
+        return; \
+    } \
+} while (0)
+
+void testDpapiVault() {
+    const std::string secret = R"({"refresh_token":"super_secret_token_12345","expires":999999})";
+    std::vector<uint8_t> cipher;
+    EXPECT_TRUE(DpapiVault::protect(secret, cipher));
+    EXPECT_TRUE(!cipher.empty());
+
+    std::string plain;
+    EXPECT_TRUE(DpapiVault::unprotect(cipher, plain));
+    EXPECT_EQ(plain, secret);
+
+    auto tmpPath = (std::filesystem::temp_directory_path() / "xcited_vault_test.bin").string();
+    EXPECT_TRUE(DpapiVault::saveSecret(tmpPath, secret));
+    std::string loaded;
+    EXPECT_TRUE(DpapiVault::loadSecret(tmpPath, loaded));
+    EXPECT_EQ(loaded, secret);
+    DpapiVault::deleteSecret(tmpPath);
+    EXPECT_TRUE(!std::filesystem::exists(tmpPath));
+    ++gPassed;
+}
+
+void testConfigRoundTripAndCli() {
+    auto tmpPath = (std::filesystem::temp_directory_path() / "xcited_cfg_test.json").string();
+    AppConfig cfg;
+    cfg.video.resolution = ResolutionTier::Res1440p;
+    cfg.video.maxBitrateKbps = 35000;
+    cfg.video.upscaler = UpscalerMode::FidelityFXCAS;
+    cfg.video.casSharpness = 0.72f;
+    cfg.audio.exclusiveMode = true;
+    cfg.input.pollingRateHz = 125;
+
+    EXPECT_TRUE(ConfigManager::save(cfg, tmpPath));
+    AppConfig loaded = ConfigManager::load(tmpPath);
+    EXPECT_EQ(loaded.video.resolution, ResolutionTier::Res1440p);
+    EXPECT_EQ(loaded.video.maxBitrateKbps, 35000u);
+    EXPECT_EQ(loaded.video.upscaler, UpscalerMode::FidelityFXCAS);
+    EXPECT_TRUE(std::fabs(loaded.video.casSharpness - 0.72f) < 0.001f);
+    EXPECT_EQ(loaded.audio.exclusiveMode, true);
+    std::filesystem::remove(tmpPath);
+
+    char a0[] = "XcitedStream";
+    char a1[] = "--connect-console";
+    char a2[] = "FD0012345678";
+    char a3[] = "--fullscreen";
+    char* argv[] = {a0, a1, a2, a3};
+    CliOptions cli = ConfigManager::parseCommandLine(4, argv);
+    EXPECT_EQ(cli.connectConsoleId, std::string("FD0012345678"));
+    EXPECT_EQ(cli.fullscreen, true);
+    ++gPassed;
+}
+
+void testInputPacketBinaryLayout() {
+    auto metaPkt = InputPacketBuilder::buildClientMetadata(7, 1234.5, 2);
+    EXPECT_EQ(metaPkt.size(), 15u);
+    uint16_t rtype = 0;
+    uint32_t seq = 0;
+    std::memcpy(&rtype, metaPkt.data(), 2);
+    std::memcpy(&seq, metaPkt.data() + 2, 4);
+    EXPECT_EQ(rtype, static_cast<uint16_t>(InputReportType::ClientMetadata));
+    EXPECT_EQ(seq, 7u);
+    EXPECT_EQ(metaPkt[14], 2u);
+
+    GamepadState gp{};
+    gp.index = 0;
+    gp.connected = true;
+    gp.a = true;
+    gp.nexus = true;
+    gp.rightShoulder = true;
+    gp.leftThumbX = 1.0f;
+    gp.leftThumbY = 0.5f;
+    gp.rightTrigger = 1.0f;
+
+    auto pkt = InputPacketBuilder::buildInputReport(42, 500.0, {}, {gp}, {}, {});
+    EXPECT_EQ(pkt.size(), 38u);
+    std::memcpy(&rtype, pkt.data(), 2);
+    EXPECT_EQ(rtype, static_cast<uint16_t>(InputReportType::Gamepad));
+    EXPECT_EQ(pkt[14], 1u);
+    EXPECT_EQ(pkt[15], 0u);
+    uint16_t btnMask = 0;
+    std::memcpy(&btnMask, pkt.data() + 16, 2);
+    EXPECT_EQ(btnMask, static_cast<uint16_t>(2 | 16 | 8192));
+    uint16_t rt = 0;
+    std::memcpy(&rt, pkt.data() + 28, 2);
+    EXPECT_EQ(rt, 65535u);
+
+    uint8_t vibBuf[13]{};
+    vibBuf[0] = 128;
+    vibBuf[3] = 0;
+    vibBuf[4] = 80;
+    vibBuf[5] = 40;
+    vibBuf[6] = 60;
+    vibBuf[7] = 20;
+    vibBuf[8] = 0xE8; vibBuf[9] = 0x03;
+    vibBuf[10] = 0x0A; vibBuf[11] = 0x00;
+    vibBuf[12] = 2;
+    auto vib = InputPacketBuilder::parseVibrationReport(vibBuf, sizeof(vibBuf));
+    EXPECT_TRUE(vib.has_value());
+    EXPECT_EQ(vib->durationMs, 1000u);
+    EXPECT_TRUE(std::fabs(vib->leftMotor - 0.8f) < 0.01f);
+    EXPECT_TRUE(std::fabs(vib->leftTrigger - 0.6f) < 0.01f);
+    ++gPassed;
+}
+
+void testSdpAndTeredoUtils() {
+    std::string sampleSdp =
+        "v=0\r\n"
+        "o=- 1 2 IN IP4 127.0.0.1\r\n"
+        "s=-\r\n"
+        "m=video 9 UDP/TLS/RTP/SAVPF 100 98 96\r\n"
+        "c=IN IP4 0.0.0.0\r\n"
+        "a=rtpmap:100 H264/90000\r\n"
+        "a=fmtp:100 profile-level-id=42e032;packetization-mode=1\r\n"
+        "a=rtpmap:98 H264/90000\r\n"
+        "a=fmtp:98 profile-level-id=4d0032;packetization-mode=1\r\n"
+        "a=rtpmap:96 H264/90000\r\n"
+        "a=fmtp:96 profile-level-id=640032;packetization-mode=1\r\n"
+        "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+        "c=IN IP4 0.0.0.0\r\n"
+        "a=rtpmap:111 opus/48000/2\r\n"
+        "a=fmtp:111 minptime=10;useinbandfec=1\r\n";
+
+    VideoSettings vs;
+    vs.codecProfile = CodecProfilePreference::H264High;
+    vs.maxBitrateKbps = 30000;
+    AudioSettings as;
+    as.targetBitrateKbps = 128;
+
+    std::string tuned = SdpUtils::tuneLocalOfferSdp(sampleSdp, vs, as);
+    EXPECT_TRUE(tuned.find("b=AS:30000") != std::string::npos);
+    EXPECT_TRUE(tuned.find("b=AS:128") != std::string::npos);
+    EXPECT_TRUE(tuned.find("stereo=1") != std::string::npos);
+    auto mVid = tuned.find("m=video ");
+    auto lineEnd = tuned.find("\r\n", mVid);
+    std::string mVidLine = tuned.substr(mVid, lineEnd - mVid);
+    EXPECT_TRUE(mVidLine.find("SAVPF 96 ") != std::string::npos);
+
+    auto teredo = SdpUtils::decodeTeredoIpv6("2001:0000:4136:e378:8000:63bf:3fff:fdd2");
+    EXPECT_TRUE(teredo.has_value());
+    EXPECT_EQ(teredo->ipv4, std::string("192.0.2.45"));
+    EXPECT_EQ(teredo->port, 40000u);
+    ++gPassed;
+}
+
+void testH264RtpDepacketizer() {
+    H264RtpDepacketizer dep;
+    dep.setLowLatencyMode(true, 1);
+
+    std::vector<AssembledVideoFrame> emitted;
+    dep.setFrameCallback([&](AssembledVideoFrame&& f) {
+        emitted.push_back(std::move(f));
+    });
+
+    auto makeRtp = [](uint16_t seq, uint32_t ts, bool marker, const std::vector<uint8_t>& payload) {
+        std::vector<uint8_t> p(12 + payload.size());
+        p[0] = 0x80;
+        p[1] = static_cast<uint8_t>((marker ? 0x80 : 0x00) | 96);
+        p[2] = static_cast<uint8_t>((seq >> 8) & 0xFF);
+        p[3] = static_cast<uint8_t>(seq & 0xFF);
+        p[4] = static_cast<uint8_t>((ts >> 24) & 0xFF);
+        p[5] = static_cast<uint8_t>((ts >> 16) & 0xFF);
+        p[6] = static_cast<uint8_t>((ts >> 8) & 0xFF);
+        p[7] = static_cast<uint8_t>(ts & 0xFF);
+        std::memcpy(p.data() + 12, payload.data(), payload.size());
+        return p;
+    };
+
+    std::vector<uint8_t> stapA = {
+        24,
+        0x00, 0x04,
+        0x67, 0x64, 0x00, 0x28,
+        0x00, 0x03,
+        0x68, 0xEE, 0x3C
+    };
+    auto p1 = makeRtp(1, 90000, false, stapA);
+    dep.pushRtpPacket(p1.data(), p1.size());
+
+    std::vector<uint8_t> fuaStart = { 0x7C, 0x85, 0xAA, 0xBB };
+    std::vector<uint8_t> fuaEnd   = { 0x7C, 0x45, 0xCC, 0xDD };
+    auto p2 = makeRtp(2, 90000, false, fuaStart);
+    auto p3 = makeRtp(3, 90000, true, fuaEnd);
+    dep.pushRtpPacket(p2.data(), p2.size());
+    dep.pushRtpPacket(p3.data(), p3.size());
+
+    EXPECT_EQ(emitted.size(), 1u);
+    EXPECT_TRUE(emitted[0].isKeyframe);
+    EXPECT_TRUE(emitted[0].annexBData.size() >= 20u);
+    EXPECT_EQ(emitted[0].annexBData[0], 0x00);
+    EXPECT_EQ(emitted[0].annexBData[1], 0x00);
+    EXPECT_EQ(emitted[0].annexBData[2], 0x00);
+    EXPECT_EQ(emitted[0].annexBData[3], 0x01);
+    ++gPassed;
+}
+
+void testXboxRtcpNackFciPacking() {
+    auto fcis1 = XboxRtcpSession::packNackFcis({100, 101, 103, 120});
+    EXPECT_EQ(fcis1.size(), 2u);
+    EXPECT_EQ(fcis1[0].first, 100u);
+    EXPECT_EQ(fcis1[0].second, 0x0005u);
+    EXPECT_EQ(fcis1[1].first, 120u);
+    EXPECT_EQ(fcis1[1].second, 0x0000u);
+
+    auto fcisWrap = XboxRtcpSession::packNackFcis({2, 65535, 0, 65534});
+    EXPECT_EQ(fcisWrap.size(), 1u);
+    EXPECT_EQ(fcisWrap[0].first, 65534u);
+    EXPECT_EQ(fcisWrap[0].second, static_cast<uint16_t>((1u << 0) | (1u << 1) | (1u << 3)));
+
+    XboxRtcpSession sess(35'000'000u, true);
+    auto m = sess.getMetrics();
+    EXPECT_EQ(m.targetBitrateBps, 35'000'000u);
+    EXPECT_EQ(m.nacksSent, 0u);
+    ++gPassed;
+}
+
+void testQrCodeEncoder() {
+    QrMatrix qr = QrCode::encode("https://www.microsoft.com/link");
+    EXPECT_TRUE(qr.valid());
+    EXPECT_EQ(qr.size, 25); // Version 2 (30 bytes fits in V2-L 32 bytes capacity)
+    // Verify top-left 7x7 finder pattern border & center
+    EXPECT_TRUE(qr.get(0, 0));
+    EXPECT_TRUE(qr.get(6, 0));
+    EXPECT_TRUE(qr.get(3, 3));
+    EXPECT_TRUE(!qr.get(1, 1));
+    // Verify top-right & bottom-left finder centers
+    EXPECT_TRUE(qr.get(qr.size - 4, 3));
+    EXPECT_TRUE(qr.get(3, qr.size - 4));
+    ++gPassed;
+}
+
+void testAutoTunerScenarios() {
+    AppConfig base;
+
+    // Scenario 1: Reference Workstation (Series X + Wired 1Gbps + RTX 4070 SUPER + 3440x1440@165Hz VRR + NVDEC)
+    {
+        HostProbeResult host{};
+        host.consoleName = "Series X";
+        host.consoleType = "XboxSeriesX";
+        host.isSeriesConsole = true;
+        host.outOfHomeWan = false;
+
+        ClientProbeResult client{};
+        client.gpuName = "NVIDIA GeForce RTX 4070 SUPER";
+        client.isNvidiaRtx = true;
+        client.hardwareNvdec = true;
+        client.tearingSupported = true;
+        client.displayWidth = 3440;
+        client.displayHeight = 1440;
+        client.displayRefreshHz = 165;
+        client.isUltrawide = true;
+        client.hasGameInput = true;
+
+        NetworkProbeResult net{};
+        net.isWiredEthernet = true;
+        net.linkSpeedMbps = 1000;
+        net.signalingRttMs = 12.0;
+        net.signalingJitterMs = 0.8;
+        net.probeSucceeded = true;
+
+        auto rep = AutoTuner::computeRecommendations(host, client, net, base);
+        EXPECT_TRUE(rep.completed);
+        EXPECT_TRUE(rep.overallScore >= 95);
+        EXPECT_EQ(rep.recommendedConfig.video.resolution, ResolutionTier::Res1440p);
+        EXPECT_EQ(rep.recommendedConfig.video.maxBitrateKbps, 40000u);
+        EXPECT_EQ(rep.recommendedConfig.video.upscaler, UpscalerMode::FidelityFXCAS);
+        EXPECT_EQ(rep.recommendedConfig.video.allowTearing, true);
+        EXPECT_EQ(rep.recommendedConfig.video.vsync, false);
+        EXPECT_EQ(rep.recommendedConfig.video.enableRtcpNack, true);
+        EXPECT_EQ(rep.recommendedConfig.input.unorderedInput, true);
+    }
+
+    // Scenario 2: Steam Deck OLED Handheld (1280x800@90Hz + Wi-Fi 6E + VA-API)
+    {
+        HostProbeResult host{};
+        host.consoleName = "Series X";
+        host.consoleType = "XboxSeriesX";
+        host.isSeriesConsole = true;
+        host.outOfHomeWan = false;
+
+        ClientProbeResult client{};
+        client.gpuName = "AMD Custom GPU 0932 (Van Gogh)";
+        client.hardwareNvdec = true;
+        client.isSteamDeck = true;
+        client.steamDeckModel = "Steam Deck OLED";
+        client.isDocked = false;
+        client.isGameMode = true;
+        client.displayWidth = 1280;
+        client.displayHeight = 800;
+        client.displayRefreshHz = 90;
+
+        NetworkProbeResult net{};
+        net.isWifi = true;
+        net.linkSpeedMbps = 866;
+        net.signalingRttMs = 14.0;
+        net.signalingJitterMs = 1.2;
+        net.probeSucceeded = true;
+
+        auto rep = AutoTuner::computeRecommendations(host, client, net, base);
+        EXPECT_EQ(rep.recommendedConfig.video.resolution, ResolutionTier::Res1080pHQ);
+        EXPECT_EQ(rep.recommendedConfig.video.maxBitrateKbps, 30000u);
+        EXPECT_EQ(rep.recommendedConfig.video.upscaler, UpscalerMode::FidelityFXCAS);
+        EXPECT_EQ(rep.recommendedConfig.video.vsync, false);
+    }
+
+    // Scenario 3: Xbox One + RTX GPU upscaling 1080p -> 4K + High-Jitter WAN
+    {
+        HostProbeResult host{};
+        host.consoleName = "LivingRoomOne";
+        host.consoleType = "XboxOneX";
+        host.isSeriesConsole = false;
+        host.outOfHomeWan = true;
+
+        ClientProbeResult client{};
+        client.gpuName = "NVIDIA GeForce RTX 4070 SUPER";
+        client.isNvidiaRtx = true;
+        client.hardwareNvdec = true;
+        client.tearingSupported = false;
+        client.displayWidth = 3840;
+        client.displayHeight = 2160;
+        client.displayRefreshHz = 60;
+
+        NetworkProbeResult net{};
+        net.isWifi = true;
+        net.linkSpeedMbps = 300;
+        net.signalingRttMs = 45.0;
+        net.signalingJitterMs = 12.0;
+        net.probeSucceeded = true;
+
+        auto rep = AutoTuner::computeRecommendations(host, client, net, base);
+        EXPECT_EQ(rep.recommendedConfig.video.resolution, ResolutionTier::Res1080pHQ);
+        EXPECT_EQ(rep.recommendedConfig.video.maxBitrateKbps, 15000u);
+        EXPECT_EQ(rep.recommendedConfig.video.forceLowLatencyJitter, false);
+        EXPECT_EQ(rep.recommendedConfig.video.jitterBufferMaxFrames, 3);
+        EXPECT_EQ(rep.recommendedConfig.video.upscaler, UpscalerMode::NvidiaRtxVSR);
+        EXPECT_EQ(rep.recommendedConfig.video.vsync, true);
+    }
+
+    ++gPassed;
+}
+
+void testPlatformVideoAndPngSmoke() {
+#ifdef _WIN32
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+
+    D3D11Renderer renderer;
+    EXPECT_TRUE(renderer.init(nullptr, 1280, 720, true));
+    EXPECT_TRUE(renderer.device() != nullptr);
+    std::cout << "[INFO] D3D11 Adapter: " << renderer.adapterName()
+              << " | TearingSupported: " << (renderer.tearingSupported() ? "yes" : "no") << "\n";
+
+    MfH264Decoder dec;
+    EXPECT_TRUE(dec.init(renderer.device(), 1920, 1080));
+    std::cout << "[INFO] Media Foundation H.264 Hardware DXVA/NVDEC: "
+              << (dec.isHardwareAccelerated() ? "ENABLED" : "software fallback") << "\n";
+    dec.shutdown();
+    renderer.shutdown();
+
+    std::vector<uint8_t> bgra(16 * 16 * 4, 255);
+    auto pngPath = (std::filesystem::temp_directory_path() / "xcited_smoke.png").string();
+    EXPECT_TRUE(MediaCapture::savePngFromBGRA(pngPath, bgra.data(), 16, 16));
+    EXPECT_TRUE(std::filesystem::exists(pngPath));
+    EXPECT_TRUE(std::filesystem::file_size(pngPath) > 64);
+    std::filesystem::remove(pngPath);
+
+    CoUninitialize();
+#else
+    VaapiH264Decoder dec;
+    EXPECT_TRUE(dec.init(1920, 1080));
+    std::cout << "[INFO] Linux FFmpeg H.264 Decoder VA-API: "
+              << (dec.isHardwareAccelerated() ? "ENABLED" : "software fallback (headless)") << "\n";
+    dec.shutdown();
+
+    std::vector<uint8_t> rgba(16 * 16 * 4, 255);
+    auto pngPath = (std::filesystem::temp_directory_path() / "xcited_smoke_linux.png").string();
+    EXPECT_TRUE(GlRenderer::saveRgbaPng(pngPath, rgba.data(), 16, 16));
+    EXPECT_TRUE(std::filesystem::exists(pngPath));
+    EXPECT_TRUE(std::filesystem::file_size(pngPath) > 64);
+    std::filesystem::remove(pngPath);
+#endif
+    ++gPassed;
+}
+
+} // namespace
+
+int main() {
+    Logger::instance().init((std::filesystem::temp_directory_path() / "xcited_tests.log").string());
+
+    testDpapiVault();
+    testConfigRoundTripAndCli();
+    testInputPacketBinaryLayout();
+    testSdpAndTeredoUtils();
+    testH264RtpDepacketizer();
+    testXboxRtcpNackFciPacking();
+    testQrCodeEncoder();
+    testAutoTunerScenarios();
+    testPlatformVideoAndPngSmoke();
+
+    std::cout << "========================================\n";
+    std::cout << "XcitedStream Tests: " << gPassed << " passed, " << gFailed << " failed.\n";
+    std::cout << "========================================\n";
+    return gFailed == 0 ? 0 : 1;
+}

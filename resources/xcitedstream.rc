@@ -1,0 +1,4 @@
+#include "../src/resource.h"
+
+IDI_APP_ICON     ICON   "xcitedstream.ico"
+IDR_APP_LOGO_PNG RCDATA "xcitedstream_icon.png"

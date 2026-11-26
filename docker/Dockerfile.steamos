@@ -1,0 +1,53 @@
+# SteamOS / Steam Deck Portable Build Container for XcitedStream
+#
+# Base: Ubuntu 22.04 (glibc 2.35) — 100% forward ABI-compatible with
+# SteamOS 3.5 / 3.6 / 3.7 (Arch Linux glibc 2.38+).
+#
+# Usage (from repository root):
+#   docker build -f docker/Dockerfile.steamos -t xcitedstream-steamos-builder .
+#   docker run --rm -v "$PWD:/src" xcitedstream-steamos-builder
+#
+# Output:
+#   dist/XcitedStream-linux-x86_64.tar.gz
+
+FROM ubuntu:22.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Install compiler toolchain, build tools, and Linux native dev libraries
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        ninja-build \
+        git \
+        pkg-config \
+        ca-certificates \
+        curl \
+        python3 \
+        patchelf \
+        file \
+        libsdl2-dev \
+        libgl-dev \
+        libavcodec-dev \
+        libavutil-dev \
+        libva-dev \
+        libcurl4-openssl-dev \
+        zlib1g-dev \
+        libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install CMake 3.30.5 (Ubuntu 22.04 apt ships 3.22, project requires >= 3.24)
+ARG CMAKE_VERSION=3.30.5
+RUN curl -fsSL "https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/cmake-${CMAKE_VERSION}-linux-x86_64.tar.gz" \
+        | tar -xz -C /usr/local --strip-components=1 \
+    && cmake --version
+
+WORKDIR /src
+
+# Default command configures, compiles, tests, and packages XcitedStream for SteamOS
+CMD ["bash", "-euo", "pipefail", "-c", "\
+    cmake -S /src -B /src/build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release && \
+    cmake --build /src/build-linux --parallel && \
+    ctest --test-dir /src/build-linux --output-on-failure && \
+    python3 /src/scripts/add_to_steam.py --self-test && \
+    bash /src/scripts/package-linux.sh --build-dir /src/build-linux --out-dir /src/dist \
+"]

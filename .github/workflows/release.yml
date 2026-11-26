@@ -1,0 +1,182 @@
+name: Build & Release XcitedStream
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: 'Publish a GitHub Release with build artifacts'
+        type: boolean
+        default: false
+      release_tag:
+        description: 'Release tag name (used when create_release is true, e.g. v1.0.0)'
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-linux-steamos:
+    name: Build Linux / SteamOS (x86_64)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux & SteamOS dev dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            ninja-build \
+            pkg-config \
+            patchelf \
+            libsdl2-dev \
+            libgl-dev \
+            libavcodec-dev \
+            libavutil-dev \
+            libva-dev \
+            libcurl4-openssl-dev \
+            zlib1g-dev \
+            libssl-dev
+
+      - name: Verify CMake version
+        run: cmake --version
+
+      - name: Configure Linux Release (Ninja)
+        run: |
+          cmake -S . -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+
+      - name: Build XcitedStream & Tests
+        run: |
+          cmake --build build-linux --parallel
+
+      - name: Run Unit Tests
+        run: |
+          ctest --test-dir build-linux --output-on-failure
+
+      - name: Self-test Steam Shortcuts VDF tool
+        run: |
+          python3 scripts/add_to_steam.py --self-test
+
+      - name: Package SteamOS portable tarball
+        run: |
+          chmod +x scripts/package-linux.sh scripts/install-steamos.sh scripts/add_to_steam.py
+          bash scripts/package-linux.sh --build-dir build-linux --out-dir dist
+
+      - name: Upload Linux / SteamOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: XcitedStream-linux-x86_64
+          path: dist/XcitedStream-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows (x64 MSVC /MT)
+    runs-on: windows-2022
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC x64 Developer Environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure Windows Release (Ninja + /MT)
+        shell: cmd
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build XcitedStream & Tests
+        shell: cmd
+        run: |
+          cmake --build build --parallel
+
+      - name: Run Unit Tests
+        shell: cmd
+        run: |
+          build\XcitedStreamTests.exe
+
+      - name: Stage Windows Release executable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Copy-Item -Path build\XcitedStream.exe -Destination dist\XcitedStream-windows-x64.exe -Force
+          Get-FileHash dist\XcitedStream-windows-x64.exe -Algorithm SHA256
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: XcitedStream-windows-x64
+          path: dist/XcitedStream-windows-x64.exe
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-linux-steamos, build-windows]
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'workflow_dispatch' && inputs.create_release == true)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Download Linux / SteamOS artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: XcitedStream-linux-x86_64
+          path: release-assets
+
+      - name: Download Windows artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: XcitedStream-windows-x64
+          path: release-assets
+
+      - name: Generate SHA256 checksums
+        run: |
+          cd release-assets
+          sha256sum XcitedStream-linux-x86_64.tar.gz XcitedStream-windows-x64.exe > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Resolve release tag
+        id: tag
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "name=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+          elif [[ -n "${{ inputs.release_tag }}" ]]; then
+            echo "name=${{ inputs.release_tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=v0.0.0-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create / Update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.name }}
+          name: XcitedStream ${{ steps.tag.outputs.name }}
+          generate_release_notes: true
+          body: |
+            ## Downloads
+            - **SteamOS / Steam Deck / Linux (x86_64):** `XcitedStream-linux-x86_64.tar.gz`
+            - **Windows 10/11 (x64 standalone `/MT`):** `XcitedStream-windows-x64.exe`
+
+            ### 1-Command Steam Deck Installer (Desktop Mode Konsole, zero `sudo`)
+            ```bash
+            curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/scripts/install-steamos.sh | bash
+            ```
+          files: |
+            release-assets/XcitedStream-linux-x86_64.tar.gz
+            release-assets/XcitedStream-windows-x64.exe
+            release-assets/SHA256SUMS.txt

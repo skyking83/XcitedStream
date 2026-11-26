@@ -1,0 +1,28 @@
+# Build directories
+build/
+build-linux/
+build-*/
+out/
+CMakeUserPresets.json
+
+# Runtime data, captures, logs, and credentials
+dist/data/
+dist/captures/
+dist/*.tar.gz
+dist/*.exe
+*.log
+*.vault
+*.bak
+
+# Python
+__pycache__/
+*.py[cod]
+
+# IDE & OS metadata
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+.DS_Store
+Thumbs.db
