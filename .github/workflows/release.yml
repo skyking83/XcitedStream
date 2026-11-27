@@ -29,7 +29,7 @@ concurrency:
 
 jobs:
   build-linux-steamos:
-    name: Build Linux / SteamOS (x86_64)
+    name: Build Linux & SteamOS (x86_64)
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
@@ -50,7 +50,8 @@ jobs:
             libva-dev \
             libcurl4-openssl-dev \
             zlib1g-dev \
-            libssl-dev
+            libssl-dev \
+            file
 
       - name: Verify CMake version
         run: cmake --version
@@ -71,16 +72,76 @@ jobs:
         run: |
           python3 scripts/add_to_steam.py --self-test
 
-      - name: Package SteamOS portable tarball
+      - name: Package SteamOS / Linux portable tarball & AppImage
         run: |
-          chmod +x scripts/package-linux.sh scripts/install-steamos.sh scripts/add_to_steam.py
+          chmod +x scripts/package-linux.sh scripts/package-appimage.sh scripts/install-steamos.sh scripts/add_to_steam.py
           bash scripts/package-linux.sh --build-dir build-linux --out-dir dist
+          bash scripts/package-appimage.sh --tarball dist/XcitedStream-linux-x86_64.tar.gz --out-dir dist
 
-      - name: Upload Linux / SteamOS artifact
+      - name: Upload Linux / SteamOS artifacts
         uses: actions/upload-artifact@v4
         with:
           name: XcitedStream-linux-x86_64
-          path: dist/XcitedStream-linux-x86_64.tar.gz
+          path: |
+            dist/XcitedStream-linux-x86_64.tar.gz
+            dist/XcitedStream-linux-x86_64.AppImage
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install macOS build dependencies (Homebrew)
+        run: |
+          brew update
+          brew install cmake ninja pkg-config sdl2 ffmpeg
+
+      - name: Configure macOS Release (Ninja)
+        run: |
+          cmake -S . -B build-macos -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+            -DXCITED_GIT_SHA=${GITHUB_SHA::7} \
+            -DXCITED_UPDATE_REPO=${{ github.repository }}
+
+      - name: Build XcitedStream & Tests
+        run: |
+          cmake --build build-macos --parallel
+
+      - name: Run Unit Tests
+        run: |
+          ctest --test-dir build-macos --output-on-failure
+
+      - name: Package macOS .app, .tar.gz, and .dmg
+        run: |
+          APP_VER="$(sed -n 's/.*project(XcitedStream VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt | head -n 1)"
+          APP_VER="${APP_VER:-1.0.0}"
+          chmod +x scripts/package-macos.sh
+          bash scripts/package-macos.sh \
+            --build-dir build-macos \
+            --out-dir dist \
+            --arch "${{ matrix.arch }}" \
+            --version "$APP_VER"
+
+      - name: Upload macOS (${{ matrix.arch }}) artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: XcitedStream-macos-${{ matrix.arch }}
+          path: |
+            dist/XcitedStream-macos-${{ matrix.arch }}.tar.gz
+            dist/XcitedStream-macos-${{ matrix.arch }}.dmg
           if-no-files-found: error
 
   build-windows:
@@ -126,7 +187,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [build-linux-steamos, build-windows]
+    needs: [build-linux-steamos, build-macos, build-windows]
     if: >-
       github.ref == 'refs/heads/main' ||
       startsWith(github.ref, 'refs/tags/v') ||
@@ -138,10 +199,22 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: Download Linux / SteamOS artifact
+      - name: Download Linux / SteamOS artifacts
         uses: actions/download-artifact@v4
         with:
           name: XcitedStream-linux-x86_64
+          path: release-assets
+
+      - name: Download macOS Apple Silicon (arm64) artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: XcitedStream-macos-arm64
+          path: release-assets
+
+      - name: Download macOS Intel (x86_64) artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: XcitedStream-macos-x86_64
           path: release-assets
 
       - name: Download Windows artifact
@@ -175,15 +248,27 @@ jobs:
       - name: Generate SHA256 checksums & update-manifest.json
         run: |
           cd release-assets
-          sha256sum XcitedStream-linux-x86_64.tar.gz XcitedStream-windows-x64.exe > SHA256SUMS.txt
+          sha256sum \
+            XcitedStream-windows-x64.exe \
+            XcitedStream-linux-x86_64.tar.gz \
+            XcitedStream-linux-x86_64.AppImage \
+            XcitedStream-macos-arm64.dmg \
+            XcitedStream-macos-arm64.tar.gz \
+            XcitedStream-macos-x86_64.dmg \
+            XcitedStream-macos-x86_64.tar.gz \
+            > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-          LINUX_SHA="$(sha256sum XcitedStream-linux-x86_64.tar.gz | awk '{print $1}')"
           WIN_SHA="$(sha256sum XcitedStream-windows-x64.exe | awk '{print $1}')"
+          LINUX_SHA="$(sha256sum XcitedStream-linux-x86_64.tar.gz | awk '{print $1}')"
+          APPIMAGE_SHA="$(sha256sum XcitedStream-linux-x86_64.AppImage | awk '{print $1}')"
+          MAC_ARM_SHA="$(sha256sum XcitedStream-macos-arm64.tar.gz | awk '{print $1}')"
+          MAC_X64_SHA="$(sha256sum XcitedStream-macos-x86_64.tar.gz | awk '{print $1}')"
           PUBLISHED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
           APP_VER="$(grep -oP 'project\(XcitedStream VERSION \K[0-9.]+' ../CMakeLists.txt || echo '1.0.0')"
 
-          python3 - "$APP_VER" "${{ steps.tag.outputs.name }}" "${GITHUB_SHA}" "${GITHUB_SHA::7}" "$PUBLISHED_AT" "$WIN_SHA" "$LINUX_SHA" <<'PYEOF'
+          python3 - "$APP_VER" "${{ steps.tag.outputs.name }}" "${GITHUB_SHA}" "${GITHUB_SHA::7}" "$PUBLISHED_AT" \
+            "$WIN_SHA" "$LINUX_SHA" "$APPIMAGE_SHA" "$MAC_ARM_SHA" "$MAC_X64_SHA" <<'PYEOF'
           import json, sys
           manifest = {
               "version": sys.argv[1],
@@ -195,6 +280,12 @@ jobs:
               "windowsSha256": sys.argv[6],
               "linuxAsset": "XcitedStream-linux-x86_64.tar.gz",
               "linuxSha256": sys.argv[7],
+              "linuxAppImageAsset": "XcitedStream-linux-x86_64.AppImage",
+              "linuxAppImageSha256": sys.argv[8],
+              "macosArm64Asset": "XcitedStream-macos-arm64.tar.gz",
+              "macosArm64Sha256": sys.argv[9],
+              "macosX64Asset": "XcitedStream-macos-x86_64.tar.gz",
+              "macosX64Sha256": sys.argv[10],
           }
           with open("update-manifest.json", "w", encoding="utf-8") as f:
               json.dump(manifest, f, indent=2)
@@ -210,18 +301,26 @@ jobs:
           make_latest: true
           generate_release_notes: ${{ steps.tag.outputs.rolling == 'false' }}
           body: |
-            Automated build for commit `${{ github.sha }}`.
+            Automated multi-platform build for commit `${{ github.sha }}`.
 
             ## Downloads
-            - **SteamOS / Steam Deck / Linux (x86_64):** `XcitedStream-linux-x86_64.tar.gz`
             - **Windows 10/11 (x64 standalone `/MT`):** `XcitedStream-windows-x64.exe`
+            - **macOS Apple Silicon (M1–M4, `arm64`):** `XcitedStream-macos-arm64.dmg` (or `.tar.gz`)
+            - **macOS Intel (`x86_64`):** `XcitedStream-macos-x86_64.dmg` (or `.tar.gz`)
+            - **Linux Desktop (`x86_64` universal AppImage):** `XcitedStream-linux-x86_64.AppImage`
+            - **SteamOS / Steam Deck & Portable Linux (`x86_64`):** `XcitedStream-linux-x86_64.tar.gz`
 
             ### 1-Command Steam Deck Installer (Desktop Mode Konsole, zero `sudo`)
             ```bash
             curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/scripts/install-steamos.sh | bash
             ```
           files: |
-            release-assets/XcitedStream-linux-x86_64.tar.gz
             release-assets/XcitedStream-windows-x64.exe
+            release-assets/XcitedStream-linux-x86_64.tar.gz
+            release-assets/XcitedStream-linux-x86_64.AppImage
+            release-assets/XcitedStream-macos-arm64.dmg
+            release-assets/XcitedStream-macos-arm64.tar.gz
+            release-assets/XcitedStream-macos-x86_64.dmg
+            release-assets/XcitedStream-macos-x86_64.tar.gz
             release-assets/SHA256SUMS.txt
             release-assets/update-manifest.json

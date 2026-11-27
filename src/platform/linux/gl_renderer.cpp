@@ -1,7 +1,14 @@
 #include "platform/linux/gl_renderer.h"
 #include "core/logger.h"
 
+#ifdef __APPLE__
+#ifndef GL_SILENCE_DEPRECATION
+#define GL_SILENCE_DEPRECATION
+#endif
+#include <OpenGL/gl3.h>
+#else
 #include <SDL2/SDL_opengl.h>
+#endif
 #include <zlib.h>
 
 #include <algorithm>
@@ -17,7 +24,36 @@ namespace xcited {
 
 namespace {
 
-// Minimal OpenGL 3.3 Core function pointer table loaded via SDL_GL_GetProcAddress (zero GLAD/GLEW dependency)
+// Minimal OpenGL 3.3 Core function pointer table (direct gl3.h binding on macOS, SDL_GL_GetProcAddress on Linux)
+#ifdef __APPLE__
+struct GlProcs {
+    decltype(&::glActiveTexture) ActiveTexture = nullptr;
+    decltype(&::glCreateShader) CreateShader = nullptr;
+    decltype(&::glShaderSource) ShaderSource = nullptr;
+    decltype(&::glCompileShader) CompileShader = nullptr;
+    decltype(&::glGetShaderiv) GetShaderiv = nullptr;
+    decltype(&::glGetShaderInfoLog) GetShaderInfoLog = nullptr;
+    decltype(&::glDeleteShader) DeleteShader = nullptr;
+    decltype(&::glCreateProgram) CreateProgram = nullptr;
+    decltype(&::glAttachShader) AttachShader = nullptr;
+    decltype(&::glLinkProgram) LinkProgram = nullptr;
+    decltype(&::glGetProgramiv) GetProgramiv = nullptr;
+    decltype(&::glGetProgramInfoLog) GetProgramInfoLog = nullptr;
+    decltype(&::glDeleteProgram) DeleteProgram = nullptr;
+    decltype(&::glUseProgram) UseProgram = nullptr;
+    decltype(&::glGetUniformLocation) GetUniformLocation = nullptr;
+    decltype(&::glUniform1i) Uniform1i = nullptr;
+    decltype(&::glUniform4f) Uniform4f = nullptr;
+    decltype(&::glGenVertexArrays) GenVertexArrays = nullptr;
+    decltype(&::glBindVertexArray) BindVertexArray = nullptr;
+    decltype(&::glDeleteVertexArrays) DeleteVertexArrays = nullptr;
+    decltype(&::glGenFramebuffers) GenFramebuffers = nullptr;
+    decltype(&::glBindFramebuffer) BindFramebuffer = nullptr;
+    decltype(&::glFramebufferTexture2D) FramebufferTexture2D = nullptr;
+    decltype(&::glCheckFramebufferStatus) CheckFramebufferStatus = nullptr;
+    decltype(&::glDeleteFramebuffers) DeleteFramebuffers = nullptr;
+};
+#else
 struct GlProcs {
     PFNGLACTIVETEXTUREPROC ActiveTexture = nullptr;
     PFNGLCREATESHADERPROC CreateShader = nullptr;
@@ -45,9 +81,11 @@ struct GlProcs {
     PFNGLCHECKFRAMEBUFFERSTATUSPROC CheckFramebufferStatus = nullptr;
     PFNGLDELETEFRAMEBUFFERSPROC DeleteFramebuffers = nullptr;
 };
+#endif
 
 GlProcs g_gl{};
 
+#ifndef __APPLE__
 template <typename Fn>
 bool loadGlSym(Fn& outFn, const char* name) {
     outFn = reinterpret_cast<Fn>(SDL_GL_GetProcAddress(name));
@@ -57,6 +95,7 @@ bool loadGlSym(Fn& outFn, const char* name) {
     }
     return true;
 }
+#endif
 
 // Fullscreen triangle vertex shader using gl_VertexID (matches src/video/shaders.h)
 constexpr const char* kQuadVertexShaderGlsl = R"GLSL(#version 330 core
@@ -290,6 +329,34 @@ GlRenderer::~GlRenderer() {
 }
 
 bool GlRenderer::loadGlFunctions() {
+#ifdef __APPLE__
+    g_gl.ActiveTexture = &::glActiveTexture;
+    g_gl.CreateShader = &::glCreateShader;
+    g_gl.ShaderSource = &::glShaderSource;
+    g_gl.CompileShader = &::glCompileShader;
+    g_gl.GetShaderiv = &::glGetShaderiv;
+    g_gl.GetShaderInfoLog = &::glGetShaderInfoLog;
+    g_gl.DeleteShader = &::glDeleteShader;
+    g_gl.CreateProgram = &::glCreateProgram;
+    g_gl.AttachShader = &::glAttachShader;
+    g_gl.LinkProgram = &::glLinkProgram;
+    g_gl.GetProgramiv = &::glGetProgramiv;
+    g_gl.GetProgramInfoLog = &::glGetProgramInfoLog;
+    g_gl.DeleteProgram = &::glDeleteProgram;
+    g_gl.UseProgram = &::glUseProgram;
+    g_gl.GetUniformLocation = &::glGetUniformLocation;
+    g_gl.Uniform1i = &::glUniform1i;
+    g_gl.Uniform4f = &::glUniform4f;
+    g_gl.GenVertexArrays = &::glGenVertexArrays;
+    g_gl.BindVertexArray = &::glBindVertexArray;
+    g_gl.DeleteVertexArrays = &::glDeleteVertexArrays;
+    g_gl.GenFramebuffers = &::glGenFramebuffers;
+    g_gl.BindFramebuffer = &::glBindFramebuffer;
+    g_gl.FramebufferTexture2D = &::glFramebufferTexture2D;
+    g_gl.CheckFramebufferStatus = &::glCheckFramebufferStatus;
+    g_gl.DeleteFramebuffers = &::glDeleteFramebuffers;
+    return true;
+#else
     return loadGlSym(g_gl.ActiveTexture, "glActiveTexture") &&
            loadGlSym(g_gl.CreateShader, "glCreateShader") &&
            loadGlSym(g_gl.ShaderSource, "glShaderSource") &&
@@ -315,6 +382,7 @@ bool GlRenderer::loadGlFunctions() {
            loadGlSym(g_gl.FramebufferTexture2D, "glFramebufferTexture2D") &&
            loadGlSym(g_gl.CheckFramebufferStatus, "glCheckFramebufferStatus") &&
            loadGlSym(g_gl.DeleteFramebuffers, "glDeleteFramebuffers");
+#endif
 }
 
 bool GlRenderer::buildProgram(const char* fragSrc, const char* label, ShaderProgram& outProg) {
@@ -388,7 +456,11 @@ bool GlRenderer::init(uint32_t width, uint32_t height, bool startFullscreen, con
         sdlVideoInitialized_ = true;
     }
 
+#ifdef __APPLE__
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG);
+#else
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, 0);
+#endif
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);

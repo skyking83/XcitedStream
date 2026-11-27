@@ -7,6 +7,14 @@
 #include <iphlpapi.h>
 #include <winhttp.h>
 #include <windows.h>
+#elif defined(__APPLE__)
+#include "core/http_client.h"
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <ifaddrs.h>
+#include <limits>
+#include <net/if.h>
 #else
 #include "core/http_client.h"
 #include <cstdlib>
@@ -69,7 +77,7 @@ std::wstring extractHostFromUrl(const std::string& url) {
     MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), wlen);
     return out;
 }
-#else
+#elif !defined(__APPLE__)
 std::string readTrimmedSysfs(const std::string& path) {
     std::ifstream ifs(path);
     if (!ifs.is_open()) return {};
@@ -182,7 +190,11 @@ ClientProbeResult AutoTuner::probeClient(const AutoTuneInputs& inputs) {
     return client;
 #else
     ClientProbeResult client{};
+#ifdef __APPLE__
+    client.gpuName = inputs.gpuAdapterName.empty() ? "Apple GPU (VideoToolbox / OpenGL)" : inputs.gpuAdapterName;
+#else
     client.gpuName = inputs.gpuAdapterName.empty() ? "Linux VA-API / OpenGL GPU" : inputs.gpuAdapterName;
+#endif
     client.hardwareNvdec = inputs.hardwareDecodeActive;
     client.tearingSupported = inputs.tearingSupported;
     client.hasGameInput = inputs.hasGameInput;
@@ -193,6 +205,7 @@ ClientProbeResult AutoTuner::probeClient(const AutoTuneInputs& inputs) {
     client.isNvidiaRtx = (gpuLower.find("nvidia") != std::string::npos &&
                           gpuLower.find("rtx") != std::string::npos);
 
+#ifndef __APPLE__
     // Detect Valve Steam Deck via DMI product name (Jupiter = LCD 60Hz, Galileo = OLED 90Hz)
     const std::string productLower = toLowerCopy(readTrimmedSysfs("/sys/class/dmi/id/product_name"));
     if (productLower.find("galileo") != std::string::npos) {
@@ -202,6 +215,7 @@ ClientProbeResult AutoTuner::probeClient(const AutoTuneInputs& inputs) {
         client.isSteamDeck = true;
         client.steamDeckModel = "Steam Deck LCD";
     }
+#endif
 
     // Detect SteamOS Game Mode (Gamescope / SteamGamepadUI)
     const char* gamescopeDisp = std::getenv("GAMESCOPE_WAYLAND_DISPLAY");
@@ -372,6 +386,33 @@ NetworkProbeResult AutoTuner::probeNetwork(const AutoTuneInputs& inputs) {
         WinHttpCloseHandle(hSession);
     }
 #else
+#ifdef __APPLE__
+    // 1. Inspect active network interface on macOS via getifaddrs
+    {
+        struct ifaddrs* ifaddr = nullptr;
+        if (getifaddrs(&ifaddr) == 0 && ifaddr) {
+            std::string bestIface;
+            for (struct ifaddrs* ifa = ifaddr; ifa != nullptr; ifa = ifa->ifa_next) {
+                if (!ifa->ifa_name || !ifa->ifa_addr) continue;
+                const unsigned int flags = ifa->ifa_flags;
+                if ((flags & IFF_UP) == 0 || (flags & IFF_RUNNING) == 0 || (flags & IFF_LOOPBACK) != 0) continue;
+                if (ifa->ifa_addr->sa_family != AF_INET && ifa->ifa_addr->sa_family != AF_INET6) continue;
+                const std::string name(ifa->ifa_name);
+                if (name.rfind("en", 0) == 0) {
+                    bestIface = name;
+                    if (name == "en0") break;
+                }
+            }
+            freeifaddrs(ifaddr);
+            if (!bestIface.empty()) {
+                net.adapterName = bestIface;
+                // On modern Macs en0 is typically Wi-Fi on laptops or Ethernet on desktops; treat conservatively as Wi-Fi unless unknown
+                net.isWifi = (bestIface == "en0");
+                net.isWiredEthernet = (bestIface != "en0");
+            }
+        }
+    }
+#else
     // 1. Inspect active default-route interface via /proc/net/route + /sys/class/net/<if>/
     std::string bestIface;
     int bestScore = std::numeric_limits<int>::min();
@@ -437,6 +478,7 @@ NetworkProbeResult AutoTuner::probeNetwork(const AutoTuneInputs& inputs) {
             } catch (...) {}
         }
     }
+#endif
 
     // 2. Measure real HTTPS signaling RTT & jitter to Xbox GSSV endpoint (5 sequential HEAD probes via HttpClient)
     const std::string host = extractHostStringFromUrl(inputs.gssvBaseUri);

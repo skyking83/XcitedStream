@@ -6,6 +6,14 @@
 
 namespace xcited {
 
+enum class UpdateTarget {
+    WindowsX64,
+    LinuxTarGz,
+    LinuxAppImage,
+    MacOsArm64,
+    MacOsX64,
+};
+
 enum class UpdatePhase {
     Idle,
     Checking,
@@ -53,9 +61,11 @@ public:
     static std::string currentVersion();
     static std::string currentCommit();
     static std::string defaultRepo();
+    static UpdateTarget currentTarget();
+    static std::string assetNameForTarget(UpdateTarget target);
     static std::string platformAssetName();
 
-    // Deletes leftover .old executable (Windows) or temporary update_staging directory (Linux)
+    // Deletes leftover .old executable/app bundle or temporary update_staging directory
     static void cleanupPreviousUpdate();
 
     // Encrypted GitHub PAT storage (uses DpapiVault -> github.vault; also honors GITHUB_TOKEN / XCITED_TOKEN env)
@@ -70,7 +80,7 @@ public:
     static bool isDifferentCommit(const std::string& localCommit, const std::string& remoteCommit);
 
     // Pure manifest parser helper (exposed for unit tests)
-    static bool parseManifestJson(const std::string& jsonBody, bool isWindows, UpdateInfo& outInfo);
+    static bool parseManifestJson(const std::string& jsonBody, UpdateTarget target, UpdateInfo& outInfo);
 
     // Queries GitHub Releases API (supports both public and private repos with Bearer token)
     static UpdateCheckResult checkForUpdates(const std::string& repo, const std::string& token = "");
@@ -85,14 +95,14 @@ public:
         bool& outCancelled,
         std::function<bool(uint64_t downloaded, uint64_t total)> progressCb = nullptr);
 
-    // Atomically replaces the current executable / bundle on disk while preserving user data/.
+    // Atomically replaces the current executable / bundle / AppImage / .app on disk while preserving user data.
     // After returning true, the caller should shut down media/window cleanly and call relaunch().
     static bool applyStagedUpdate(
         const std::string& stagedPath,
         const UpdateInfo& info,
         std::string& outError);
 
-    // Relaunches the updated application cleanly (Windows: CreateProcessW; Linux/SteamOS: execv in-place)
+    // Relaunches the updated application cleanly (Windows: CreateProcessW; Linux/SteamOS: execv; macOS: open -n / execv)
 #ifdef _WIN32
     static bool relaunchWindows();
 #else

@@ -1,12 +1,13 @@
 # XcitedStream
 
-A fast, portable, native C++20 **Xbox Remote Play** client for **Windows** and **Steam Deck (SteamOS)** — zero WebView2, zero Electron, hardware-accelerated video, and full Auto-Tuning.
+A fast, portable, native C++20 **Xbox Remote Play** client for **Windows**, **macOS (Apple Silicon & Intel)**, **Linux**, and **Steam Deck (SteamOS)** — zero WebView2, zero Electron, hardware-accelerated video, and full Auto-Tuning.
 
 ## Highlights
 
 - **Direct Native Performance**:
   - **Windows x64**: Direct3D 11 Flip Model (`ALLOW_TEARING` / VRR, max 1-frame queue), zero-copy Media Foundation D3D11VA/NVDEC, NVIDIA RTX VSR + AMD FidelityFX CAS / Lanczos3 HLSL shaders, low-latency WASAPI (`IAudioClient3`), XInput + GameInput impulse triggers, standalone `/MT` portable `.exe`.
-  - **Steam Deck / SteamOS (Linux x86_64)**: Native SDL2 + OpenGL 3.3 Core, AMD Van Gogh **VA-API** hardware H.264 decode, GPU BT.709 NV12→RGB + AMD FidelityFX CAS / Lanczos3 GLSL shaders, PipeWire/SDL2 low-latency Opus audio, native SDL2 GameController + Steam Deck chords, zero root / zero `pacman` required on SteamOS's read-only filesystem.
+  - **macOS (Apple Silicon `arm64` & Intel `x86_64`)**: Native SDL2 + OpenGL 3.3 Core, **Apple VideoToolbox** hardware H.264 decode, GPU BT.709 NV12→RGB + AMD FidelityFX CAS / Lanczos3 GLSL shaders, CoreAudio/SDL2 low-latency Opus audio, self-contained `.app` / `.dmg` with automatic in-place updates.
+  - **Linux Desktop & Steam Deck / SteamOS (`x86_64`)**: Native SDL2 + OpenGL 3.3 Core, **VA-API** hardware H.264 decode, GPU BT.709 NV12→RGB + AMD FidelityFX CAS / Lanczos3 GLSL shaders, PipeWire/SDL2 low-latency Opus audio, native SDL2 GameController + Steam Deck chords — released as both a universal single-file **`.AppImage`** and a portable SteamOS **`.tar.gz`** (zero `sudo` required).
 - **Moonlight-Grade WebRTC Tuning**:
   - Custom `XboxRtcpSession`: accurate RFC 3550 Receiver Reports, active **RTCP REMB** high-bitrate feedback (up to 40–50 Mbps on LAN), **RFC 4585 Generic NACK** 1–2 ms LAN packet loss recovery, and **unordered low-latency SCTP input** (`zero head-of-line blocking`).
 - **Built-In Host + Client + Network Auto-Tune Suite**:
@@ -80,4 +81,4 @@ git tag v1.0.0
 git push origin v1.0.0
 ```
 
-[release.yml](.github/workflows/release.yml) automatically builds and tests BOTH **SteamOS Linux (`ubuntu-22.04`, glibc 2.35)** and **Windows x64 (`windows-2022`)**, and publishes `XcitedStream-linux-x86_64.tar.gz` and `XcitedStream-windows-x64.exe` directly to GitHub Releases.
+[release.yml](.github/workflows/release.yml) automatically builds and tests **Windows x64 (`windows-2022`)**, **macOS Apple Silicon (`macos-15`)**, **macOS Intel (`macos-15-intel`)**, and **Linux / SteamOS (`ubuntu-22.04`, glibc 2.35)** on every push to `main` and `v*` tag, publishing `.exe`, `.dmg`, `.tar.gz`, `.AppImage`, `SHA256SUMS.txt`, and `update-manifest.json` directly to GitHub Releases.

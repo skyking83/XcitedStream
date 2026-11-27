@@ -10,6 +10,9 @@
 #include <mbedtls/platform_util.h>
 #include <mbedtls/sha256.h>
 #include <sys/stat.h>
+#ifdef __APPLE__
+#include <unistd.h>
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -37,6 +40,7 @@ constexpr size_t kVaultIvSize = 12;
 constexpr size_t kVaultTagSize = 16;
 constexpr size_t kVaultHeaderSize = sizeof(kVaultMagic) + kVaultIvSize + kVaultTagSize;
 
+#if !defined(_WIN32) && !defined(__APPLE__)
 std::string readTrimmedFirstLine(const char* path) {
     std::ifstream ifs(path);
     if (!ifs.is_open()) return {};
@@ -48,12 +52,27 @@ std::string readTrimmedFirstLine(const char* path) {
     }
     return line;
 }
+#endif
 
 bool deriveVaultKey(uint8_t outKey[32]) {
-    std::string machineId = readTrimmedFirstLine("/etc/machine-id");
+    std::string machineId;
+#ifdef __APPLE__
+    uuid_t hostUuid{};
+    timespec ts{1, 0};
+    if (::gethostuuid(hostUuid, &ts) == 0) {
+        static constexpr char kHex[] = "0123456789abcdef";
+        machineId.reserve(32);
+        for (unsigned char b : hostUuid) {
+            machineId.push_back(kHex[(b >> 4) & 0x0F]);
+            machineId.push_back(kHex[b & 0x0F]);
+        }
+    }
+#else
+    machineId = readTrimmedFirstLine("/etc/machine-id");
     if (machineId.empty()) {
         machineId = readTrimmedFirstLine("/var/lib/dbus/machine-id");
     }
+#endif
     const char* userEnv = std::getenv("USER");
     std::string seed;
     seed.reserve(sizeof(kVaultEntropy) + machineId.size() + (userEnv ? std::strlen(userEnv) : 0));

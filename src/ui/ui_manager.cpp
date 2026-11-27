@@ -77,6 +77,10 @@ void openUrlOrPath(const std::string& target) {
     if (target.empty()) return;
 #ifdef _WIN32
     ShellExecuteA(nullptr, "open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+#elif defined(__APPLE__)
+    std::string cmd = "open '" + target + "' >/dev/null 2>&1 &";
+    int rc = std::system(cmd.c_str());
+    (void)rc;
 #else
     // Safe background launch on Linux desktop (no-op if no desktop handler in Game Mode)
     std::string cmd = "xdg-open '" + target + "' >/dev/null 2>&1 &";
@@ -702,6 +706,27 @@ void UiManager::loadFonts() {
     const char* semiCandidates[] = { "C:\\Windows\\Fonts\\seguisb.ttf" };
     const char* boldCandidates[] = { "C:\\Windows\\Fonts\\segoeuib.ttf" };
     const char* monoCandidates[] = { "C:\\Windows\\Fonts\\CascadiaMono.ttf", "C:\\Windows\\Fonts\\consola.ttf" };
+#elif defined(__APPLE__)
+    const char* regCandidates[] = {
+        "/System/Library/Fonts/SFNS.ttf",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+    };
+    const char* semiCandidates[] = {
+        "/System/Library/Fonts/SFNS.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+    };
+    const char* boldCandidates[] = {
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        "/System/Library/Fonts/SFNS.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+    };
+    const char* monoCandidates[] = {
+        "/System/Library/Fonts/SFNSMono.ttf",
+        "/System/Library/Fonts/Menlo.ttc",
+        "/System/Library/Fonts/Supplemental/Courier New.ttf",
+    };
 #else
     const char* regCandidates[] = {
         "/usr/share/fonts/noto/NotoSans-Regular.ttf",
@@ -1224,8 +1249,10 @@ void UiManager::renderSidebar(UiViewState& viewState, const UiCallbacks& callbac
         const std::string verTag = AutoUpdater::currentCommit();
 #ifdef _WIN32
         ImGui::TextColored(kColEmeraldHi, "D3D11 · v%s (%s)", AutoUpdater::currentVersion().c_str(), verTag.c_str());
+#elif defined(__APPLE__)
+        ImGui::TextColored(kColEmeraldHi, "macOS · v%s (%s)", AutoUpdater::currentVersion().c_str(), verTag.c_str());
 #else
-        ImGui::TextColored(kColEmeraldHi, "SteamOS · v%s (%s)", AutoUpdater::currentVersion().c_str(), verTag.c_str());
+        ImGui::TextColored(kColEmeraldHi, "Linux · v%s (%s)", AutoUpdater::currentVersion().c_str(), verTag.c_str());
 #endif
         ImGui::PopFont();
         ImGui::EndGroup();

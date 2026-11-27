@@ -11,6 +11,10 @@
 #include <windows.h>
 #include <shlobj.h>
 #include <shellapi.h>
+#elif defined(__APPLE__)
+#include <limits.h>
+#include <mach-o/dyld.h>
+#include <unistd.h>
 #else
 #include <limits.h>
 #include <unistd.h>
@@ -36,6 +40,19 @@ std::string getExecutableDir() {
     if (n == 0 || n >= MAX_PATH) return ".";
     std::filesystem::path p(buf);
     return wideToUtf8(p.parent_path().wstring());
+}
+#elif defined(__APPLE__)
+std::string getExecutableDir() {
+    uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    if (size == 0) return ".";
+    std::string buf(size, '\0');
+    if (_NSGetExecutablePath(buf.data(), &size) != 0) return ".";
+    std::error_code ec;
+    std::filesystem::path p = std::filesystem::weakly_canonical(std::filesystem::path(buf.c_str()), ec);
+    if (ec) p = std::filesystem::path(buf.c_str());
+    std::string parent = p.parent_path().string();
+    return parent.empty() ? "." : parent;
 }
 #else
 std::string getExecutableDir() {
@@ -84,11 +101,22 @@ std::string ConfigManager::getAppDataDir() {
     std::error_code ec;
     std::filesystem::create_directories(result, ec);
     return result;
+#elif defined(__APPLE__)
+    const char* home = std::getenv("HOME");
+    std::string result = (home && *home)
+                             ? (std::string(home) + "/Library/Application Support/XcitedStream")
+                             : "./XcitedStreamData";
+    std::error_code ec;
+    std::filesystem::create_directories(result, ec);
+    return result;
 #else
-    // Prefer portable data folder next to executable when writable
-    std::string portableDir = getExecutableDir() + "/data";
-    if (ensureWritableDir(portableDir)) {
-        return portableDir;
+    // Prefer portable data folder next to executable when writable (skip read-only AppImage mount)
+    const char* appImage = std::getenv("APPIMAGE");
+    if (!appImage || !*appImage) {
+        std::string portableDir = getExecutableDir() + "/data";
+        if (ensureWritableDir(portableDir)) {
+            return portableDir;
+        }
     }
 
     std::string result;
@@ -125,10 +153,21 @@ std::string ConfigManager::getDefaultCaptureDir() {
     std::error_code ec;
     std::filesystem::create_directories(result, ec);
     return result;
+#elif defined(__APPLE__)
+    const char* home = std::getenv("HOME");
+    std::string result = (home && *home)
+                             ? (std::string(home) + "/Movies/XcitedStream")
+                             : (getAppDataDir() + "/captures");
+    std::error_code ec;
+    std::filesystem::create_directories(result, ec);
+    return result;
 #else
-    std::string portableCaptures = getExecutableDir() + "/captures";
-    if (ensureWritableDir(portableCaptures)) {
-        return portableCaptures;
+    const char* appImage = std::getenv("APPIMAGE");
+    if (!appImage || !*appImage) {
+        std::string portableCaptures = getExecutableDir() + "/captures";
+        if (ensureWritableDir(portableCaptures)) {
+            return portableCaptures;
+        }
     }
 
     std::string result;

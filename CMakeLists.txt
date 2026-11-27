@@ -29,6 +29,10 @@ add_compile_definitions(
     XCITED_UPDATE_REPO="${XCITED_UPDATE_REPO}"
 )
 
+if(APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "13.0" CACHE STRING "Minimum macOS deployment target")
+endif()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -48,6 +52,9 @@ if(MSVC)
     )
 else()
     add_compile_options(-Wall -Wextra -Wno-unused-parameter)
+    if(APPLE)
+        add_compile_definitions(GL_SILENCE_DEPRECATION)
+    endif()
 endif()
 
 include(FetchContent)
@@ -272,10 +279,12 @@ else()
         CURL::libcurl
         ZLIB::ZLIB
         pthread
-        dl
     )
+    if(NOT APPLE)
+        target_link_libraries(xcited_core PUBLIC dl)
+    endif()
 
-    # Native Linux / SteamOS (Steam Deck) Executable
+    # Native Linux / SteamOS / macOS Executable
     add_executable(XcitedStream
         src/main_linux.cpp
     )

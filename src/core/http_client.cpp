@@ -524,7 +524,11 @@ HttpResponse HttpClient::request(
     char errBuf[CURL_ERROR_SIZE]{};
     curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errBuf);
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+#ifdef __APPLE__
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "XcitedStream/1.0 (Macintosh; Mac OS X)");
+#else
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "XcitedStream/1.0 (X11; Linux x86_64)");
+#endif
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, static_cast<long>(timeoutMs));
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, static_cast<long>(timeoutMs));
@@ -622,7 +626,11 @@ HttpDownloadResult HttpClient::downloadToFile(
     char errBuf[CURL_ERROR_SIZE]{};
     curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errBuf);
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+#ifdef __APPLE__
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "XcitedStream/1.0 (Macintosh; Mac OS X)");
+#else
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "XcitedStream/1.0 (X11; Linux x86_64)");
+#endif
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 15000L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, static_cast<long>(timeoutMs));

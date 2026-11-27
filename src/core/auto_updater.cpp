@@ -21,6 +21,11 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#elif defined(__APPLE__)
+#include <limits.h>
+#include <mach-o/dyld.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #else
 #include <limits.h>
 #include <sys/stat.h>
@@ -75,6 +80,15 @@ std::string getCurrentExecutablePath() {
     std::string out(len, '\0');
     WideCharToMultiByte(CP_UTF8, 0, buf, static_cast<int>(n), out.data(), len, nullptr, nullptr);
     return out;
+#elif defined(__APPLE__)
+    uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    if (size == 0) return {};
+    std::string buf(size, '\0');
+    if (_NSGetExecutablePath(buf.data(), &size) != 0) return {};
+    std::error_code ec;
+    std::filesystem::path p = std::filesystem::weakly_canonical(std::filesystem::path(buf.c_str()), ec);
+    return ec ? std::string(buf.c_str()) : p.string();
 #else
     char buf[PATH_MAX]{};
     const ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
@@ -83,6 +97,23 @@ std::string getCurrentExecutablePath() {
     return std::string(buf);
 #endif
 }
+
+#ifdef __APPLE__
+// If running inside ".../XcitedStream.app/Contents/MacOS/XcitedStream", returns ".../XcitedStream.app"
+std::filesystem::path detectMacAppBundlePath(const std::string& exePath) {
+    std::filesystem::path p(exePath);
+    if (p.has_parent_path() && p.parent_path().filename() == "MacOS") {
+        std::filesystem::path contents = p.parent_path().parent_path();
+        if (contents.filename() == "Contents" && contents.has_parent_path()) {
+            std::filesystem::path appBundle = contents.parent_path();
+            if (appBundle.extension() == ".app") {
+                return appBundle;
+            }
+        }
+    }
+    return {};
+}
+#endif
 
 std::string getTokenVaultPath() {
 #ifdef _WIN32
@@ -170,12 +201,37 @@ std::string AutoUpdater::defaultRepo() {
     return XCITED_UPDATE_REPO;
 }
 
-std::string AutoUpdater::platformAssetName() {
+UpdateTarget AutoUpdater::currentTarget() {
 #ifdef _WIN32
-    return "XcitedStream-windows-x64.exe";
+    return UpdateTarget::WindowsX64;
+#elif defined(__APPLE__)
+#if defined(__aarch64__) || defined(__arm64__)
+    return UpdateTarget::MacOsArm64;
 #else
-    return "XcitedStream-linux-x86_64.tar.gz";
+    return UpdateTarget::MacOsX64;
 #endif
+#else
+    const char* appImage = std::getenv("APPIMAGE");
+    if (appImage && *appImage) {
+        return UpdateTarget::LinuxAppImage;
+    }
+    return UpdateTarget::LinuxTarGz;
+#endif
+}
+
+std::string AutoUpdater::assetNameForTarget(UpdateTarget target) {
+    switch (target) {
+        case UpdateTarget::WindowsX64:    return "XcitedStream-windows-x64.exe";
+        case UpdateTarget::LinuxTarGz:    return "XcitedStream-linux-x86_64.tar.gz";
+        case UpdateTarget::LinuxAppImage: return "XcitedStream-linux-x86_64.AppImage";
+        case UpdateTarget::MacOsArm64:    return "XcitedStream-macos-arm64.tar.gz";
+        case UpdateTarget::MacOsX64:      return "XcitedStream-macos-x86_64.tar.gz";
+    }
+    return "XcitedStream-linux-x86_64.tar.gz";
+}
+
+std::string AutoUpdater::platformAssetName() {
+    return assetNameForTarget(currentTarget());
 }
 
 void AutoUpdater::cleanupPreviousUpdate() {
@@ -185,6 +241,15 @@ void AutoUpdater::cleanupPreviousUpdate() {
     if (!exePath.empty()) {
         std::filesystem::remove(std::filesystem::path(exePath + ".old"), ec);
         std::filesystem::remove(std::filesystem::path(exePath + ".new"), ec);
+    }
+#elif defined(__APPLE__)
+    const std::filesystem::path staging = std::filesystem::path(ConfigManager::getAppDataDir()) / "update_staging";
+    std::filesystem::remove_all(staging, ec);
+    if (!exePath.empty()) {
+        const auto appBundle = detectMacAppBundlePath(exePath);
+        if (!appBundle.empty()) {
+            std::filesystem::remove_all(std::filesystem::path(appBundle.string() + ".old"), ec);
+        }
     }
 #else
     const std::filesystem::path staging = std::filesystem::path(ConfigManager::getAppDataDir()) / "update_staging";
@@ -262,13 +327,12 @@ bool AutoUpdater::isDifferentCommit(const std::string& localCommit, const std::s
     const std::string rem = shortSha(remoteCommit);
     if (rem.empty()) return false;
     if (loc.empty() || loc == "dev" || loc == "local" || loc == "unknown") {
-        // Local dev builds should not auto-overwrite unless explicitly triggered; still report available if remote is valid hex
         return true;
     }
     return loc != rem;
 }
 
-bool AutoUpdater::parseManifestJson(const std::string& jsonBody, bool isWindows, UpdateInfo& outInfo) {
+bool AutoUpdater::parseManifestJson(const std::string& jsonBody, UpdateTarget target, UpdateInfo& outInfo) {
     try {
         json j = json::parse(jsonBody);
         if (!j.is_object()) return false;
@@ -280,15 +344,39 @@ bool AutoUpdater::parseManifestJson(const std::string& jsonBody, bool isWindows,
             outInfo.shortCommit = shortSha(outInfo.commit);
         }
         outInfo.publishedAt = j.value("publishedAt", outInfo.publishedAt);
-        if (isWindows) {
-            const std::string a = j.value("windowsAsset", std::string());
-            if (!a.empty()) outInfo.assetName = a;
-            outInfo.expectedSha256 = toLowerCopy(j.value("windowsSha256", std::string()));
-        } else {
-            const std::string a = j.value("linuxAsset", std::string());
-            if (!a.empty()) outInfo.assetName = a;
-            outInfo.expectedSha256 = toLowerCopy(j.value("linuxSha256", std::string()));
+
+        const char* assetKey = "linuxAsset";
+        const char* shaKey = "linuxSha256";
+        switch (target) {
+            case UpdateTarget::WindowsX64:
+                assetKey = "windowsAsset";
+                shaKey = "windowsSha256";
+                break;
+            case UpdateTarget::LinuxTarGz:
+                assetKey = "linuxAsset";
+                shaKey = "linuxSha256";
+                break;
+            case UpdateTarget::LinuxAppImage:
+                assetKey = "linuxAppImageAsset";
+                shaKey = "linuxAppImageSha256";
+                break;
+            case UpdateTarget::MacOsArm64:
+                assetKey = "macosArm64Asset";
+                shaKey = "macosArm64Sha256";
+                break;
+            case UpdateTarget::MacOsX64:
+                assetKey = "macosX64Asset";
+                shaKey = "macosX64Sha256";
+                break;
         }
+
+        const std::string a = j.value(assetKey, std::string());
+        if (!a.empty()) {
+            outInfo.assetName = a;
+        } else if (outInfo.assetName.empty()) {
+            outInfo.assetName = assetNameForTarget(target);
+        }
+        outInfo.expectedSha256 = toLowerCopy(j.value(shaKey, std::string()));
         return !outInfo.shortCommit.empty();
     } catch (...) {
         return false;
@@ -319,11 +407,12 @@ UpdateCheckResult AutoUpdater::checkForUpdates(const std::string& repo, const st
 
     try {
         json rel = json::parse(resp.body);
+        const UpdateTarget target = currentTarget();
         UpdateInfo info;
         info.tag = rel.value("tag_name", std::string());
         info.publishedAt = rel.value("published_at", std::string());
         info.version = currentVersion();
-        info.assetName = platformAssetName();
+        info.assetName = assetNameForTarget(target);
 
         std::string manifestBrowserUrl;
         std::string manifestApiUrl;
@@ -346,21 +435,15 @@ UpdateCheckResult AutoUpdater::checkForUpdates(const std::string& repo, const st
             }
         }
 
-        // Prefer update-manifest.json for exact commit SHA + SHA-256 checksums
         if (!manifestApiUrl.empty() || !manifestBrowserUrl.empty()) {
             const bool useApi = !token.empty() && !manifestApiUrl.empty();
             const std::string mUrl = useApi ? manifestApiUrl : manifestBrowserUrl;
             const auto mResp = http.get(mUrl, makeGitHubApiHeaders(token, useApi), 15000, true);
             if (mResp.ok()) {
-#ifdef _WIN32
-                parseManifestJson(mResp.body, true, info);
-#else
-                parseManifestJson(mResp.body, false, info);
-#endif
+                parseManifestJson(mResp.body, target, info);
             }
         }
 
-        // Fallback if release doesn't include update-manifest.json yet (e.g. initial v1.0.0)
         if (info.shortCommit.empty()) {
             const std::string targetCommitish = rel.value("target_commitish", std::string());
             if (targetCommitish.size() >= 7 && targetCommitish != "main" && targetCommitish != "master") {
@@ -389,10 +472,8 @@ UpdateCheckResult AutoUpdater::checkForUpdates(const std::string& repo, const st
         result.ok = true;
         result.info = info;
 
-        // Determine whether this remote build is newer/different than our running binary
         const std::string localSha = currentCommit();
         if (info.shortCommit == info.tag && info.tag == ("v" + currentVersion())) {
-            // Legacy tagged release without manifest matching our version
             result.updateAvailable = false;
         } else if (wasCommitRecentlyApplied(info.shortCommit)) {
             LOG_INFO("Updater", "Commit " + info.shortCommit + " was just applied; skipping re-apply.");
@@ -419,6 +500,7 @@ bool AutoUpdater::downloadAndStage(
     outError.clear();
     outStagedPath.clear();
 
+    const UpdateTarget target = currentTarget();
     const std::string exePath = getCurrentExecutablePath();
     if (exePath.empty()) {
         outError = "Could not determine running executable path.";
@@ -459,26 +541,26 @@ bool AutoUpdater::downloadAndStage(
         return false;
     }
 
-    // Verify magic bytes (PE 'MZ' on Windows, gzip 0x1F 0x8B on Linux)
+    // Verify file magic bytes for each distribution format
     {
         std::ifstream f(std::filesystem::path(downloadTarget), std::ios::binary);
-        unsigned char magic[2]{};
-        f.read(reinterpret_cast<char*>(magic), 2);
-#ifdef _WIN32
-        if (f.gcount() != 2 || magic[0] != 'M' || magic[1] != 'Z') {
+        unsigned char magic[4]{};
+        f.read(reinterpret_cast<char*>(magic), 4);
+        const std::streamsize got = f.gcount();
+        bool validHeader = false;
+        if (target == UpdateTarget::WindowsX64) {
+            validHeader = (got >= 2 && magic[0] == 'M' && magic[1] == 'Z');
+        } else if (target == UpdateTarget::LinuxAppImage) {
+            validHeader = (got >= 4 && magic[0] == 0x7F && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F');
+        } else {
+            validHeader = (got >= 2 && magic[0] == 0x1F && magic[1] == 0x8B);
+        }
+        if (!validHeader) {
             std::error_code remEc;
             std::filesystem::remove(downloadTarget, remEc);
-            outError = "Downloaded Windows binary failed PE header check.";
+            outError = "Downloaded update failed binary header verification.";
             return false;
         }
-#else
-        if (f.gcount() != 2 || magic[0] != 0x1F || magic[1] != 0x8B) {
-            std::error_code remEc;
-            std::filesystem::remove(downloadTarget, remEc);
-            outError = "Downloaded Linux tarball failed gzip header check.";
-            return false;
-        }
-#endif
     }
 
     // Verify SHA-256 checksum if provided by update-manifest.json
@@ -494,18 +576,42 @@ bool AutoUpdater::downloadAndStage(
         LOG_INFO("Updater", "SHA-256 verified OK: " + actualSha.substr(0, 16) + "...");
     }
 
-#ifndef _WIN32
-    // Extract tarball into stagingDir/extracted and verify XcitedStream binary is inside
+#ifdef _WIN32
+    outStagedPath = downloadTarget;
+#else
+    if (target == UpdateTarget::LinuxAppImage) {
+        outStagedPath = downloadTarget;
+        return true;
+    }
+
     const std::filesystem::path extractDir = stagingDir / "extracted";
     std::filesystem::create_directories(extractDir, ec);
     const std::string cmd = "tar -xzf '" + downloadTarget + "' -C '" + extractDir.string() + "'";
     const int rc = std::system(cmd.c_str());
     if (rc != 0) {
         std::filesystem::remove_all(stagingDir, ec);
-        outError = "Failed to extract SteamOS update archive (tar exit " + std::to_string(rc) + ").";
+        outError = "Failed to extract update archive (tar exit " + std::to_string(rc) + ").";
         return false;
     }
 
+#ifdef __APPLE__
+    std::filesystem::path appBundle = extractDir / "XcitedStream.app";
+    if (!std::filesystem::exists(appBundle / "Contents" / "MacOS" / "XcitedStream")) {
+        for (const auto& entry : std::filesystem::directory_iterator(extractDir, ec)) {
+            if (entry.is_directory() && entry.path().extension() == ".app" &&
+                std::filesystem::exists(entry.path() / "Contents" / "MacOS" / "XcitedStream")) {
+                appBundle = entry.path();
+                break;
+            }
+        }
+    }
+    if (!std::filesystem::exists(appBundle / "Contents" / "MacOS" / "XcitedStream")) {
+        std::filesystem::remove_all(stagingDir, ec);
+        outError = "Extracted macOS update archive is missing XcitedStream.app.";
+        return false;
+    }
+    outStagedPath = appBundle.string();
+#else
     std::filesystem::path payloadRoot = extractDir;
     if (!std::filesystem::exists(payloadRoot / "XcitedStream")) {
         for (const auto& entry : std::filesystem::directory_iterator(extractDir, ec)) {
@@ -521,8 +627,7 @@ bool AutoUpdater::downloadAndStage(
         return false;
     }
     outStagedPath = payloadRoot.string();
-#else
-    outStagedPath = downloadTarget;
+#endif
 #endif
 
     return true;
@@ -555,7 +660,6 @@ bool AutoUpdater::applyStagedUpdate(
 
     if (!MoveFileExW(wNew.c_str(), wCur.c_str(), MOVEFILE_REPLACE_EXISTING)) {
         const DWORD err = GetLastError();
-        // Roll back immediately so the app is never left missing
         MoveFileExW(wOld.c_str(), wCur.c_str(), MOVEFILE_REPLACE_EXISTING);
         outError = "Failed to install new executable (Win32 error " + std::to_string(err) + "). Rolled back.";
         return false;
@@ -564,8 +668,87 @@ bool AutoUpdater::applyStagedUpdate(
     recordAppliedCommit(info.shortCommit);
     LOG_INFO("Updater", "Windows binary atomically replaced with commit " + info.shortCommit + ".");
     return true;
+#elif defined(__APPLE__)
+    std::error_code ec;
+    const std::filesystem::path currentApp = detectMacAppBundlePath(exePath);
+    const std::filesystem::path stagedApp(stagedPath);
+    if (!currentApp.empty() && std::filesystem::exists(stagedApp / "Contents" / "MacOS" / "XcitedStream")) {
+        const std::filesystem::path backupApp(currentApp.string() + ".old");
+        std::filesystem::remove_all(backupApp, ec);
+
+        std::filesystem::rename(currentApp, backupApp, ec);
+        if (ec) {
+            outError = "Cannot replace XcitedStream.app (check write permissions on " +
+                       currentApp.parent_path().string() + "): " + ec.message();
+            return false;
+        }
+
+        // Move or copy new .app bundle into place
+        std::filesystem::rename(stagedApp, currentApp, ec);
+        if (ec) {
+            ec.clear();
+            std::filesystem::copy(stagedApp, currentApp,
+                                  std::filesystem::copy_options::recursive |
+                                  std::filesystem::copy_options::copy_symlinks, ec);
+        }
+        if (ec) {
+            // Roll back on failure
+            std::filesystem::remove_all(currentApp, ec);
+            std::filesystem::rename(backupApp, currentApp, ec);
+            outError = "Failed installing updated XcitedStream.app; rolled back.";
+            return false;
+        }
+
+        ::chmod((currentApp / "Contents" / "MacOS" / "XcitedStream").c_str(), 0755);
+        recordAppliedCommit(info.shortCommit);
+        LOG_INFO("Updater", "macOS app bundle atomically updated to commit " + info.shortCommit + ".");
+        return true;
+    }
+
+    // Fallback when running standalone CLI binary outside .app
+    const std::filesystem::path stagedBin = stagedApp / "Contents" / "MacOS" / "XcitedStream";
+    const std::filesystem::path tmpBin(exePath + ".new");
+    std::filesystem::copy_file(stagedBin, tmpBin, std::filesystem::copy_options::overwrite_existing, ec);
+    if (ec) {
+        outError = "Failed staging macOS binary: " + ec.message();
+        return false;
+    }
+    ::chmod(tmpBin.c_str(), 0755);
+    std::filesystem::rename(tmpBin, exePath, ec);
+    if (ec) {
+        std::filesystem::remove(tmpBin, ec);
+        outError = "Failed replacing macOS binary: " + ec.message();
+        return false;
+    }
+    recordAppliedCommit(info.shortCommit);
+    return true;
 #else
     std::error_code ec;
+    if (currentTarget() == UpdateTarget::LinuxAppImage) {
+        const char* appImageEnv = std::getenv("APPIMAGE");
+        if (!appImageEnv || !*appImageEnv) {
+            outError = "APPIMAGE environment variable not set.";
+            return false;
+        }
+        const std::filesystem::path targetAppImage(appImageEnv);
+        const std::filesystem::path tmpSibling(targetAppImage.string() + ".new");
+        std::filesystem::copy_file(stagedPath, tmpSibling, std::filesystem::copy_options::overwrite_existing, ec);
+        if (ec) {
+            outError = "Failed staging updated AppImage next to " + targetAppImage.string() + ": " + ec.message();
+            return false;
+        }
+        ::chmod(tmpSibling.c_str(), 0755);
+        std::filesystem::rename(tmpSibling, targetAppImage, ec);
+        if (ec) {
+            std::filesystem::remove(tmpSibling, ec);
+            outError = "Failed replacing AppImage: " + ec.message();
+            return false;
+        }
+        recordAppliedCommit(info.shortCommit);
+        LOG_INFO("Updater", "Linux AppImage atomically updated to commit " + info.shortCommit + ".");
+        return true;
+    }
+
     const std::filesystem::path installDir = std::filesystem::path(exePath).parent_path();
     const std::filesystem::path payloadRoot(stagedPath);
 
@@ -574,7 +757,6 @@ bool AutoUpdater::applyStagedUpdate(
         return false;
     }
 
-    // Swap lib/ safely (keeping old libs alive in memory for current process until execv)
     if (std::filesystem::exists(payloadRoot / "lib")) {
         const std::filesystem::path oldLib = installDir / "lib.old";
         std::filesystem::remove_all(oldLib, ec);
@@ -585,7 +767,6 @@ bool AutoUpdater::applyStagedUpdate(
                               std::filesystem::copy_options::recursive |
                               std::filesystem::copy_options::overwrite_existing, ec);
         if (ec) {
-            // Roll back lib/
             std::filesystem::remove_all(installDir / "lib", ec);
             if (std::filesystem::exists(oldLib)) {
                 std::filesystem::rename(oldLib, installDir / "lib", ec);
@@ -595,7 +776,6 @@ bool AutoUpdater::applyStagedUpdate(
         }
     }
 
-    // Update resources/ and scripts/ (never touches data/ or captures/)
     for (const char* sub : {"resources", "scripts"}) {
         if (std::filesystem::exists(payloadRoot / sub)) {
             std::filesystem::copy(payloadRoot / sub, installDir / sub,
@@ -616,7 +796,6 @@ bool AutoUpdater::applyStagedUpdate(
         ::chmod((installDir / "scripts" / "add_to_steam.py").c_str(), 0755);
     }
 
-    // Atomically replace ELF binary (copy to temp sibling in same filesystem, then rename over XcitedStream)
     const std::filesystem::path tmpBin = installDir / ".XcitedStream.new";
     std::filesystem::copy_file(payloadRoot / "XcitedStream", tmpBin,
                                std::filesystem::copy_options::overwrite_existing, ec);
@@ -664,9 +843,26 @@ bool AutoUpdater::relaunchLinux(int argc, char** argv) {
     const std::string exePath = getCurrentExecutablePath();
     if (exePath.empty()) return false;
 
-    const std::filesystem::path installDir = std::filesystem::path(exePath).parent_path();
-    const std::filesystem::path wrapperSh = installDir / "XcitedStream.sh";
-    const std::string target = std::filesystem::exists(wrapperSh) ? wrapperSh.string() : exePath;
+#ifdef __APPLE__
+    const auto appBundle = detectMacAppBundlePath(exePath);
+    if (!appBundle.empty()) {
+        const std::string cmd = "open -n '" + appBundle.string() + "'";
+        LOG_INFO("Updater", "Relaunching macOS app bundle: " + appBundle.string());
+        const int rc = std::system(cmd.c_str());
+        return rc == 0;
+    }
+    const std::string target = exePath;
+#else
+    std::string target;
+    const char* appImageEnv = std::getenv("APPIMAGE");
+    if (appImageEnv && *appImageEnv) {
+        target = appImageEnv;
+    } else {
+        const std::filesystem::path installDir = std::filesystem::path(exePath).parent_path();
+        const std::filesystem::path wrapperSh = installDir / "XcitedStream.sh";
+        target = std::filesystem::exists(wrapperSh) ? wrapperSh.string() : exePath;
+    }
+#endif
 
     std::vector<char*> newArgv;
     newArgv.push_back(const_cast<char*>(target.c_str()));
@@ -679,7 +875,6 @@ bool AutoUpdater::relaunchLinux(int argc, char** argv) {
 
     LOG_INFO("Updater", "Exec-relaunching updated client in-place: " + target);
     ::execv(target.c_str(), newArgv.data());
-    // Only returns on error
     LOG_ERROR("Updater", "execv failed for " + target);
     return false;
 }

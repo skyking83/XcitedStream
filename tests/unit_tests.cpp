@@ -440,19 +440,40 @@ void testAutoUpdaterManifestAndSha256() {
       "windowsAsset": "XcitedStream-windows-x64.exe",
       "windowsSha256": "1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff",
       "linuxAsset": "XcitedStream-linux-x86_64.tar.gz",
-      "linuxSha256": "ffffeeeeddddccccbbbbaaaa0000999988887777666655554444333322221111"
+      "linuxSha256": "ffffeeeeddddccccbbbbaaaa0000999988887777666655554444333322221111",
+      "linuxAppImageAsset": "XcitedStream-linux-x86_64.AppImage",
+      "linuxAppImageSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "macosArm64Asset": "XcitedStream-macos-arm64.tar.gz",
+      "macosArm64Sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "macosX64Asset": "XcitedStream-macos-x86_64.tar.gz",
+      "macosX64Sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
     })";
 
     UpdateInfo winInfo;
-    EXPECT_TRUE(AutoUpdater::parseManifestJson(manifest, true, winInfo));
+    EXPECT_TRUE(AutoUpdater::parseManifestJson(manifest, UpdateTarget::WindowsX64, winInfo));
     EXPECT_EQ(winInfo.shortCommit, std::string("abcdef1"));
     EXPECT_EQ(winInfo.assetName, std::string("XcitedStream-windows-x64.exe"));
     EXPECT_EQ(winInfo.expectedSha256, std::string("1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff"));
 
     UpdateInfo linInfo;
-    EXPECT_TRUE(AutoUpdater::parseManifestJson(manifest, false, linInfo));
+    EXPECT_TRUE(AutoUpdater::parseManifestJson(manifest, UpdateTarget::LinuxTarGz, linInfo));
     EXPECT_EQ(linInfo.assetName, std::string("XcitedStream-linux-x86_64.tar.gz"));
     EXPECT_EQ(linInfo.expectedSha256, std::string("ffffeeeeddddccccbbbbaaaa0000999988887777666655554444333322221111"));
+
+    UpdateInfo appImgInfo;
+    EXPECT_TRUE(AutoUpdater::parseManifestJson(manifest, UpdateTarget::LinuxAppImage, appImgInfo));
+    EXPECT_EQ(appImgInfo.assetName, std::string("XcitedStream-linux-x86_64.AppImage"));
+    EXPECT_EQ(appImgInfo.expectedSha256, std::string("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+
+    UpdateInfo macArmInfo;
+    EXPECT_TRUE(AutoUpdater::parseManifestJson(manifest, UpdateTarget::MacOsArm64, macArmInfo));
+    EXPECT_EQ(macArmInfo.assetName, std::string("XcitedStream-macos-arm64.tar.gz"));
+    EXPECT_EQ(macArmInfo.expectedSha256, std::string("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+
+    UpdateInfo macX64Info;
+    EXPECT_TRUE(AutoUpdater::parseManifestJson(manifest, UpdateTarget::MacOsX64, macX64Info));
+    EXPECT_EQ(macX64Info.assetName, std::string("XcitedStream-macos-x86_64.tar.gz"));
+    EXPECT_EQ(macX64Info.expectedSha256, std::string("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"));
 
     EXPECT_TRUE(!AutoUpdater::isDifferentCommit("abcdef1", "ABCDEF1234567890"));
     EXPECT_TRUE(AutoUpdater::isDifferentCommit("58b0a81", "abcdef1234567890"));

@@ -24,6 +24,14 @@ std::string avErrToString(int errnum) {
     return std::string(buf);
 }
 
+#ifdef __APPLE__
+constexpr AVHWDeviceType kTargetHwDeviceType = AV_HWDEVICE_TYPE_VIDEOTOOLBOX;
+constexpr AVPixelFormat kTargetHwPixFmt = AV_PIX_FMT_VIDEOTOOLBOX;
+#else
+constexpr AVHWDeviceType kTargetHwDeviceType = AV_HWDEVICE_TYPE_VAAPI;
+constexpr AVPixelFormat kTargetHwPixFmt = AV_PIX_FMT_VAAPI;
+#endif
+
 enum AVPixelFormat selectVaapiPixFmt(AVCodecContext* ctx, const enum AVPixelFormat* pixFmts) {
     if (!pixFmts) {
         return AV_PIX_FMT_NONE;
@@ -32,14 +40,14 @@ enum AVPixelFormat selectVaapiPixFmt(AVCodecContext* ctx, const enum AVPixelForm
     const bool hasHwDevice = (ctx && ctx->hw_device_ctx != nullptr);
     if (hasHwDevice) {
         for (const enum AVPixelFormat* p = pixFmts; *p != AV_PIX_FMT_NONE; ++p) {
-            if (*p == AV_PIX_FMT_VAAPI) {
-                return AV_PIX_FMT_VAAPI;
+            if (*p == kTargetHwPixFmt) {
+                return kTargetHwPixFmt;
             }
         }
-        LOG_WARN("VaapiDecoder", "VA-API pixel format not offered for stream; falling back to software pixel format.");
+        LOG_WARN("VaapiDecoder", "Hardware pixel format not offered for stream; falling back to software pixel format.");
     }
 
-    // Prefer NV12 or YUV420P if VA-API isn't available
+    // Prefer NV12 or YUV420P if hardware decode isn't available
     for (const enum AVPixelFormat* p = pixFmts; *p != AV_PIX_FMT_NONE; ++p) {
         if (*p == AV_PIX_FMT_NV12 || *p == AV_PIX_FMT_YUV420P || *p == AV_PIX_FMT_YUVJ420P) {
             return *p;
@@ -58,7 +66,7 @@ bool codecSupportsVaapi(const AVCodec* codec) {
             break;
         }
         if ((cfg->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) != 0 &&
-            cfg->device_type == AV_HWDEVICE_TYPE_VAAPI) {
+            cfg->device_type == kTargetHwDeviceType) {
             return true;
         }
     }
@@ -112,6 +120,20 @@ bool VaapiH264Decoder::openCodecContext(bool tryVaapi, uint32_t width, uint32_t 
     vaapiDevicePath_.clear();
 
     if (tryVaapi && codecSupportsVaapi(codec)) {
+#ifdef __APPLE__
+        int err = av_hwdevice_ctx_create(&hwDeviceCtx_, AV_HWDEVICE_TYPE_VIDEOTOOLBOX, nullptr, nullptr, 0);
+        if (err >= 0 && hwDeviceCtx_) {
+            useVaapi = true;
+            vaapiDevicePath_ = "Apple VideoToolbox";
+        } else {
+            LOG_WARN("VaapiDecoder",
+                     "Apple VideoToolbox hardware acceleration unavailable (" + avErrToString(err) +
+                     "); falling back to multi-threaded software H.264 decode.");
+            if (hwDeviceCtx_) {
+                av_buffer_unref(&hwDeviceCtx_);
+            }
+        }
+#else
         int err = av_hwdevice_ctx_create(&hwDeviceCtx_, AV_HWDEVICE_TYPE_VAAPI, "/dev/dri/renderD128", nullptr, 0);
         if (err >= 0 && hwDeviceCtx_) {
             useVaapi = true;
@@ -136,6 +158,7 @@ bool VaapiH264Decoder::openCodecContext(bool tryVaapi, uint32_t width, uint32_t 
                 }
             }
         }
+#endif
     }
 
     ctx_ = avcodec_alloc_context3(codec);
@@ -351,12 +374,12 @@ bool VaapiH264Decoder::decode(const uint8_t* annexB, size_t size, uint64_t ts100
     const AVFrame* planeSrc = hwFrame_;
     bool decodedViaHw = false;
 
-    if (hwFrame_->format == AV_PIX_FMT_VAAPI) {
+    if (hwFrame_->format == kTargetHwPixFmt) {
         av_frame_unref(swFrame_);
         swFrame_->format = AV_PIX_FMT_NV12;
         int xferErr = av_hwframe_transfer_data(swFrame_, hwFrame_, 0);
         if (xferErr < 0) {
-            // Retry letting the VA-API driver choose its preferred download format
+            // Retry letting the hardware driver choose its preferred download format
             av_frame_unref(swFrame_);
             swFrame_->format = AV_PIX_FMT_NONE;
             xferErr = av_hwframe_transfer_data(swFrame_, hwFrame_, 0);
@@ -409,7 +432,11 @@ void VaapiH264Decoder::shutdown() {
 
 std::string VaapiH264Decoder::decoderDescription() const {
     if (hwAccel_) {
+#ifdef __APPLE__
+        return "FFmpeg H.264 VideoToolbox (Apple Hardware)";
+#else
         return "FFmpeg H.264 VA-API (" + (vaapiDevicePath_.empty() ? "default" : vaapiDevicePath_) + ")";
+#endif
     }
     return "FFmpeg H.264 Software (2-thread slice)";
 }
