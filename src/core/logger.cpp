@@ -1,6 +1,7 @@
 #include "core/logger.h"
 
 #include <chrono>
+#include <cstddef>
 #include <ctime>
 #include <iomanip>
 #include <sstream>
