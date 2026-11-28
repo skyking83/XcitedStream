@@ -612,19 +612,26 @@ void StreamSession::runConnectSequence(StreamMode mode, XboxAuth* auth, std::str
         LOG_INFO("WebRTC", "Exchanging " + std::to_string(localCandidates.size()) + " local ICE candidates...");
         std::vector<RemoteIceCandidate> rawRemoteCandidates;
         if (!gssv_.exchangeIce(sessionHandle_, config.video, localCandidates, rawRemoteCandidates, err)) {
-            if (!stopRequested_.load()) {
+            if (!stopRequested_.load() && !handshakeDone_.load() && state_.load() != SessionState::Streaming) {
                 setState(SessionState::Error, "ICE exchange failed: " + err);
             }
             return;
         }
         if (stopRequested_.load()) return;
 
+        // On fast LAN links, ICE + DTLS + Xbox HandshakeAck can complete using SDP-embedded candidates
+        // before GSSV's HTTP ICE exchange returns. Never regress an already-streaming session back to ConnectingICE.
+        if (handshakeDone_.load() || state_.load() == SessionState::Streaming) {
+            LOG_INFO("WebRTC", "Stream already established before ICE HTTP response; skipping late remote candidates.");
+            return;
+        }
+
         const std::vector<RemoteIceCandidate> expandedRemote = SdpUtils::expandRemoteCandidates(rawRemoteCandidates);
         LOG_INFO("WebRTC", "Adding " + std::to_string(expandedRemote.size()) + " remote ICE candidates (from " +
                                std::to_string(rawRemoteCandidates.size()) + " raw)");
 
         for (const auto& cand : expandedRemote) {
-            if (stopRequested_.load()) return;
+            if (stopRequested_.load() || handshakeDone_.load() || state_.load() == SessionState::Streaming) return;
             if (cand.candidate.empty()) continue;
             try {
                 pc_->addRemoteCandidate(rtc::Candidate(cand.candidate, cand.sdpMid));
@@ -633,7 +640,9 @@ void StreamSession::runConnectSequence(StreamMode mode, XboxAuth* auth, std::str
             }
         }
 
-        setState(SessionState::ConnectingICE, "Establishing DTLS/SRTP media link...");
+        if (!stopRequested_.load() && !handshakeDone_.load() && state_.load() != SessionState::Streaming) {
+            setState(SessionState::ConnectingICE, "Establishing DTLS/SRTP media link...");
+        }
     } catch (const std::exception& e) {
         if (!stopRequested_.load()) {
             setState(SessionState::Error, std::string("Connection error: ") + e.what());
@@ -1306,6 +1315,13 @@ void StreamSession::keepaliveLoopThread() {
 }
 
 void StreamSession::setState(SessionState s, const std::string& msg) {
+    const SessionState prev = state_.load();
+    if (prev == SessionState::Streaming &&
+        s != SessionState::Streaming &&
+        s != SessionState::Disconnected &&
+        s != SessionState::Error) {
+        return;
+    }
     state_.store(s);
     {
         std::lock_guard<std::mutex> lock(statusMutex_);
