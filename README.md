@@ -28,12 +28,6 @@ Open **Konsole** in Steam Deck Desktop Mode (or SSH into your Deck) and run:
 curl -fsSL https://raw.githubusercontent.com/skyking83/XcitedStream/main/scripts/install-steamos.sh | bash
 ```
 
-*(If the repository is **private**, pass a GitHub fine-grained Personal Access Token with `Contents: Read`):*
-
-```bash
-GITHUB_TOKEN=ghp_YOUR_TOKEN bash -c 'curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" https://raw.githubusercontent.com/skyking83/XcitedStream/main/scripts/install-steamos.sh | bash'
-```
-
 *(Or, if you copied `XcitedStream-linux-x86_64.tar.gz` over LAN to your Deck, run:)*
 
 ```bash

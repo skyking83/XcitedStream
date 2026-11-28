@@ -3043,35 +3043,6 @@ void UiManager::renderCaptureAppSettingsCards(AppConfig& config, UiViewState& vi
             ImGui::TextColored(kColTextMuted, "Repo: %s", config.updates.repo.c_str());
         }
         ImGui::PopFont();
-
-        drawHairlineDivider();
-        ImGui::PushFont(fontSmall_);
-        ImGui::TextColored(kColTextMuted, "Private Repository Token (optional — stored encrypted in vault)");
-        if (viewState.hasStoredUpdateToken) {
-            ImGui::SameLine(0.0f, 10.0f);
-            drawPillBadge("Token Saved", kColEmeraldTint, kColEmeraldHi, &kColEmerald);
-        }
-        ImGui::PopFont();
-
-        static char sTokenBuf[256] = {};
-        ImGui::SetNextItemWidth(std::min(340.0f, ImGui::GetContentRegionAvail().x - 210.0f));
-        ImGui::InputTextWithHint("##gh_pat", "ghp_... (only needed if repo is private)",
-                                 sTokenBuf, sizeof(sTokenBuf), ImGuiInputTextFlags_Password);
-        ImGui::SameLine(0.0f, 8.0f);
-        if (fluentSecondaryButton("Save Token", ImVec2(104.0f, 32.0f))) {
-            if (callbacks.onSaveUpdateToken && sTokenBuf[0] != '\0') {
-                callbacks.onSaveUpdateToken(std::string(sTokenBuf));
-                std::memset(sTokenBuf, 0, sizeof(sTokenBuf));
-            }
-        }
-        if (viewState.hasStoredUpdateToken) {
-            ImGui::SameLine(0.0f, 8.0f);
-            if (fluentSecondaryButton("Clear", ImVec2(72.0f, 32.0f), true)) {
-                if (callbacks.onSaveUpdateToken) {
-                    callbacks.onSaveUpdateToken(std::string());
-                }
-            }
-        }
     }
     ImGui::EndChild();
     ImGui::PopStyleVar();

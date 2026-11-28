@@ -392,9 +392,7 @@ UpdateCheckResult AutoUpdater::checkForUpdates(const std::string& repo, const st
     const auto resp = http.get(apiUrl, makeGitHubApiHeaders(token, false), 15000, true);
     if (!resp.ok()) {
         if (resp.statusCode == 404) {
-            result.error = token.empty()
-                ? "Release not found (404). If the repo is private, add a GitHub token in Settings."
-                : "No published GitHub release found yet (404).";
+            result.error = "No published GitHub release found yet (404).";
         } else if (resp.statusCode == 401 || resp.statusCode == 403) {
             result.error = "GitHub API auth/rate-limit error (HTTP " + std::to_string(resp.statusCode) + ").";
         } else {

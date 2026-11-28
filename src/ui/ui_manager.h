@@ -42,7 +42,6 @@ struct UiCallbacks {
     std::function<void()> onCheckUpdates;
     std::function<void()> onInstallUpdate;
     std::function<void()> onCancelUpdate;
-    std::function<void(const std::string&)> onSaveUpdateToken;
 };
 
 struct UiViewState {
@@ -73,7 +72,6 @@ struct UiViewState {
     AutoTuneReport autoTuneReport;
 
     UpdateStatus updateStatus;
-    bool hasStoredUpdateToken = false;
 };
 
 class UiManager {

@@ -1096,16 +1096,6 @@ int main(int argc, char** argv) {
     app->callbacks.onCancelUpdate = [ctx = app.get()]() {
         ctx->updateCancelRequested.store(true);
     };
-    app->callbacks.onSaveUpdateToken = [ctx = app.get()](const std::string& tok) {
-        if (AutoUpdater::saveStoredToken(tok)) {
-            ctx->viewState.hasStoredUpdateToken = !AutoUpdater::resolveEffectiveToken().empty();
-            ctx->showToastOnUiThread(tok.empty() ? "GitHub token cleared" : "GitHub token saved (encrypted)");
-        } else {
-            ctx->showToastOnUiThread("Failed saving GitHub token");
-        }
-    };
-
-    app->viewState.hasStoredUpdateToken = !AutoUpdater::resolveEffectiveToken().empty();
 
     // Attempt silent sign-in on background thread
     app->startSilentSignInAsync();
