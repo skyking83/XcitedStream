@@ -1,6 +1,53 @@
-# XcitedStream — User Manual
+<p align="center">
+  <img src="resources/xcitedstream_icon.png" width="128" height="128" alt="XcitedStream Icon" />
+</p>
 
-**XcitedStream** is a fast, native **Xbox Remote Play** client for **Windows**, **macOS (Apple Silicon & Intel)**, **Steam Deck (SteamOS)**, **Bazzite**, and **Linux**. Built directly in C++20 with hardware-accelerated video decoding, custom low-latency WebRTC transport tuning, controller-first navigation, and an automated hardware/network **Auto-Tune Suite** — with zero Electron or WebView overhead.
+<h1 align="center">XcitedStream</h1>
+
+<p align="center">
+  <strong>Fast, native Xbox Remote Play for Windows, macOS, Steam Deck, Bazzite, and Linux</strong><br/>
+  Zero Electron · Hardware Video Decode · Low-Latency WebRTC · Controller-First UI · Built-In Auto-Tune
+</p>
+
+---
+
+## Quick 1-Line Install (Auto-Detects OS & Architecture)
+
+No `sudo` or Administrator privileges required. Each installer automatically detects your operating system, CPU architecture (`arm64` / `x86_64`), and Linux environment:
+
+### macOS (Apple Silicon & Intel), Steam Deck, Bazzite & Linux
+```bash
+curl -fsSL https://raw.githubusercontent.com/skyking83/XcitedStream/main/scripts/install.sh | bash
+```
+
+### Windows 10 / 11 (PowerShell)
+```powershell
+irm https://raw.githubusercontent.com/skyking83/XcitedStream/main/scripts/install.ps1 | iex
+```
+
+<details>
+<summary><strong>What the universal installer automatically picks for your system (and optional flags)</strong></summary>
+
+- **macOS (Apple Silicon `arm64` or Intel `x86_64`):** Downloads the matching native `.app`, installs it into `/Applications/XcitedStream.app`, and clears quarantine automatically.
+- **Steam Deck (SteamOS) & Bazzite-Deck / Game Mode:** Installs the portable bundle to `~/Applications/XcitedStream`, adds **XcitedStream** to your Steam Library with 5 custom Game Mode artworks, restarts Steam, and enables automatic in-place updates.
+- **Bazzite Desktop / Fedora Atomic (Immutable Linux):** Installs the zero-root single-file **Flatpak** (`io.github.skyking83.XcitedStream`) natively.
+- **Ubuntu, Debian, Fedora, Arch, Mint, Pop!_OS, openSUSE, etc.:** Installs the universal **AppImage** to `~/Applications/` with an Application Menu shortcut and automatic in-place updates.
+- **Windows 10/11 (x64):** Downloads `XcitedStream-windows-x64.exe`, verifies SHA-256, installs to `%LOCALAPPDATA%\XcitedStream`, and creates Start Menu + Desktop shortcuts with built-in auto-updates.
+
+Optional Linux installer overrides:
+```bash
+# Force Steam Library + Game Mode artwork on any Linux distro:
+curl -fsSL https://raw.githubusercontent.com/skyking83/XcitedStream/main/scripts/install.sh | bash -s -- --steam
+
+# Force Flatpak, AppImage, .deb, .rpm, or Uninstall:
+curl -fsSL https://raw.githubusercontent.com/skyking83/XcitedStream/main/scripts/install.sh | bash -s -- --flatpak
+curl -fsSL https://raw.githubusercontent.com/skyking83/XcitedStream/main/scripts/install.sh | bash -s -- --appimage
+curl -fsSL https://raw.githubusercontent.com/skyking83/XcitedStream/main/scripts/install.sh | bash -s -- --deb
+curl -fsSL https://raw.githubusercontent.com/skyking83/XcitedStream/main/scripts/install.sh | bash -s -- --rpm
+curl -fsSL https://raw.githubusercontent.com/skyking83/XcitedStream/main/scripts/install.sh | bash -s -- --uninstall
+```
+
+</details>
 
 ---
 

@@ -292,14 +292,14 @@ jobs:
             echo "- **Fedora / Nobara / openSUSE / RHEL (\`.rpm\`):** \`XcitedStream-linux-x86_64.rpm\`"
             echo "- **Steam Deck / Bazzite-Deck Game Mode Portable (\`.tar.gz\`):** \`XcitedStream-linux-x86_64.tar.gz\`"
             echo ""
-            echo "### 1-Command Steam Deck & Bazzite-Deck Game Mode Installer (zero \`sudo\`, auto-adds to Steam + auto-updates)"
+            echo "### 1-Command Universal Installer (macOS, Steam Deck, Bazzite & Linux)"
             echo '```bash'
-            echo "curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/scripts/install-steamos.sh | bash"
+            echo "curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/scripts/install.sh | bash"
             echo '```'
             echo ""
-            echo "### Bazzite / Flatpak Install (zero \`sudo\`)"
-            echo '```bash'
-            echo "flatpak install --user -y XcitedStream-linux-x86_64.flatpak"
+            echo "### 1-Command Windows Installer (PowerShell)"
+            echo '```powershell'
+            echo "irm https://raw.githubusercontent.com/${{ github.repository }}/main/scripts/install.ps1 | iex"
             echo '```'
           } > release-body.md
           cat release-body.md
