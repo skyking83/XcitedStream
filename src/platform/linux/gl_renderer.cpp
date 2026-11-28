@@ -110,7 +110,7 @@ void main() {
 )GLSL";
 
 // Shared BT.709 limited-range NV12 / I420 -> RGB GPU sampling block
-#define XCITED_GLSL_YUV_HELPERS R"GLSL(#version 330 core
+constexpr const char* kYuvHelpersGlsl = R"GLSL(#version 330 core
 in vec2 vUv;
 out vec4 FragColor;
 
@@ -145,9 +145,9 @@ vec3 sampleYuvRgb(vec2 uv) {
     );
     return clamp(rgb, 0.0, 1.0);
 }
-)GLSL"
+)GLSL";
 
-constexpr const char* kBilinearFragmentShaderGlsl = XCITED_GLSL_YUV_HELPERS R"GLSL(
+constexpr const char* kBilinearFragmentShaderGlsl = R"GLSL(
 void main() {
     if (vUv.x < 0.0 || vUv.x > 1.0 || vUv.y < 0.0 || vUv.y > 1.0) {
         FragColor = vec4(0.0, 0.0, 0.0, 1.0);
@@ -158,7 +158,7 @@ void main() {
 )GLSL";
 
 // 6x6 Lanczos3 GPU upscaler with central 2x2 anti-ringing clamp (matches src/video/shaders.h)
-constexpr const char* kLanczosFragmentShaderGlsl = XCITED_GLSL_YUV_HELPERS R"GLSL(
+constexpr const char* kLanczosFragmentShaderGlsl = R"GLSL(
 const float kPi = 3.14159265359;
 
 float lanczos3Weight(float x) {
@@ -225,7 +225,7 @@ void main() {
 )GLSL";
 
 // AMD FidelityFX CAS (Contrast Adaptive Sharpening) fragment shader (matches src/video/shaders.h)
-constexpr const char* kCasFragmentShaderGlsl = XCITED_GLSL_YUV_HELPERS R"GLSL(
+constexpr const char* kCasFragmentShaderGlsl = R"GLSL(
 vec3 sampleClamped(vec2 uv, vec2 halfTexel) {
     return sampleYuvRgb(clamp(uv, halfTexel, vec2(1.0) - halfTexel));
 }
@@ -276,8 +276,6 @@ void main() {
     FragColor = vec4(outColor, 1.0);
 }
 )GLSL";
-
-#undef XCITED_GLSL_YUV_HELPERS
 
 GLuint compileShaderStage(GLenum type, const char* source, const char* label) {
     GLuint shader = g_gl.CreateShader(type);
@@ -390,7 +388,8 @@ bool GlRenderer::buildProgram(const char* fragSrc, const char* label, ShaderProg
     if (!vs) {
         return false;
     }
-    GLuint fs = compileShaderStage(GL_FRAGMENT_SHADER, fragSrc, label);
+    const std::string fullFrag = std::string(kYuvHelpersGlsl) + "\n" + fragSrc;
+    GLuint fs = compileShaderStage(GL_FRAGMENT_SHADER, fullFrag.c_str(), label);
     if (!fs) {
         g_gl.DeleteShader(vs);
         return false;

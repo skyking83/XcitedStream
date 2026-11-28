@@ -17,6 +17,7 @@
 
 namespace xcited {
 
+#ifdef _WIN32
 namespace {
 
 bool iequals(const std::string& a, const std::string& b) {
@@ -46,10 +47,6 @@ bool isRedirectStatus(int code) {
     return code == 301 || code == 302 || code == 303 || code == 307 || code == 308;
 }
 
-} // namespace
-
-#ifdef _WIN32
-namespace {
 std::wstring utf8ToWide(const std::string& s) {
     if (s.empty()) return {};
     int len = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
