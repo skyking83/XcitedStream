@@ -132,7 +132,12 @@ bool detectSteamDeckHandheld() {
     if (std::getline(f, prod)) {
         std::transform(prod.begin(), prod.end(), prod.begin(),
                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        if (prod.find("jupiter") != std::string::npos || prod.find("galileo") != std::string::npos) {
+        if (prod.find("jupiter") != std::string::npos ||
+            prod.find("galileo") != std::string::npos ||
+            prod.find("rog ally") != std::string::npos ||
+            prod.find("legion go") != std::string::npos ||
+            prod.find("ayaneo") != std::string::npos ||
+            prod.find("claw") != std::string::npos) {
             return true;
         }
     }
@@ -906,29 +911,54 @@ void UiManager::loadFonts() {
     const char* regCandidates[] = {
         "/usr/share/fonts/noto/NotoSans-Regular.ttf",
         "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/google-noto-vf/NotoSans[wght].ttf",
+        "/usr/share/fonts/adwaita-sans-fonts/AdwaitaSans-Regular.ttf",
         "/usr/share/fonts/TTF/DejaVuSans.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
         "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/run/host/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
+        "/run/host/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+        "/run/host/usr/share/fonts/noto/NotoSans-Regular.ttf",
     };
     const char* semiCandidates[] = {
         "/usr/share/fonts/noto/NotoSans-SemiBold.ttf",
         "/usr/share/fonts/noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/google-noto/NotoSans-SemiBold.ttf",
+        "/usr/share/fonts/google-noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/adwaita-sans-fonts/AdwaitaSans-Regular.ttf",
         "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
         "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/liberation-sans/LiberationSans-Bold.ttf",
+        "/run/host/usr/share/fonts/google-noto/NotoSans-Bold.ttf",
+        "/run/host/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
     };
     const char* boldCandidates[] = {
         "/usr/share/fonts/noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/google-noto/NotoSans-Bold.ttf",
         "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
         "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/liberation-sans/LiberationSans-Bold.ttf",
+        "/run/host/usr/share/fonts/google-noto/NotoSans-Bold.ttf",
+        "/run/host/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
     };
     const char* monoCandidates[] = {
         "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
+        "/usr/share/fonts/google-noto/NotoSansMono-Regular.ttf",
+        "/usr/share/fonts/adwaita-mono-fonts/AdwaitaMono-Regular.ttf",
         "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
         "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
+        "/usr/share/fonts/liberation-mono/LiberationMono-Regular.ttf",
+        "/run/host/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
     };
 #endif
 

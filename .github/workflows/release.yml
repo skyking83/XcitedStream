@@ -43,6 +43,8 @@ jobs:
             ninja-build \
             pkg-config \
             patchelf \
+            rpm \
+            flatpak \
             libsdl2-dev \
             libgl-dev \
             libavcodec-dev \
@@ -52,6 +54,8 @@ jobs:
             zlib1g-dev \
             libssl-dev \
             file
+          sudo flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+          sudo flatpak install -y --noninteractive --no-related flathub org.freedesktop.Platform//24.08 org.freedesktop.Sdk//24.08
 
       - name: Verify CMake version
         run: cmake --version
@@ -72,11 +76,16 @@ jobs:
         run: |
           python3 scripts/add_to_steam.py --self-test
 
-      - name: Package SteamOS / Linux portable tarball & AppImage
+      - name: Package Linux packages (.tar.gz, .AppImage, .flatpak, .deb, .rpm)
         run: |
-          chmod +x scripts/package-linux.sh scripts/package-appimage.sh scripts/install-steamos.sh scripts/add_to_steam.py
+          APP_VER="$(sed -n 's/.*project(XcitedStream VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt | head -n 1)"
+          APP_VER="${APP_VER:-1.0.0}"
+          chmod +x scripts/package-linux.sh scripts/package-appimage.sh scripts/package-flatpak.sh scripts/package-deb.sh scripts/package-rpm.sh scripts/install-steamos.sh scripts/add_to_steam.py
           bash scripts/package-linux.sh --build-dir build-linux --out-dir dist
           bash scripts/package-appimage.sh --tarball dist/XcitedStream-linux-x86_64.tar.gz --out-dir dist
+          bash scripts/package-flatpak.sh --tarball dist/XcitedStream-linux-x86_64.tar.gz --out-dir dist --version "$APP_VER"
+          bash scripts/package-deb.sh --tarball dist/XcitedStream-linux-x86_64.tar.gz --out-dir dist --version "$APP_VER"
+          bash scripts/package-rpm.sh --tarball dist/XcitedStream-linux-x86_64.tar.gz --out-dir dist --version "$APP_VER"
 
       - name: Upload Linux / SteamOS artifacts
         uses: actions/upload-artifact@v4
@@ -85,6 +94,9 @@ jobs:
           path: |
             dist/XcitedStream-linux-x86_64.tar.gz
             dist/XcitedStream-linux-x86_64.AppImage
+            dist/XcitedStream-linux-x86_64.flatpak
+            dist/XcitedStream-linux-x86_64.deb
+            dist/XcitedStream-linux-x86_64.rpm
           if-no-files-found: error
 
   build-macos:
@@ -196,10 +208,11 @@ jobs:
       (github.event_name == 'workflow_dispatch' && inputs.create_release == true)
     runs-on: ubuntu-22.04
     steps:
-      - name: Checkout repository (for rolling tag update)
+      - name: Checkout repository (with history for release changelog)
         uses: actions/checkout@v4
         with:
-          fetch-depth: 1
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: Download Linux / SteamOS artifacts
         uses: actions/download-artifact@v4
@@ -239,13 +252,64 @@ jobs:
             echo "rolling=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Move rolling 'latest' tag to current main commit
-        if: steps.tag.outputs.rolling == 'true'
+      - name: Build Release Changelog & Move rolling 'latest' tag
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -f latest "${GITHUB_SHA}"
-          git push -f origin refs/tags/latest
+          PREV_REF=""
+          if [[ "${{ steps.tag.outputs.rolling }}" == "true" ]]; then
+            if git rev-parse -q --verify refs/tags/latest >/dev/null 2>&1; then
+              PREV_REF="$(git rev-parse refs/tags/latest)"
+            fi
+          else
+            PREV_TAG="$(git tag --list 'v*' --sort=-creatordate | grep -vx "${{ steps.tag.outputs.name }}" | head -n 1 || true)"
+            if [[ -n "$PREV_TAG" ]]; then
+              PREV_REF="$PREV_TAG"
+            fi
+          fi
+
+          {
+            echo "## What's Changed"
+            echo ""
+            if [[ -n "$PREV_REF" && "$PREV_REF" != "${GITHUB_SHA}" ]]; then
+              CHANGES="$(git log --no-merges --pretty=format:'- %s (`%h`)' "${PREV_REF}..${GITHUB_SHA}" || true)"
+              if [[ -n "$CHANGES" ]]; then
+                echo "$CHANGES"
+              else
+                git log --no-merges -n 10 --pretty=format:'- %s (`%h`)' "${GITHUB_SHA}"
+                echo ""
+              fi
+            else
+              git log --no-merges -n 15 --pretty=format:'- %s (`%h`)' "${GITHUB_SHA}"
+              echo ""
+            fi
+            echo ""
+            echo "## Downloads"
+            echo "- **Windows 10/11 (x64 standalone `/MT`):** \`XcitedStream-windows-x64.exe\`"
+            echo "- **macOS Apple Silicon (M1–M4, \`arm64\`):** \`XcitedStream-macos-arm64.dmg\` (or \`.tar.gz\`)"
+            echo "- **macOS Intel (\`x86_64\`):** \`XcitedStream-macos-x86_64.dmg\` (or \`.tar.gz\`)"
+            echo "- **Bazzite / SteamOS / Immutable & Universal Linux (Flatpak):** \`XcitedStream-linux-x86_64.flatpak\`"
+            echo "- **Universal Linux Single-File (AppImage — great with Bazzite Gear Lever):** \`XcitedStream-linux-x86_64.AppImage\`"
+            echo "- **Ubuntu / Debian / Mint / Pop!_OS (\`.deb\`):** \`XcitedStream-linux-x86_64.deb\`"
+            echo "- **Fedora / Nobara / openSUSE / RHEL (\`.rpm\`):** \`XcitedStream-linux-x86_64.rpm\`"
+            echo "- **Steam Deck / Bazzite-Deck Game Mode Portable (\`.tar.gz\`):** \`XcitedStream-linux-x86_64.tar.gz\`"
+            echo ""
+            echo "### 1-Command Steam Deck & Bazzite-Deck Game Mode Installer (zero \`sudo\`, auto-adds to Steam + auto-updates)"
+            echo '```bash'
+            echo "curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/scripts/install-steamos.sh | bash"
+            echo '```'
+            echo ""
+            echo "### Bazzite / Flatpak Install (zero \`sudo\`)"
+            echo '```bash'
+            echo "flatpak install --user -y XcitedStream-linux-x86_64.flatpak"
+            echo '```'
+          } > release-body.md
+          cat release-body.md
+
+          if [[ "${{ steps.tag.outputs.rolling }}" == "true" ]]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -f latest "${GITHUB_SHA}"
+            git push -f origin refs/tags/latest
+          fi
 
       - name: Generate SHA256 checksums & update-manifest.json
         run: |
@@ -254,6 +318,9 @@ jobs:
             XcitedStream-windows-x64.exe \
             XcitedStream-linux-x86_64.tar.gz \
             XcitedStream-linux-x86_64.AppImage \
+            XcitedStream-linux-x86_64.flatpak \
+            XcitedStream-linux-x86_64.deb \
+            XcitedStream-linux-x86_64.rpm \
             XcitedStream-macos-arm64.dmg \
             XcitedStream-macos-arm64.tar.gz \
             XcitedStream-macos-x86_64.dmg \
@@ -301,25 +368,15 @@ jobs:
           tag_name: ${{ steps.tag.outputs.name }}
           name: XcitedStream ${{ steps.tag.outputs.name }} (${{ github.sha }})
           make_latest: true
-          generate_release_notes: ${{ steps.tag.outputs.rolling == 'false' }}
-          body: |
-            Automated multi-platform build for commit `${{ github.sha }}`.
-
-            ## Downloads
-            - **Windows 10/11 (x64 standalone `/MT`):** `XcitedStream-windows-x64.exe`
-            - **macOS Apple Silicon (M1–M4, `arm64`):** `XcitedStream-macos-arm64.dmg` (or `.tar.gz`)
-            - **macOS Intel (`x86_64`):** `XcitedStream-macos-x86_64.dmg` (or `.tar.gz`)
-            - **Linux Desktop (`x86_64` universal AppImage):** `XcitedStream-linux-x86_64.AppImage`
-            - **SteamOS / Steam Deck & Portable Linux (`x86_64`):** `XcitedStream-linux-x86_64.tar.gz`
-
-            ### 1-Command Steam Deck Installer (Desktop Mode Konsole, zero `sudo`)
-            ```bash
-            curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/scripts/install-steamos.sh | bash
-            ```
+          generate_release_notes: false
+          body_path: release-body.md
           files: |
             release-assets/XcitedStream-windows-x64.exe
             release-assets/XcitedStream-linux-x86_64.tar.gz
             release-assets/XcitedStream-linux-x86_64.AppImage
+            release-assets/XcitedStream-linux-x86_64.flatpak
+            release-assets/XcitedStream-linux-x86_64.deb
+            release-assets/XcitedStream-linux-x86_64.rpm
             release-assets/XcitedStream-macos-arm64.dmg
             release-assets/XcitedStream-macos-arm64.tar.gz
             release-assets/XcitedStream-macos-x86_64.dmg

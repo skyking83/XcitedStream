@@ -1,46 +1,45 @@
-# XcitedStream
+# XcitedStream — User Manual
 
-A fast, portable, native C++20 **Xbox Remote Play** client for **Windows**, **macOS (Apple Silicon & Intel)**, **Linux**, and **Steam Deck (SteamOS)** — zero WebView2, zero Electron, hardware-accelerated video, and full Auto-Tuning.
-
-## Highlights
-
-- **Direct Native Performance**:
-  - **Windows x64**: Direct3D 11 Flip Model (`ALLOW_TEARING` / VRR, max 1-frame queue), zero-copy Media Foundation D3D11VA/NVDEC, NVIDIA RTX VSR + AMD FidelityFX CAS / Lanczos3 HLSL shaders, low-latency WASAPI (`IAudioClient3`), XInput + GameInput impulse triggers, standalone `/MT` portable `.exe`.
-  - **macOS (Apple Silicon `arm64` & Intel `x86_64`)**: Native SDL2 + OpenGL 3.3 Core, **Apple VideoToolbox** hardware H.264 decode, GPU BT.709 NV12→RGB + AMD FidelityFX CAS / Lanczos3 GLSL shaders, CoreAudio/SDL2 low-latency Opus audio, self-contained `.app` / `.dmg` with automatic in-place updates.
-  - **Linux Desktop & Steam Deck / SteamOS (`x86_64`)**: Native SDL2 + OpenGL 3.3 Core, **VA-API** hardware H.264 decode, GPU BT.709 NV12→RGB + AMD FidelityFX CAS / Lanczos3 GLSL shaders, PipeWire/SDL2 low-latency Opus audio, native SDL2 GameController + Steam Deck chords — released as both a universal single-file **`.AppImage`** and a portable SteamOS **`.tar.gz`** (zero `sudo` required).
-- **Moonlight-Grade WebRTC Tuning**:
-  - Custom `XboxRtcpSession`: accurate RFC 3550 Receiver Reports, active **RTCP REMB** high-bitrate feedback (up to 40–50 Mbps on LAN), **RFC 4585 Generic NACK** 1–2 ms LAN packet loss recovery, and **unordered low-latency SCTP input** (`zero head-of-line blocking`).
-- **Built-In Host + Client + Network Auto-Tune Suite**:
-  - Live hardware & network probes automatically detect **Steam Deck OLED (90 Hz)** vs **LCD (60 Hz)**, **Handheld (1280×800)** vs **Docked External Monitor**, **Wired Ethernet** vs **Wi-Fi**, **VA-API / NVDEC**, **VRR**, and Xbox GSSV RTT/jitter — configuring optimal settings in one click.
-- **Game Mode First Experience**:
-  - Full Gamepad UI navigation (`D-pad` / stick / `A` / `B`), **scannable QR code on the Sign-In screen** for 5-second phone auth, animated `F8` / `View+Menu` glass overlay, and `F9` / `View+RB` Perf Pill HUD with live bitrate sparkline.
-- **Automatic GitHub Self-Updates (Windows & Steam Deck)**:
-  - Every push to `main` builds, tests, and publishes a rolling `latest` GitHub Release with `update-manifest.json` and SHA-256 checksums.
-  - Both Windows and SteamOS clients check automatically on launch & every 15 minutes when idle, verify SHA-256 via MbedTLS, atomically replace the binary (preserving `data/` and `captures/`), and relaunch seamlessly (using in-place `execv` on Steam Deck Game Mode so Gamescope never drops you back to the Library). Never interrupts an active stream.
+**XcitedStream** is a fast, native **Xbox Remote Play** client for **Windows**, **macOS (Apple Silicon & Intel)**, **Steam Deck (SteamOS)**, **Bazzite**, and **Linux**. Built directly in C++20 with hardware-accelerated video decoding, custom low-latency WebRTC transport tuning, controller-first navigation, and an automated hardware/network **Auto-Tune Suite** — with zero Electron or WebView overhead.
 
 ---
 
-## Steam Deck (SteamOS) 1-Command Install
+## Key Features
 
-Open **Konsole** in Steam Deck Desktop Mode (or SSH into your Deck) and run:
+- **Hardware-Accelerated Video & Sharp GPU Upscaling**
+  - **Windows x64:** Direct3D 11 Flip Model (`ALLOW_TEARING` / VRR), zero-copy Media Foundation D3D11VA/NVDEC, NVIDIA RTX Video Super Resolution (VSR), AMD FidelityFX CAS, and Lanczos3 HLSL shaders.
+  - **Linux, SteamOS & Bazzite:** Native OpenGL 3.3 Core, AMD/Intel **VA-API** hardware H.264 decoding, GPU BT.709 NV12→RGB, AMD FidelityFX CAS, and Lanczos3 GLSL shaders.
+  - **macOS (Apple Silicon & Intel):** Native OpenGL 3.3 Core, **Apple VideoToolbox** hardware H.264 decoding, and GPU CAS/Lanczos3 shaders.
+- **Ultra-Low-Latency Streaming Engine**
+  - High-bitrate **RTCP REMB** ceiling (up to 40–50 Mbps on LAN), **RTCP NACK** 1–2 ms UDP packet recovery, 0-frame LAN jitter flushing, and **unordered 125 Hz SCTP controller input** for zero head-of-line blocking.
+- **Built-In Auto-Tune Suite**
+  - Probes your console path (LAN vs WAN), GPU hardware decoder, display resolution & VRR support, active network interface (Wired Ethernet vs Wi-Fi), and live Xbox signaling RTT/jitter to configure optimal streaming settings in one click.
+- **Handheld & Controller-First Interface**
+  - Full gamepad navigation (`D-Pad`, `Left Stick`, `A`/`B`/`X`/`Y`, `L1`/`R1` main tabs, `L2`/`R2` sub-tabs, `D-Pad ◄►` sliders, `Right Stick` scroll), persistent button helper bars, **QR Code phone sign-in**, and a 4-tab Steam Deck Quick Access In-Stream Overlay.
+- **Automatic Self-Updates**
+  - Windows, macOS, SteamOS, and AppImage builds check GitHub Releases automatically, verify SHA-256 checksums, and update cleanly without interrupting an active stream.
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/skyking83/XcitedStream/main/scripts/install-steamos.sh | bash
-```
+---
 
-*(Or, if you copied `XcitedStream-linux-x86_64.tar.gz` over LAN to your Deck, run:)*
+## Installation Guide
 
-```bash
-bash install-steamos.sh --local ./XcitedStream-linux-x86_64.tar.gz
-```
+Download the latest release from the **[GitHub Releases page](https://github.com/skyking83/XcitedStream/releases/latest)**, or use the 1-command installer for Steam Deck / Bazzite-Deck below.
 
-What the installer automatically does (no `sudo` required):
-1. Installs the self-contained bundle to `~/Applications/XcitedStream/`
-2. Adds **XcitedStream** as a **Non-Steam Game** in your Steam Library (`shortcuts.vdf`, with `.bak` backup)
-3. Installs custom Steam Grid artwork (Vertical Capsule, Wide Header, Hero Banner, Logo, and App Icon)
-4. Creates a Desktop Mode launcher and restarts Steam so it appears immediately in **Game Mode**
+### Steam Deck (SteamOS) & Bazzite-Deck (Game Mode)
 
-Update or uninstall anytime using the same script:
+The 1-command installer requires **zero `sudo`**, leaves the immutable OS untouched, installs to `~/Applications/XcitedStream/`, adds **XcitedStream** to your Steam Library with custom Game Mode artwork, and enables automatic in-place updates.
+
+1. Switch to **Desktop Mode** and open **Konsole** (or connect over SSH).
+2. Run:
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/skyking83/XcitedStream/main/scripts/install-steamos.sh | bash
+   ```
+3. Return to **Game Mode** and launch **Library → Non-Steam → XcitedStream**.
+
+> **Tip for DeckHD (`1920×1200`) or Docked External Displays:**
+> In Steam Game Mode, open **XcitedStream → Gear Icon → Properties → Game Resolution** and set it to **Native** instead of Default so Steam's compositor renders at your screen's full native resolution instead of capping to `1280×800`.
+
+To update manually or uninstall later:
 ```bash
 bash ~/Applications/XcitedStream/scripts/install-steamos.sh --update
 bash ~/Applications/XcitedStream/scripts/install-steamos.sh --uninstall
@@ -48,31 +47,149 @@ bash ~/Applications/XcitedStream/scripts/install-steamos.sh --uninstall
 
 ---
 
-## Controls & Shortcuts
+### Bazzite (Desktop, HTPC & Handhelds)
 
-| Action | Steam Deck Chord (Game Mode) | Windows / Keyboard |
-|---|---|---|
-| Toggle Overlay Drawer | `View + Menu` | `F8` / `Ctrl+Shift+O` (`Esc` to close) |
-| Xbox Guide Button | `View + LB` | `Home` |
-| Toggle Performance HUD | `View + RB` | `F9` |
-| Take PNG Screenshot | `View + Y` | `F12` |
-| Request Keyframe (IDR) | `View + X` | Overlay button |
-| Record MP4 Clip | — | `F10` (Windows) |
-| Toggle Fullscreen | Auto in Game Mode | `F11` |
-| Mute Microphone | Overlay drawer | `F7` |
-| Disconnect | Overlay drawer | `F6` |
+XcitedStream offers three zero-friction ways to run on **Bazzite**:
+
+1. **Flatpak (Recommended for Bazzite Desktop / Bazaar / Discover — zero `sudo`):**
+   Download `XcitedStream-linux-x86_64.flatpak` from Releases and double-click it in **Bazaar / Discover**, or run:
+   ```bash
+   flatpak install --user -y XcitedStream-linux-x86_64.flatpak
+   flatpak run io.github.skyking83.XcitedStream
+   ```
+2. **AppImage (Recommended with Bazzite's built-in Gear Lever + Auto-Updates):**
+   Download `XcitedStream-linux-x86_64.AppImage`, right-click → **Open with Gear Lever** (or run `chmod +x XcitedStream-linux-x86_64.AppImage && ./XcitedStream-linux-x86_64.AppImage`). AppImage builds support automatic in-place updates.
+3. **Bazzite-Deck Game Mode (Auto-adds to Steam + Artwork + Auto-Updates):**
+   Run the 1-command installer from the Steam Deck section above.
 
 ---
 
-## Publishing Releases via GitHub Actions
+### Other Linux Distributions
 
-Push this repo to GitHub and tag a release (e.g. `v1.0.0`):
+| Distribution | Recommended Package | Install Command |
+|---|---|---|
+| **Ubuntu / Debian / Linux Mint / Pop!_OS** | `XcitedStream-linux-x86_64.deb` | `sudo apt install ./XcitedStream-linux-x86_64.deb` |
+| **Fedora / Nobara / openSUSE / RHEL** | `XcitedStream-linux-x86_64.rpm` | `sudo dnf install ./XcitedStream-linux-x86_64.rpm` |
+| **Any Flatpak Distro** (Silverblue, Kinoite, Arch, etc.) | `XcitedStream-linux-x86_64.flatpak` | `flatpak install --user -y XcitedStream-linux-x86_64.flatpak` |
+| **Universal Single-File** (Arch, CachyOS, NixOS, etc.) | `XcitedStream-linux-x86_64.AppImage` | `chmod +x XcitedStream-linux-x86_64.AppImage && ./XcitedStream-linux-x86_64.AppImage` |
+| **Portable Archive** | `XcitedStream-linux-x86_64.tar.gz` | Extract and run `./XcitedStream.sh` |
 
-```bash
-git remote add origin https://github.com/skyking83/XcitedStream.git
-git push -u origin main
-git tag v1.0.0
-git push origin v1.0.0
-```
+---
 
-[release.yml](.github/workflows/release.yml) automatically builds and tests **Windows x64 (`windows-2022`)**, **macOS Apple Silicon (`macos-15`)**, **macOS Intel (`macos-15-intel`)**, and **Linux / SteamOS (`ubuntu-22.04`, glibc 2.35)** on every push to `main` and `v*` tag, publishing `.exe`, `.dmg`, `.tar.gz`, `.AppImage`, `SHA256SUMS.txt`, and `update-manifest.json` directly to GitHub Releases.
+### Windows 10 / 11 (x64)
+
+1. Download `XcitedStream-windows-x64.exe` from Releases.
+2. Place it in any writable folder (for example, `C:\Games\XcitedStream\XcitedStream.exe`) and double-click to run — no installer or runtime dependencies required.
+3. Settings, encrypted credentials, logs, and captures are stored neatly in `data\` and `captures\` beside the executable.
+
+---
+
+### macOS (Apple Silicon & Intel)
+
+1. Download the `.dmg` matching your Mac:
+   - **Apple Silicon (M1 / M2 / M3 / M4):** `XcitedStream-macos-arm64.dmg`
+   - **Intel Mac:** `XcitedStream-macos-x86_64.dmg`
+2. Open the `.dmg` and drag **XcitedStream.app** into **Applications**.
+3. On first launch, if macOS shows an unidentified developer prompt, right-click **XcitedStream.app → Open** (or run `xattr -cr /Applications/XcitedStream.app` in Terminal).
+
+---
+
+## First-Time Setup
+
+### 1. Enable Remote Features on Your Xbox Console
+On your Xbox Series X|S or Xbox One:
+1. Open **Settings → Devices & connections → Remote features**.
+2. Check **Enable remote features**.
+3. Set Power options to **Sleep** (formerly Standby) so XcitedStream can wake your console remotely.
+
+### 2. Sign In to Your Xbox Account
+1. Launch XcitedStream and select **Sign In with Microsoft** (press **A** on controller).
+2. Either:
+   - **Fastest (Handheld / Couch):** Scan the on-screen **QR Code** with your phone camera and enter the 8-character code shown on screen.
+   - **Desktop:** Select **Open Browser & Copy Code**, paste the code into Microsoft's sign-in page, and approve.
+3. Your tokens are stored locally in an encrypted device-bound vault (`tokens.vault`) so future launches sign in silently.
+
+### 3. Run the Auto-Tune Suite
+On the **Consoles** screen, press **X** (or click **Auto-Tune**). XcitedStream measures your console connection, hardware decoder, display refresh/resolution, and network RTT/jitter, then applies the optimal profile automatically.
+
+### 4. Start Streaming
+Highlight your Xbox console card and press **A** (**Stream Now** or **Wake & Stream**).
+
+---
+
+## Controls & Navigation
+
+### Launcher & Settings Navigation (Controller)
+
+| Button | Action |
+|---|---|
+| **D-Pad / Left Stick** | Move focus between controls |
+| **A** | Select button / Toggle switch / Start streaming |
+| **D-Pad Left / Right** *(on a slider)* | Adjust Bitrate, Volume, CAS Sharpness, Deadzones, or Rumble |
+| **L1 / R1** | Switch main tabs (**Consoles ↔ Settings ↔ Logs**) |
+| **L2 / R2** | Switch Settings sub-tabs (**Video ↔ Audio ↔ Input ↔ Capture & App**) or Log filter level |
+| **X** | Run **Auto-Tune** (Consoles) / **Clear Logs** (Logs) |
+| **Y** | **Refresh Consoles** (Consoles) / **Run Auto-Tune Suite** (Settings) |
+| **B** | Cancel connecting / Dismiss Auto-Tune card / Return to Consoles |
+| **Right Stick** | Smoothly scroll long pages and logs |
+
+### In-Stream Controls & Shortcuts
+
+| Action | Steam Deck / Gamepad Chord | Windows / macOS / Keyboard |
+|---|---|---|
+| **Open / Close Stream Overlay** | Hold **View (`⧉`) + Menu (`☰`)** | `F8` or `Ctrl+Shift+O` (`Esc` to close) |
+| **Resume Game from Overlay** | **B** | `F8` or `Esc` |
+| **Switch Overlay Tabs** *(Quick / Video / Audio / Input)* | **L1 / R1** | Click tab |
+| **Xbox Guide Button** | Hold **View (`⧉`) + L1 (LB)** | `Home` |
+| **Toggle Performance HUD** | Hold **View (`⧉`) + R1 (RB)** | `F9` |
+| **Take PNG Screenshot** | Hold **View (`⧉`) + Y** | `F12` |
+| **Request Fresh Keyframe (IDR)** | Hold **View (`⧉`) + X** | Overlay → Keyframe |
+| **Toggle MP4 Clip Recording** | Steam Deck native Game Recording | `F10` (Windows) |
+| **Toggle Fullscreen** | Fullscreen automatically in Game Mode | `F11` |
+| **Mute / Unmute Microphone** | Overlay → Quick / Audio | `F7` |
+| **End Stream & Disconnect** | Overlay → **End Stream** | `F6` or Overlay → End |
+
+---
+
+## Settings & Tuning Reference
+
+### Video & Upscaling
+- **Resolution Tier:** Choose `720p`, `1080p`, `1080p HQ` (high-bitrate 1080p), or `1440p` (Xbox Series X|S).
+- **Max Bitrate Ceiling (RTCP REMB):** Controls the maximum target bitrate advertised to your Xbox (`5–50 Mbps`). Recommended: `25–30 Mbps` on 5 GHz/6E Wi-Fi LAN, `35–40 Mbps` on Wired Gigabit Ethernet, `15 Mbps` over remote WAN.
+- **Low-Latency LAN Jitter Buffer:** Flushes complete frames immediately with minimal delay on clean local networks. Turn off if playing over unstable Wi-Fi/WAN.
+- **RTCP NACK Fast Packet Recovery:** Recovers dropped UDP packets in 1–2 ms without waiting for a full keyframe stall.
+- **Post-Process Upscaler:**
+  - **AMD FidelityFX CAS:** Ultra-fast (<0.2 ms) contrast-adaptive sharpening ideal for Steam Deck, Bazzite, macOS, and desktop GPUs.
+  - **Lanczos3:** 6×6 anti-ringing GPU scaler for soft downscaling/upscaling.
+  - **NVIDIA RTX VSR** *(Windows RTX GPUs)*: Tensor Core video super resolution when displaying on a higher-resolution monitor.
+- **Aspect Ratio Mode:** `16:9 Fit` (clean bars), `Stretch`, `16:10 Fill` / `21:9 Crop` (fills Steam Deck 16:10 or Ultrawide screens), or `Custom` zoom.
+- **Allow Tearing (VRR) & V-Sync:** Enable **Allow Tearing** and disable **V-Sync** on FreeSync / G-SYNC / Gamescope displays for the lowest possible input latency.
+
+### Audio & Microphone
+- **48 kHz Stereo Opus Playback:** Runs via WASAPI (Windows), PipeWire/SDL2 (Linux/SteamOS/Bazzite), or CoreAudio/SDL2 (macOS).
+- **Voice Chat Microphone:** Toggle **Enable Microphone Uplink** to send party/in-game voice chat to your Xbox, with live mute and gain controls.
+
+### Input & Controller
+- **Deadzones:** Independently tune Left Stick, Right Stick, and Trigger deadzones.
+- **Rumble & Impulse Triggers:** Forwards 4-motor Xbox vibration feedback (with independent trigger rumble on Windows GameInput).
+- **Unordered Low-Latency Input:** Sends 125 Hz stick updates without SCTP head-of-line blocking (takes effect on next stream start).
+- **KBM Virtual Xbox Gamepad** *(Desktop)*: Maps WASD + Mouse look to a virtual Xbox controller when playing without a gamepad.
+
+### Captures & Automatic Updates
+- **Screenshots & Clips:** Saved to `captures/` next to portable installs or `~/Pictures/XcitedStream` (`~/Movies/XcitedStream` on macOS).
+- **Automatic Updates:** Enabled by default under **Settings → Capture & App**. XcitedStream checks on launch and every 15 minutes while idle, verifies SHA-256 checksums, and never interrupts an active stream. *(Flatpak, `.deb`, and `.rpm` installs update by installing the latest package from Releases.)*
+
+---
+
+## Troubleshooting
+
+- **My Xbox isn't listed after signing in:**
+  Confirm **Remote features** are enabled on your Xbox and that you signed into the same Microsoft account. Press **Y** (or click **Refresh**).
+- **Video looks slightly soft on a DeckHD (`1920×1200`) or docked TV:**
+  In Steam Game Mode, open **XcitedStream → Gear Icon → Properties → Game Resolution → Native**, then run **Auto-Tune** inside XcitedStream.
+- **How do I check diagnostic logs?**
+  Open the **Logs** tab inside XcitedStream (press **R1** twice), or open the log file directly:
+  - **Steam Deck / Portable Linux:** `~/Applications/XcitedStream/data/xcitedstream.log`
+  - **Flatpak / `.deb` / `.rpm` / AppImage:** `~/.config/XcitedStream/xcitedstream.log` *(Flatpak: `~/.var/app/io.github.skyking83.XcitedStream/config/XcitedStream/xcitedstream.log`)*
+  - **Windows:** `data\xcitedstream.log` next to `XcitedStream.exe`
+  - **macOS:** `~/Library/Application Support/XcitedStream/xcitedstream.log`

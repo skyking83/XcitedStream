@@ -56,6 +56,18 @@ set -euo pipefail
 HERE="$(dirname "$(readlink -f "${0}")")"
 export LD_LIBRARY_PATH="$HERE/usr/lib:$HERE/usr/bin/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD=1
+if [[ -z "${SSL_CERT_FILE:-}" ]]; then
+    for ca in \
+        /etc/ssl/certs/ca-certificates.crt \
+        /etc/pki/tls/certs/ca-bundle.crt \
+        /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem \
+        /etc/ssl/ca-bundle.pem; do
+        if [[ -f "$ca" ]]; then
+            export SSL_CERT_FILE="$ca"
+            break
+        fi
+    done
+fi
 exec "$HERE/usr/bin/XcitedStream" "$@"
 EOF
 chmod +x "$APPDIR/AppRun"

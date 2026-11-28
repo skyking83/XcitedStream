@@ -74,16 +74,16 @@ is_excluded_lib() {
         libc.so*|libm.so*|libmvec.so*|libpthread.so*|libdl.so*|librt.so*|libresolv.so*|libutil.so*|libcrypt.so*|libnsl.so*|libanl.so*|libnss*.so*|libBrokenLocale.so*|libthread_db.so*) return 0 ;;
         # C++ / GCC runtime (SteamOS Arch has newer ABI-compatible libstdc++/libgcc_s)
         libstdc++.so*|libgcc_s.so*|libgomp.so*) return 0 ;;
-        # GPU / OpenGL / EGL / Vulkan / VA-API / DRM / GBM (always use SteamOS AMD Mesa)
+        # GPU / OpenGL / EGL / Vulkan / VA-API / DRM / GBM (always use host Mesa/GPU drivers; bundle libvdpau stub for minimal distros)
         libGL.so*|libGLX*.so*|libGLdispatch.so*|libOpenGL.so*|libEGL*.so*|libGLES*.so*|libvulkan.so*) return 0 ;;
-        libva.so*|libva-*.so*|libdrm.so*|libdrm_*.so*|libgbm.so*|libvdpau.so*) return 0 ;;
+        libva.so*|libva-*.so*|libdrm.so*|libdrm_*.so*|libgbm.so*) return 0 ;;
         # Display servers (X11 / Wayland / XCB / XKB)
         libX11*.so*|libXext.so*|libXcursor.so*|libXi.so*|libXfixes.so*|libXrandr.so*|libXss.so*|libXxf86vm.so*|libXrender.so*|libXinerama.so*|libXau.so*|libXdmcp.so*|libXdamage.so*|libXcomposite.so*|libXtst.so*) return 0 ;;
         libxcb*.so*|libxkbcommon*.so*|libwayland-*.so*) return 0 ;;
         # Host Audio / IPC / System services
         libasound.so*|libpulse*.so*|libpipewire*.so*|libjack*.so*|libdbus-*.so*|libudev.so*|libsystemd.so*|libcap.so*|libgcrypt.so*|libgpg-error.so*|liblz4.so*|libzstd.so*|liblzma.so*) return 0 ;;
-        # Host GLib / Fonts / Security / NSS
-        libglib-*.so*|libgobject-*.so*|libgio-*.so*|libgmodule-*.so*|libgthread-*.so*|libpcre*.so*|libffi.so*|libselinux.so*|libmount.so*|libblkid.so*|libuuid.so*|libexpat.so*|libfontconfig.so*|libfreetype.so*|libz.so*|libbz2.so*) return 0 ;;
+        # Host GLib / Fonts / Security / NSS (bundle libbz2 so Fedora/Bazzite which uses libbz2.so.1 works seamlessly!)
+        libglib-*.so*|libgobject-*.so*|libgio-*.so*|libgmodule-*.so*|libgthread-*.so*|libpcre*.so*|libffi.so*|libselinux.so*|libmount.so*|libblkid.so*|libuuid.so*|libexpat.so*|libfontconfig.so*|libfreetype.so*|libz.so*) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -150,6 +150,20 @@ if [[ -z "${SDL_AUDIODRIVER:-}" ]]; then
 fi
 
 export SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD=1
+
+# Ensure bundled libcurl resolves TLS CA certificates across Ubuntu, Arch/SteamOS, Fedora/Bazzite, and openSUSE
+if [[ -z "${SSL_CERT_FILE:-}" ]]; then
+    for ca in \
+        /etc/ssl/certs/ca-certificates.crt \
+        /etc/pki/tls/certs/ca-bundle.crt \
+        /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem \
+        /etc/ssl/ca-bundle.pem; do
+        if [[ -f "$ca" ]]; then
+            export SSL_CERT_FILE="$ca"
+            break
+        fi
+    done
+fi
 
 exec "$SCRIPT_DIR/XcitedStream" "$@"
 EOF

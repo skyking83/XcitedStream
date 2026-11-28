@@ -722,6 +722,10 @@ bool AutoUpdater::applyStagedUpdate(
     return true;
 #else
     std::error_code ec;
+    if (std::filesystem::exists("/.flatpak-info", ec)) {
+        outError = "Running inside Flatpak sandbox. Download and install the latest XcitedStream-linux-x86_64.flatpak from GitHub Releases.";
+        return false;
+    }
     if (currentTarget() == UpdateTarget::LinuxAppImage) {
         const char* appImageEnv = std::getenv("APPIMAGE");
         if (!appImageEnv || !*appImageEnv) {

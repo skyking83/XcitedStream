@@ -532,6 +532,29 @@ HttpResponse HttpClient::request(
     curl_easy_setopt(curl, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+#if !defined(_WIN32) && !defined(__APPLE__)
+    static const std::string sCaBundlePath = []() -> std::string {
+        if (const char* envCa = std::getenv("SSL_CERT_FILE"); envCa && *envCa) {
+            std::error_code ec;
+            if (std::filesystem::exists(envCa, ec)) return envCa;
+        }
+        static constexpr const char* kCaCandidates[] = {
+            "/etc/ssl/certs/ca-certificates.crt",                  // Debian, Ubuntu, Arch, SteamOS, Flatpak
+            "/etc/pki/tls/certs/ca-bundle.crt",                    // Fedora, Bazzite, Nobara, RHEL
+            "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",   // Fedora/Bazzite canonical
+            "/etc/ssl/ca-bundle.pem",                              // openSUSE, SLES
+            "/etc/ssl/cert.pem",                                   // Alpine, FreeBSD, fallback
+        };
+        for (const char* p : kCaCandidates) {
+            std::error_code ec;
+            if (std::filesystem::exists(p, ec)) return p;
+        }
+        return {};
+    }();
+    if (!sCaBundlePath.empty()) {
+        curl_easy_setopt(curl, CURLOPT_CAINFO, sCaBundlePath.c_str());
+    }
+#endif
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, followRedirects ? 1L : 0L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 6L);
     curl_easy_setopt(curl, CURLOPT_UNRESTRICTED_AUTH, 0L);
@@ -634,6 +657,29 @@ HttpDownloadResult HttpClient::downloadToFile(
     curl_easy_setopt(curl, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+#if !defined(_WIN32) && !defined(__APPLE__)
+    static const std::string sDlCaBundlePath = []() -> std::string {
+        if (const char* envCa = std::getenv("SSL_CERT_FILE"); envCa && *envCa) {
+            std::error_code ec;
+            if (std::filesystem::exists(envCa, ec)) return envCa;
+        }
+        static constexpr const char* kCaCandidates[] = {
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+            "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+            "/etc/ssl/ca-bundle.pem",
+            "/etc/ssl/cert.pem",
+        };
+        for (const char* p : kCaCandidates) {
+            std::error_code ec;
+            if (std::filesystem::exists(p, ec)) return p;
+        }
+        return {};
+    }();
+    if (!sDlCaBundlePath.empty()) {
+        curl_easy_setopt(curl, CURLOPT_CAINFO, sDlCaBundlePath.c_str());
+    }
+#endif
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 6L);
     curl_easy_setopt(curl, CURLOPT_UNRESTRICTED_AUTH, 0L);
