@@ -268,7 +268,8 @@ def build_shortcut_entry(
     start_dir_quoted = f'"{clean_install}"'
 
     if grid_dir:
-        icon_path = f"{grid_dir.rstrip('/\\\\')}{sep}icon.png"
+        clean_grid = grid_dir.rstrip("/\\")
+        icon_path = f"{clean_grid}{sep}icon.png"
     else:
         icon_path = f"{clean_install}{sep}resources{sep}steamgrid{sep}icon.png"
 
