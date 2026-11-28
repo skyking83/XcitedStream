@@ -134,10 +134,12 @@ private:
     bool handheldMode_ = false;
     float uiScale_ = 1.0f;
     bool focusContentNextFrame_ = false;
+    bool wasDrawerOpen_ = false;
+    bool focusDrawerNextFrame_ = false;
 
     int activeNav_ = 0;         // 0=Consoles, 1=Settings, 2=Logs
     int activeSettingsTab_ = 0; // 0=Video, 1=Audio, 2=Input, 3=Capture & App
-    int activeDrawerTab_ = 0;   // 0=Video, 1=Audio, 2=Input
+    int activeDrawerTab_ = 0;   // Handheld: 0=Quick, 1=Video, 2=Audio, 3=Input | Desktop: 0=Video, 1=Audio, 2=Input
     int logFilterLevel_ = 0;    // 0=All, 1=Info+, 2=Warn+, 3=Error
 
     // Smooth slide-over drawer animation state

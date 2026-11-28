@@ -1269,6 +1269,15 @@ void UiManager::render(AppConfig& config, UiViewState& viewState, const UiCallba
         samplePerfHistory(viewState.stats);
     }
 
+    const bool drawerOpenNow = (isStreaming && viewState.showInStreamDrawer);
+    if (drawerOpenNow && !wasDrawerOpen_) {
+        focusDrawerNextFrame_ = true;
+        if (handheldMode_) {
+            activeDrawerTab_ = 0; // Open directly on Quick Actions tab on handheld
+        }
+    }
+    wasDrawerOpen_ = drawerOpenNow;
+
     // Enable ImGui gamepad navigation in menus/drawer, disable during active gameplay
     ImGuiIO& io = ImGui::GetIO();
     if (!isStreaming || viewState.showInStreamDrawer) {
@@ -2405,6 +2414,8 @@ void UiManager::renderVideoSettingsCards(AppConfig& config, bool compact, bool& 
     };
 
     // Card 1: Stream Quality & Unlocks
+    const float segH = 36.0f * uiScale_;
+    const float segSmallH = 34.0f * uiScale_;
     beginCard("##card_stream_unlocks", "Stream Quality & Network Unlocks");
     {
         ImGui::PushFont(fontSmall_);
@@ -2412,7 +2423,7 @@ void UiManager::renderVideoSettingsCards(AppConfig& config, bool compact, bool& 
         ImGui::PopFont();
         const char* resItems[] = { "720p", "1080p", "1080p HQ", "1440p" };
         int resIdx = static_cast<int>(config.video.resolution);
-        if (fluentSegmentedControl("##res_seg", &resIdx, resItems, 4, 0.0f, 34.0f, true)) {
+        if (fluentSegmentedControl("##res_seg", &resIdx, resItems, 4, 0.0f, segH, true)) {
             config.video.resolution = static_cast<ResolutionTier>(resIdx);
             changed = true;
         }
@@ -2423,7 +2434,7 @@ void UiManager::renderVideoSettingsCards(AppConfig& config, bool compact, bool& 
             ImGui::PopFont();
             const char* codecItems[] = { "High (Best)", "Main", "Baseline" };
             int codecIdx = static_cast<int>(config.video.codecProfile);
-            if (fluentSegmentedControl("##codec_seg", &codecIdx, codecItems, 3, 0.0f, 32.0f, false)) {
+            if (fluentSegmentedControl("##codec_seg", &codecIdx, codecItems, 3, 0.0f, segSmallH, false)) {
                 config.video.codecProfile = static_cast<CodecProfilePreference>(codecIdx);
                 changed = true;
             }
@@ -2433,14 +2444,14 @@ void UiManager::renderVideoSettingsCards(AppConfig& config, bool compact, bool& 
             ImGui::PopFont();
             const char* devItems[] = { "Windows Desktop", "Samsung TV (High Bitrate)", "Xbox App Native" };
             int devIdx = static_cast<int>(config.video.deviceProfile);
-            if (fluentSegmentedControl("##dev_seg", &devIdx, devItems, 3, 0.0f, 32.0f, false)) {
+            if (fluentSegmentedControl("##dev_seg", &devIdx, devItems, 3, 0.0f, segSmallH, false)) {
                 config.video.deviceProfile = static_cast<DeviceProfile>(devIdx);
                 changed = true;
             }
         }
 
         drawHairlineDivider();
-        const float sliderW = compact ? (ImGui::GetContentRegionAvail().x) : std::min(320.0f, ImGui::GetContentRegionAvail().x * 0.55f);
+        const float sliderW = compact ? (ImGui::GetContentRegionAvail().x) : std::min(340.0f * uiScale_, ImGui::GetContentRegionAvail().x * 0.55f);
 
         {
             const float startY = ImGui::GetCursorPosY();
@@ -2484,15 +2495,21 @@ void UiManager::renderVideoSettingsCards(AppConfig& config, bool compact, bool& 
     }
     endCard();
 
-    // Card 2: GPU Post-Processing, Upscaling & Ultrawide
-    beginCard("##card_gpu_uw", "GPU Upscaling, Display & 21:9 Ultrawide");
+    // Card 2: GPU Post-Processing, Upscaling & Aspect Ratio
+    beginCard("##card_gpu_uw", handheldMode_ ? "GPU Upscaling & Display" : "GPU Upscaling, Display & 21:9 Ultrawide");
     {
         ImGui::PushFont(fontSmall_);
         ImGui::TextColored(kColTextMuted, "Post-Process Upscaler");
         ImGui::PopFont();
+#ifdef _WIN32
         const char* upItems[] = { "Bilinear", "Lanczos3", "FidelityFX CAS", "RTX VSR" };
-        int upIdx = static_cast<int>(config.video.upscaler);
-        if (fluentSegmentedControl("##up_seg", &upIdx, upItems, 4, 0.0f, 34.0f, true)) {
+        const int upCount = 4;
+#else
+        const char* upItems[] = { "Bilinear", "Lanczos3", "FidelityFX CAS" };
+        const int upCount = 3;
+#endif
+        int upIdx = std::clamp(static_cast<int>(config.video.upscaler), 0, upCount - 1);
+        if (fluentSegmentedControl("##up_seg", &upIdx, upItems, upCount, 0.0f, segH, true)) {
             config.video.upscaler = static_cast<UpscalerMode>(upIdx);
             if (config.video.upscaler == UpscalerMode::NvidiaRtxVSR) {
                 config.video.enableRtxVsr = true;
@@ -2500,7 +2517,7 @@ void UiManager::renderVideoSettingsCards(AppConfig& config, bool compact, bool& 
             changed = true;
         }
 
-        const float sliderW = compact ? ImGui::GetContentRegionAvail().x : std::min(320.0f, ImGui::GetContentRegionAvail().x * 0.55f);
+        const float sliderW = compact ? ImGui::GetContentRegionAvail().x : std::min(340.0f * uiScale_, ImGui::GetContentRegionAvail().x * 0.55f);
         if (config.video.upscaler == UpscalerMode::FidelityFXCAS || !compact) {
             const float startY = ImGui::GetCursorPosY();
             ImGui::PushFont(fontSemibold_);
@@ -2515,6 +2532,7 @@ void UiManager::renderVideoSettingsCards(AppConfig& config, bool compact, bool& 
             }
         }
 
+#ifdef _WIN32
         drawHairlineDivider();
         toggleRow("##rtx_vsr", "NVIDIA RTX Video Super Resolution",
                   "Hardware Tensor Core upscaling when output exceeds stream resolution.",
@@ -2533,14 +2551,15 @@ void UiManager::renderVideoSettingsCards(AppConfig& config, bool compact, bool& 
                 changed = true;
             }
         }
+#endif
 
         drawHairlineDivider();
         ImGui::PushFont(fontSmall_);
-        ImGui::TextColored(kColTextMuted, "Aspect Ratio Mode (3440x1440 Ultrawide)");
+        ImGui::TextColored(kColTextMuted, handheldMode_ ? "Aspect Ratio Mode (16:10 Deck Screen)" : "Aspect Ratio Mode (3440x1440 Ultrawide)");
         ImGui::PopFont();
-        const char* aspectItems[] = { "16:9 Fit", "Stretch", "21:9 Crop", "Custom" };
+        const char* aspectItems[] = { "16:9 Fit", "Stretch", handheldMode_ ? "16:10 Fill" : "21:9 Crop", "Custom" };
         int aspectIdx = static_cast<int>(config.video.aspectMode);
-        if (fluentSegmentedControl("##aspect_seg", &aspectIdx, aspectItems, 4, 0.0f, 34.0f, false)) {
+        if (fluentSegmentedControl("##aspect_seg", &aspectIdx, aspectItems, 4, 0.0f, segH, false)) {
             config.video.aspectMode = static_cast<AspectRatioMode>(aspectIdx);
             changed = true;
         }
@@ -2560,15 +2579,15 @@ void UiManager::renderVideoSettingsCards(AppConfig& config, bool compact, bool& 
         }
 
         drawHairlineDivider();
-        toggleRow("##allow_tear", "Allow Tearing (VRR / Independent Flip)",
-                  "Bypasses DWM compositor latency on G-SYNC / FreeSync displays.",
+        toggleRow("##allow_tear", "Allow Tearing (VRR / Low-Latency)",
+                  "Reduces compositor frame delay on VRR / Gamescope displays.",
                   &config.video.allowTearing);
         drawHairlineDivider();
         toggleRow("##vsync_en", "V-Sync",
-                  "Locks presentation to monitor refresh rate.",
+                  "Locks presentation to display refresh rate.",
                   &config.video.vsync);
         drawHairlineDivider();
-        toggleRow("##perf_hud", "Show Performance HUD (F9)",
+        toggleRow("##perf_hud", handheldMode_ ? "Show Performance HUD (View+RB)" : "Show Performance HUD (F9)",
                   "Displays live FPS, decode/render timing, bitrate, and sparkline.",
                   &config.showPerfHud);
     }
@@ -2748,8 +2767,10 @@ void UiManager::renderInputSettingsCards(AppConfig& config, bool compact, bool& 
         drawHairlineDivider();
 
         toggleRow("##rumble_en", "Controller Rumble", "Forward 4-motor Xbox vibration feedback to connected controllers.", &config.input.enableRumble);
+#ifdef _WIN32
         drawHairlineDivider();
         toggleRow("##imp_trig", "Impulse Triggers (GameInput)", "Independent left & right trigger vibration on Xbox Series controllers.", &config.input.enableImpulseTriggers);
+#endif
         drawHairlineDivider();
         toggleRow("##unord_in", "Unordered Low-Latency Input",
                   "Eliminates SCTP head-of-line blocking on rapid 125 Hz stick movements (applies on next stream).",
@@ -2762,24 +2783,26 @@ void UiManager::renderInputSettingsCards(AppConfig& config, bool compact, bool& 
     ImGui::PopStyleColor();
     ImGui::Spacing();
 
-    // Card 2: Keyboard & Mouse
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, kColCard);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(compact ? 14.0f : 20.0f, compact ? 12.0f : 16.0f));
-    ImGui::BeginChild("##card_kbm", ImVec2(0.0f, 0.0f),
-                      ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding);
-    {
-        ImGui::PushFont(fontSemibold_);
-        ImGui::TextColored(kColEmeraldHi, "Keyboard & Mouse");
-        ImGui::PopFont();
-        drawHairlineDivider();
+    if (!(compact && handheldMode_)) {
+        // Card 2: Keyboard & Mouse
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, kColCard);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(compact ? 14.0f : 20.0f, compact ? 12.0f : 16.0f));
+        ImGui::BeginChild("##card_kbm", ImVec2(0.0f, 0.0f),
+                          ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding);
+        {
+            ImGui::PushFont(fontSemibold_);
+            ImGui::TextColored(kColEmeraldHi, "Keyboard & Mouse");
+            ImGui::PopFont();
+            drawHairlineDivider();
 
-        toggleRow("##kbm_virt", "KBM Virtual Xbox Gamepad", "Map WASD + Mouse look to a virtual Xbox controller.", &config.input.enableKbmVirtualGamepad);
-        ImGui::Spacing();
-        sliderRow("##mouse_sens", "Mouse Sensitivity", &config.input.mouseSensitivity, 0.2f, 3.0f, "%.2fx");
+            toggleRow("##kbm_virt", "KBM Virtual Xbox Gamepad", "Map WASD + Mouse look to a virtual Xbox controller.", &config.input.enableKbmVirtualGamepad);
+            ImGui::Spacing();
+            sliderRow("##mouse_sens", "Mouse Sensitivity", &config.input.mouseSensitivity, 0.2f, 3.0f, "%.2fx");
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor();
     }
-    ImGui::EndChild();
-    ImGui::PopStyleVar();
-    ImGui::PopStyleColor();
 }
 
 void UiManager::renderUpdateBanner(UiViewState& viewState, const UiCallbacks& callbacks) {
@@ -3260,42 +3283,56 @@ void UiManager::renderPerfHud(const AppConfig& /*config*/, const UiViewState& vi
 // ============================================================================
 void UiManager::renderInStreamDrawer(AppConfig& config, UiViewState& viewState, const UiCallbacks& callbacks) {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
+    const bool useHandheldDrawer = handheldMode_ || (vp->Size.x <= 1360.0f && viewState.connectedGamepads > 0);
+    const int tabCount = useHandheldDrawer ? 4 : 3;
+    activeDrawerTab_ = std::clamp(activeDrawerTab_, 0, tabCount - 1);
 
-    // Controller shortcuts inside the in-stream drawer: L1/R1 switch tabs, B closes drawer
+    // Controller shortcuts inside the in-stream drawer: L1/R1 switch tabs, B closes drawer/logs
     if (viewState.showInStreamDrawer && !ImGui::IsAnyItemActive()) {
         if (ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false)) {
-            activeDrawerTab_ = (activeDrawerTab_ + 2) % 3;
+            activeDrawerTab_ = (activeDrawerTab_ + tabCount - 1) % tabCount;
+            focusDrawerNextFrame_ = true;
         } else if (ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false)) {
-            activeDrawerTab_ = (activeDrawerTab_ + 1) % 3;
+            activeDrawerTab_ = (activeDrawerTab_ + 1) % tabCount;
+            focusDrawerNextFrame_ = true;
         } else if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) {
-            viewState.showInStreamDrawer = false;
+            if (viewState.showLogWindow) {
+                viewState.showLogWindow = false;
+            } else {
+                viewState.showInStreamDrawer = false;
+            }
         }
     }
 
     // Subtle frosted scrim over game stream while drawer is open
     ImDrawList* bgDl = ImGui::GetBackgroundDrawList();
     bgDl->AddRectFilled(vp->Pos, ImVec2(vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y),
-                        ImGui::GetColorU32(ImVec4(0.015f, 0.024f, 0.035f, 0.38f * drawerAnim_)));
+                        ImGui::GetColorU32(ImVec4(0.015f, 0.024f, 0.035f, 0.44f * drawerAnim_)));
 
-    const float drawerW = handheldMode_
-                              ? std::clamp(vp->Size.x * 0.44f, 440.0f, 560.0f)
+    const float drawerW = useHandheldDrawer
+                              ? std::clamp(vp->Size.x * 0.46f, 520.0f, 760.0f)
                               : std::clamp(vp->Size.x * 0.32f, 390.0f, 450.0f);
     const float slideOffset = (1.0f - drawerAnim_) * (drawerW + 24.0f);
 
     ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + vp->Size.x - drawerW + slideOffset, vp->Pos.y), ImGuiCond_Always);
     ImGui::SetNextWindowSize(ImVec2(drawerW, vp->Size.y), ImGuiCond_Always);
-    ImGui::SetNextWindowBgAlpha(0.94f * drawerAnim_);
+    ImGui::SetNextWindowBgAlpha(0.95f * drawerAnim_);
+    if (focusDrawerNextFrame_) {
+        ImGui::SetNextWindowFocus();
+    }
 
     constexpr ImGuiWindowFlags kDrawerFlags =
         ImGuiWindowFlags_NoTitleBar |
         ImGuiWindowFlags_NoResize |
         ImGuiWindowFlags_NoMove |
-        ImGuiWindowFlags_NoCollapse;
+        ImGuiWindowFlags_NoCollapse |
+        ImGuiWindowFlags_NoScrollbar |
+        ImGuiWindowFlags_NoScrollWithMouse;
 
     ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.055f, 0.071f, 0.094f, 1.0f));
     ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 1.0f, 1.0f, 0.14f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18.0f * uiScale_, 16.0f * uiScale_));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18.0f * uiScale_, 14.0f * uiScale_));
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, drawerAnim_);
 
     if (ImGui::Begin("##InStreamDrawer", nullptr, kDrawerFlags)) {
@@ -3309,119 +3346,271 @@ void UiManager::renderInStreamDrawer(AppConfig& config, UiViewState& viewState, 
         ImGui::TextUnformatted("Stream Controls");
         ImGui::PopFont();
 
-        const float closeW = 104.0f * uiScale_;
+        const float closeW = 116.0f * uiScale_;
         ImGui::SameLine(ImGui::GetWindowWidth() - closeW - 18.0f * uiScale_);
-        ImGui::SetCursorPosY(14.0f * uiScale_);
-        if (fluentSecondaryButton(handheldMode_ ? "Close (B)" : "Close F8", ImVec2(closeW, 34.0f * uiScale_))) {
+        ImGui::SetCursorPosY(12.0f * uiScale_);
+        if (fluentSecondaryButton(useHandheldDrawer ? "Resume (B)" : "Close F8", ImVec2(closeW, 36.0f * uiScale_))) {
             viewState.showInStreamDrawer = false;
         }
 
         drawHairlineDivider();
 
-        // 4x2 Quick Action Icon Tile Grid
-        const float gap = 8.0f * uiScale_;
-        const float tileW = (ImGui::GetContentRegionAvail().x - gap * 3.0f) / 4.0f;
-        const float tileH = 78.0f * uiScale_;
+        const bool showDrawerBumpers = useHandheldDrawer || (viewState.connectedGamepads > 0);
+        const float drawerFooterH = showDrawerBumpers ? (42.0f * uiScale_) : 0.0f;
 
-        if (fluentQuickTile("##qa_guide", drawIconGuide, "Guide", handheldMode_ ? "View+LB" : "Home",
-                            ImVec2(tileW, tileH), true, false, fontSmall_)) {
-            if (callbacks.onSendGuideButton) callbacks.onSendGuideButton();
-        }
-        ImGui::SameLine(0.0f, gap);
-        if (fluentQuickTile("##qa_kf", drawIconKeyframe, "Keyframe", "IDR",
-                            ImVec2(tileW, tileH), false, false, fontSmall_)) {
-            if (callbacks.onRequestKeyframe) callbacks.onRequestKeyframe();
-        }
-        ImGui::SameLine(0.0f, gap);
-        if (fluentQuickTile("##qa_shot", drawIconCamera, "Capture", handheldMode_ ? "View+Y" : "F12",
-                            ImVec2(tileW, tileH), false, false, fontSmall_)) {
-            if (callbacks.onTakeScreenshot) callbacks.onTakeScreenshot();
-        }
-        ImGui::SameLine(0.0f, gap);
-        if (fluentQuickTile("##qa_rec", drawIconRecord, viewState.isRecording ? "Stop Rec" : "Record", handheldMode_ ? "Steam" : "F10",
-                            ImVec2(tileW, tileH), false, viewState.isRecording, fontSmall_)) {
-            if (callbacks.onToggleRecording) callbacks.onToggleRecording();
-        }
-
-        if (fluentQuickTile("##qa_fs", drawIconFullscreen, "Fullscr", handheldMode_ ? "Deck" : "F11",
-                            ImVec2(tileW, tileH), false, false, fontSmall_)) {
-            if (callbacks.onToggleFullscreen) callbacks.onToggleFullscreen();
-        }
-        ImGui::SameLine(0.0f, gap);
-        if (fluentQuickTile("##qa_mic", drawIconMic, config.audio.micMuted ? "Unmute" : "Mic Mute", handheldMode_ ? "Mic" : "F7",
-                            ImVec2(tileW, tileH), !config.audio.micMuted && config.audio.micEnabled, false, fontSmall_)) {
-            config.audio.micMuted = !config.audio.micMuted;
-            if (callbacks.onConfigChanged) callbacks.onConfigChanged();
-        }
-        ImGui::SameLine(0.0f, gap);
-        if (fluentQuickTile("##qa_hud", drawIconHud, "Perf HUD", handheldMode_ ? "View+RB" : "F9",
-                            ImVec2(tileW, tileH), config.showPerfHud, false, fontSmall_)) {
-            config.showPerfHud = !config.showPerfHud;
-            if (callbacks.onConfigChanged) callbacks.onConfigChanged();
-        }
-        ImGui::SameLine(0.0f, gap);
-        if (fluentQuickTile("##qa_disc", drawIconPower, "End", handheldMode_ ? "Stop" : "F6",
-                            ImVec2(tileW, tileH), false, true, fontSmall_)) {
-            viewState.showInStreamDrawer = false;
-            if (callbacks.onDisconnect) callbacks.onDisconnect();
-        }
-
-        ImGui::Spacing();
-        if (fluentSecondaryButton(viewState.showLogWindow ? "Hide Diagnostics Window" : "Open Diagnostics Window",
-                                  ImVec2(-1.0f, 34.0f * uiScale_))) {
-            viewState.showLogWindow = !viewState.showLogWindow;
-        }
-
-        drawHairlineDivider();
-
-        // Compact Live Tuning Category Tabs with L1/R1 hints
-        const char* drawerTabs[] = { "Video", "Audio", "Input" };
-        const bool showDrawerBumpers = handheldMode_ || (viewState.connectedGamepads > 0);
-        const float tabH = 36.0f * uiScale_;
-        if (showDrawerBumpers) {
+        if (useHandheldDrawer) {
+            // Steam Deck Quick Access 4-Tab Layout: [L1] Quick | Video | Audio | Input [R1]
+            const char* handheldTabs[] = { "Quick", "Video", "Audio", "Input" };
+            const float tabH = 40.0f * uiScale_;
             const float availW = ImGui::GetContentRegionAvail().x;
-            const float segW = std::max(180.0f, availW - 104.0f * uiScale_);
+            const float segW = std::max(240.0f, availW - 108.0f * uiScale_);
             const float startY = ImGui::GetCursorPosY();
-            ImGui::SetCursorPosY(startY + (tabH - 26.0f * uiScale_) * 0.5f);
+            ImGui::SetCursorPosY(startY + (tabH - 28.0f * uiScale_) * 0.5f);
             drawBumperChip("L1", fontSmall_);
             ImGui::SameLine(0.0f, 6.0f);
             ImGui::SetCursorPosY(startY);
             ImGui::PushFont(fontSemibold_);
-            fluentSegmentedControl("##drawer_tabs", &activeDrawerTab_, drawerTabs, 3, segW, tabH, true);
+            if (fluentSegmentedControl("##drawer_tabs_hh", &activeDrawerTab_, handheldTabs, 4, segW, tabH, true)) {
+                focusDrawerNextFrame_ = true;
+            }
             ImGui::PopFont();
             ImGui::SameLine(0.0f, 6.0f);
-            ImGui::SetCursorPosY(startY + (tabH - 26.0f * uiScale_) * 0.5f);
+            ImGui::SetCursorPosY(startY + (tabH - 28.0f * uiScale_) * 0.5f);
             drawBumperChip("R1", fontSmall_);
-            ImGui::SetCursorPosY(startY + tabH + 8.0f);
-        } else {
-            ImGui::PushFont(fontSemibold_);
-            fluentSegmentedControl("##drawer_tabs", &activeDrawerTab_, drawerTabs, 3, 0.0f, tabH, true);
-            ImGui::PopFont();
-        }
+            ImGui::SetCursorPosY(startY + tabH + 10.0f);
 
-        const float drawerFooterH = showDrawerBumpers ? (34.0f * uiScale_) : 0.0f;
-        bool changed = false;
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
-        ImGui::BeginChild("##DrawerSettingsScroll", ImVec2(0.0f, -drawerFooterH), ImGuiChildFlags_None);
-        applyRightStickScroll();
-        {
-            switch (activeDrawerTab_) {
-                case 0: renderVideoSettingsCards(config, true, changed); break;
-                case 1: renderAudioSettingsCards(config, true, changed); break;
-                case 2: renderInputSettingsCards(config, true, changed); break;
+            bool changed = false;
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
+            ImGui::BeginChild("##DrawerSettingsScroll", ImVec2(0.0f, -drawerFooterH), ImGuiChildFlags_None);
+            applyRightStickScroll();
+            {
+                if (activeDrawerTab_ == 0) {
+                    // Tab 0: Spacious 3x2 Quick Action Grid (large touch & controller targets)
+                    const float gap = 10.0f * uiScale_;
+                    const float tileW = (ImGui::GetContentRegionAvail().x - gap * 2.0f) / 3.0f;
+                    const float tileH = 92.0f * uiScale_;
+
+                    if (focusDrawerNextFrame_) {
+                        ImGui::SetKeyboardFocusHere();
+                        focusDrawerNextFrame_ = false;
+                    }
+                    if (fluentQuickTile("##qa_guide", drawIconGuide, "Xbox Guide", "View+LB",
+                                        ImVec2(tileW, tileH), true, false, fontSmall_)) {
+                        if (callbacks.onSendGuideButton) callbacks.onSendGuideButton();
+                    }
+                    ImGui::SameLine(0.0f, gap);
+                    if (fluentQuickTile("##qa_hud", drawIconHud, "Perf HUD", "View+RB",
+                                        ImVec2(tileW, tileH), config.showPerfHud, false, fontSmall_)) {
+                        config.showPerfHud = !config.showPerfHud;
+                        changed = true;
+                    }
+                    ImGui::SameLine(0.0f, gap);
+                    if (fluentQuickTile("##qa_disc", drawIconPower, "End Stream", "Disconnect",
+                                        ImVec2(tileW, tileH), false, true, fontSmall_)) {
+                        viewState.showInStreamDrawer = false;
+                        if (callbacks.onDisconnect) callbacks.onDisconnect();
+                    }
+
+                    ImGui::Dummy(ImVec2(0.0f, 4.0f));
+                    if (fluentQuickTile("##qa_kf", drawIconKeyframe, "Keyframe", "View+X",
+                                        ImVec2(tileW, tileH), false, false, fontSmall_)) {
+                        if (callbacks.onRequestKeyframe) callbacks.onRequestKeyframe();
+                    }
+                    ImGui::SameLine(0.0f, gap);
+                    if (fluentQuickTile("##qa_shot", drawIconCamera, "Screenshot", "View+Y",
+                                        ImVec2(tileW, tileH), false, false, fontSmall_)) {
+                        if (callbacks.onTakeScreenshot) callbacks.onTakeScreenshot();
+                    }
+                    ImGui::SameLine(0.0f, gap);
+                    if (fluentQuickTile("##qa_mic", drawIconMic, config.audio.micMuted ? "Unmute Mic" : "Mute Mic",
+                                        config.audio.micEnabled ? "Active" : "Mic Off",
+                                        ImVec2(tileW, tileH), !config.audio.micMuted && config.audio.micEnabled, false, fontSmall_)) {
+                        if (!config.audio.micEnabled) {
+                            config.audio.micEnabled = true;
+                            config.audio.micMuted = false;
+                        } else {
+                            config.audio.micMuted = !config.audio.micMuted;
+                        }
+                        changed = true;
+                    }
+
+                    ImGui::Dummy(ImVec2(0.0f, 10.0f * uiScale_));
+
+                    // Live Stream Health Telemetry Summary Card
+                    const auto& s = viewState.stats;
+                    ImGui::PushStyleColor(ImGuiCol_ChildBg, kColCard);
+                    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f * uiScale_, 12.0f * uiScale_));
+                    ImGui::BeginChild("##DrawerTelemetryCard", ImVec2(0.0f, 0.0f),
+                                      ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding);
+                    {
+                        ImGui::PushFont(fontSemibold_);
+                        ImGui::TextColored(kColEmeraldHi, "Live Stream Health");
+                        ImGui::PopFont();
+                        ImGui::SameLine(0.0f, 10.0f);
+                        ImGui::PushFont(fontSmall_);
+                        drawPillBadge(s.hardwareDecodeActive ? "VA-API HW" : "SW Decode",
+                                      s.hardwareDecodeActive ? kColEmeraldTint : ImVec4(0.60f, 0.36f, 0.08f, 0.30f),
+                                      s.hardwareDecodeActive ? kColEmeraldHi : kColWarn);
+                        ImGui::PopFont();
+                        drawHairlineDivider();
+                        ImGui::PushFont(fontMono_);
+                        ImGui::TextColored(kColTextPrimary, "%.1f FPS  ·  %ux%u  ·  %.1f Mbps",
+                                           s.fps, s.videoWidth, s.videoHeight, s.bitrateMbps);
+                        ImGui::TextColored(kColTextMuted, "DEC %.2fms  ·  REN %.2fms  ·  RTT %.1fms",
+                                           s.decodeTimeMs, s.renderTimeMs, s.rttMs);
+                        ImGui::TextColored(kColTextMuted, "JITTER %.1fms  ·  LOSS %.2f%%  ·  NACK %llu",
+                                           s.jitterMs, s.packetLossPct, static_cast<unsigned long long>(s.nacksSent));
+                        ImGui::PopFont();
+                    }
+                    ImGui::EndChild();
+                    ImGui::PopStyleVar();
+                    ImGui::PopStyleColor();
+
+                    ImGui::Dummy(ImVec2(0.0f, 8.0f * uiScale_));
+                    if (fluentSecondaryButton(viewState.showLogWindow ? "Hide Diagnostics Log" : "Show Diagnostics Log",
+                                              ImVec2(-1.0f, 40.0f * uiScale_))) {
+                        viewState.showLogWindow = !viewState.showLogWindow;
+                    }
+                    ImGui::Dummy(ImVec2(0.0f, 6.0f * uiScale_));
+                    if (fluentSecondaryButton("Disconnect & Return to Consoles",
+                                              ImVec2(-1.0f, 44.0f * uiScale_), true)) {
+                        viewState.showInStreamDrawer = false;
+                        if (callbacks.onDisconnect) callbacks.onDisconnect();
+                    }
+                } else {
+                    if (focusDrawerNextFrame_) {
+                        ImGui::SetKeyboardFocusHere();
+                        focusDrawerNextFrame_ = false;
+                    }
+                    switch (activeDrawerTab_) {
+                        case 1: renderVideoSettingsCards(config, true, changed); break;
+                        case 2: renderAudioSettingsCards(config, true, changed); break;
+                        case 3: renderInputSettingsCards(config, true, changed); break;
+                    }
+                }
+            }
+            ImGui::EndChild();
+            ImGui::PopStyleColor();
+
+            if (changed && callbacks.onConfigChanged) {
+                callbacks.onConfigChanged();
+            }
+        } else {
+            // Desktop Layout: 4x2 Quick Action Grid + Video/Audio/Input Tuning Tabs
+            const float gap = 8.0f;
+            const float tileW = (ImGui::GetContentRegionAvail().x - gap * 3.0f) / 4.0f;
+            const float tileH = 74.0f;
+
+            if (focusDrawerNextFrame_) {
+                ImGui::SetKeyboardFocusHere();
+                focusDrawerNextFrame_ = false;
+            }
+            if (fluentQuickTile("##qa_guide", drawIconGuide, "Guide", "Home", ImVec2(tileW, tileH), true, false, fontSmall_)) {
+                if (callbacks.onSendGuideButton) callbacks.onSendGuideButton();
+            }
+            ImGui::SameLine(0.0f, gap);
+            if (fluentQuickTile("##qa_kf", drawIconKeyframe, "Keyframe", "IDR", ImVec2(tileW, tileH), false, false, fontSmall_)) {
+                if (callbacks.onRequestKeyframe) callbacks.onRequestKeyframe();
+            }
+            ImGui::SameLine(0.0f, gap);
+            if (fluentQuickTile("##qa_shot", drawIconCamera, "Capture", "F12", ImVec2(tileW, tileH), false, false, fontSmall_)) {
+                if (callbacks.onTakeScreenshot) callbacks.onTakeScreenshot();
+            }
+            ImGui::SameLine(0.0f, gap);
+            if (fluentQuickTile("##qa_rec", drawIconRecord, viewState.isRecording ? "Stop Rec" : "Record", "F10",
+                                ImVec2(tileW, tileH), false, viewState.isRecording, fontSmall_)) {
+                if (callbacks.onToggleRecording) callbacks.onToggleRecording();
+            }
+
+            if (fluentQuickTile("##qa_fs", drawIconFullscreen, "Fullscr", "F11", ImVec2(tileW, tileH), false, false, fontSmall_)) {
+                if (callbacks.onToggleFullscreen) callbacks.onToggleFullscreen();
+            }
+            ImGui::SameLine(0.0f, gap);
+            if (fluentQuickTile("##qa_mic", drawIconMic, config.audio.micMuted ? "Unmute" : "Mic Mute", "F7",
+                                ImVec2(tileW, tileH), !config.audio.micMuted && config.audio.micEnabled, false, fontSmall_)) {
+                config.audio.micMuted = !config.audio.micMuted;
+                if (callbacks.onConfigChanged) callbacks.onConfigChanged();
+            }
+            ImGui::SameLine(0.0f, gap);
+            if (fluentQuickTile("##qa_hud", drawIconHud, "Perf HUD", "F9",
+                                ImVec2(tileW, tileH), config.showPerfHud, false, fontSmall_)) {
+                config.showPerfHud = !config.showPerfHud;
+                if (callbacks.onConfigChanged) callbacks.onConfigChanged();
+            }
+            ImGui::SameLine(0.0f, gap);
+            if (fluentQuickTile("##qa_disc", drawIconPower, "End", "F6",
+                                ImVec2(tileW, tileH), false, true, fontSmall_)) {
+                viewState.showInStreamDrawer = false;
+                if (callbacks.onDisconnect) callbacks.onDisconnect();
+            }
+
+            ImGui::Spacing();
+            if (fluentSecondaryButton(viewState.showLogWindow ? "Hide Diagnostics Window" : "Open Diagnostics Window",
+                                      ImVec2(-1.0f, 30.0f))) {
+                viewState.showLogWindow = !viewState.showLogWindow;
+            }
+
+            drawHairlineDivider();
+
+            const char* drawerTabs[] = { "Video", "Audio", "Input" };
+            const float tabH = 34.0f;
+            if (showDrawerBumpers) {
+                const float availW = ImGui::GetContentRegionAvail().x;
+                const float segW = std::max(180.0f, availW - 104.0f);
+                const float startY = ImGui::GetCursorPosY();
+                ImGui::SetCursorPosY(startY + 4.0f);
+                drawBumperChip("L1", fontSmall_);
+                ImGui::SameLine(0.0f, 6.0f);
+                ImGui::SetCursorPosY(startY);
+                ImGui::PushFont(fontSemibold_);
+                fluentSegmentedControl("##drawer_tabs", &activeDrawerTab_, drawerTabs, 3, segW, tabH, true);
+                ImGui::PopFont();
+                ImGui::SameLine(0.0f, 6.0f);
+                ImGui::SetCursorPosY(startY + 4.0f);
+                drawBumperChip("R1", fontSmall_);
+                ImGui::SetCursorPosY(startY + tabH + 8.0f);
+            } else {
+                ImGui::PushFont(fontSemibold_);
+                fluentSegmentedControl("##drawer_tabs", &activeDrawerTab_, drawerTabs, 3, 0.0f, tabH, true);
+                ImGui::PopFont();
+            }
+
+            bool changed = false;
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
+            ImGui::BeginChild("##DrawerSettingsScroll", ImVec2(0.0f, -drawerFooterH), ImGuiChildFlags_None);
+            applyRightStickScroll();
+            {
+                switch (activeDrawerTab_) {
+                    case 0: renderVideoSettingsCards(config, true, changed); break;
+                    case 1: renderAudioSettingsCards(config, true, changed); break;
+                    case 2: renderInputSettingsCards(config, true, changed); break;
+                }
+            }
+            ImGui::EndChild();
+            ImGui::PopStyleColor();
+
+            if (changed && callbacks.onConfigChanged) {
+                callbacks.onConfigChanged();
             }
         }
-        ImGui::EndChild();
-        ImGui::PopStyleColor();
 
+        // Crisp Controller Button Helper Footer inside the Drawer
         if (showDrawerBumpers) {
-            ImGui::PushFont(fontSmall_);
-            ImGui::TextColored(kColTextMuted, "[A] Select  ·  [D-Pad </>] Adjust  ·  [L1/R1] Tab  ·  [B] Close");
-            ImGui::PopFont();
-        }
+            drawHairlineDivider();
+            const ImVec4 colA(0.086f, 0.58f, 0.27f, 1.0f);
+            const ImVec4 colB(0.75f, 0.21f, 0.22f, 1.0f);
+            const ImVec4 colNeutral(0.18f, 0.22f, 0.29f, 1.0f);
 
-        if (changed && callbacks.onConfigChanged) {
-            callbacks.onConfigChanged();
+            drawControllerHintItem("A", (useHandheldDrawer && activeDrawerTab_ == 0) ? "Run" : "Toggle",
+                                   colA, kColTextPrimary, fontSmall_);
+            ImGui::SameLine(0.0f, 12.0f * uiScale_);
+            if (!(useHandheldDrawer && activeDrawerTab_ == 0)) {
+                drawControllerHintItem("</>", "Slider", colNeutral, kColTextPrimary, fontSmall_);
+                ImGui::SameLine(0.0f, 12.0f * uiScale_);
+            }
+            drawControllerHintItem("L1/R1", "Tab", colNeutral, kColTextPrimary, fontSmall_);
+            ImGui::SameLine(0.0f, 12.0f * uiScale_);
+            drawControllerHintItem("B", "Resume", colB, kColTextPrimary, fontSmall_);
         }
     }
     ImGui::End();
