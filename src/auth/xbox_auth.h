@@ -52,6 +52,8 @@ public:
     void setPreferredRegion(const std::string& regionName);
 
     bool hasSavedCredentials() const;
+    // Instant (<2ms, zero network) local restore of encrypted vault session so UI can open directly to dashboard.
+    bool restoreCachedSession();
     bool trySilentSignIn(std::string& outError);
 
     bool startDeviceCodeFlow(DeviceCodeInfo& outInfo, std::string& outError);

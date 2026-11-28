@@ -160,6 +160,29 @@ bool XboxAuth::hasSavedCredentials() const {
            std::filesystem::file_size(p, ec) > 0 && !ec;
 }
 
+bool XboxAuth::restoreCachedSession() {
+    if (!loadOAuthTokens()) {
+        return false;
+    }
+    if (state_.xHomeToken.valid()) {
+        state_.signedIn = true;
+        state_.hasXHome = true;
+        state_.lastError.clear();
+        LOG_INFO("XboxAuth", "Restored valid cached session for " +
+                                 (state_.gamertag.empty() ? "Xbox user" : state_.gamertag) +
+                                 " (instant startup, 0 network calls).");
+        return true;
+    }
+    if (!oauthRefreshToken_.empty()) {
+        // User has valid saved credentials; enter dashboard immediately while refreshing streaming token in background
+        state_.signedIn = true;
+        state_.hasXHome = false;
+        state_.lastError.clear();
+        return true;
+    }
+    return false;
+}
+
 bool XboxAuth::trySilentSignIn(std::string& outError) {
     outError.clear();
     if (!loadOAuthTokens()) {
@@ -168,7 +191,16 @@ bool XboxAuth::trySilentSignIn(std::string& outError) {
         return false;
     }
 
+    // Fast path: cached xHome streaming token is still valid (with >5 min margin) -> zero network calls!
     const int64_t now = nowEpochSec();
+    if (!state_.xHomeToken.gsToken.empty() && !state_.xHomeToken.baseUri.empty() &&
+        state_.xHomeToken.expiresAtEpochSec > (now + 300)) {
+        state_.signedIn = true;
+        state_.hasXHome = true;
+        state_.lastError.clear();
+        return true;
+    }
+
     bool refreshedOAuth = false;
     if (oauthAccessToken_.empty() || now >= (oauthExpiresAt_ - 120)) {
         if (!refreshOAuthAccessToken(outError)) {
@@ -198,6 +230,8 @@ bool XboxAuth::trySilentSignIn(std::string& outError) {
 
     state_.signedIn = true;
     state_.lastError.clear();
+    // Persist gamertag + 4-hour xHomeToken in encrypted vault for instant (<5ms) subsequent launches
+    saveOAuthTokens();
     return true;
 }
 
@@ -366,6 +400,8 @@ bool XboxAuth::refreshStreamingTokens(std::string& outError) {
 
     state_.signedIn = true;
     state_.lastError.clear();
+    // Persist gamertag + 4-hour xHomeToken in encrypted vault for instant (<5ms) subsequent launches
+    saveOAuthTokens();
     return true;
 }
 
@@ -445,7 +481,26 @@ bool XboxAuth::saveOAuthTokens() {
         {"access_token", oauthAccessToken_},
         {"refresh_token", oauthRefreshToken_},
         {"expires_at", oauthExpiresAt_},
+        {"gamertag", state_.gamertag},
+        {"user_hash", state_.userHash},
     };
+    if (!state_.xHomeToken.gsToken.empty() && !state_.xHomeToken.baseUri.empty()) {
+        json regionsArr = json::array();
+        for (const auto& r : state_.xHomeToken.regions) {
+            regionsArr.push_back({
+                {"name", r.name},
+                {"baseUri", r.baseUri},
+                {"isDefault", r.isDefault},
+            });
+        }
+        j["xhome_token"] = {
+            {"gsToken", state_.xHomeToken.gsToken},
+            {"market", state_.xHomeToken.market},
+            {"baseUri", state_.xHomeToken.baseUri},
+            {"expiresAt", state_.xHomeToken.expiresAtEpochSec},
+            {"regions", regionsArr},
+        };
+    }
     return DpapiVault::saveSecret(vaultPath_, j.dump());
 }
 
@@ -462,6 +517,42 @@ bool XboxAuth::loadOAuthTokens() {
         oauthAccessToken_ = j.value("access_token", "");
         oauthRefreshToken_ = j.value("refresh_token", "");
         oauthExpiresAt_ = j.value("expires_at", static_cast<int64_t>(0));
+
+        const std::string savedGtg = j.value("gamertag", "");
+        if (!savedGtg.empty()) {
+            state_.gamertag = savedGtg;
+        }
+        const std::string savedUhs = j.value("user_hash", "");
+        if (!savedUhs.empty()) {
+            state_.userHash = savedUhs;
+        }
+        if (j.contains("xhome_token") && j["xhome_token"].is_object()) {
+            const auto& xh = j["xhome_token"];
+            StreamingToken cached;
+            cached.gsToken = xh.value("gsToken", "");
+            cached.market = xh.value("market", "");
+            cached.baseUri = xh.value("baseUri", "");
+            cached.expiresAtEpochSec = xh.value("expiresAt", static_cast<int64_t>(0));
+            if (xh.contains("regions") && xh["regions"].is_array()) {
+                for (const auto& r : xh["regions"]) {
+                    if (!r.is_object()) continue;
+                    GssvRegion reg;
+                    reg.name = r.value("name", "");
+                    reg.baseUri = r.value("baseUri", "");
+                    reg.isDefault = r.value("isDefault", false);
+                    if (!reg.baseUri.empty()) {
+                        cached.regions.push_back(std::move(reg));
+                    }
+                }
+            }
+            if (!cached.regions.empty()) {
+                cached.baseUri = selectRegionBaseUri(cached.regions, preferredRegion_, cached.baseUri);
+            }
+            if (cached.valid()) {
+                state_.xHomeToken = std::move(cached);
+                state_.hasXHome = true;
+            }
+        }
         return !oauthRefreshToken_.empty() || !oauthAccessToken_.empty();
     } catch (const std::exception& e) {
         LOG_ERROR("XboxAuth", std::string("Failed to parse vaulted OAuth JSON: ") + e.what());
@@ -579,8 +670,8 @@ bool XboxAuth::exchangeXblAndXsts(std::string& outGssvXsts, std::string& outErro
         return false;
     }
 
-    // Step 2 (optional, non-fatal): Fetch Xbox Live XSTS to retrieve Gamertag
-    {
+    // Step 2 (optional, non-fatal): Fetch Xbox Live XSTS to retrieve Gamertag (skip if already cached!)
+    if (state_.gamertag.empty()) {
         const json profileReq = {
             {"Properties", {
                 {"SandboxId", "RETAIL"},

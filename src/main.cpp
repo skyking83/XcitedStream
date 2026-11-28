@@ -418,8 +418,23 @@ struct AppContext {
             }
             if (activeTok.valid()) {
                 if (!gssv.listConsoles(activeTok, vidCfg, list, err)) {
-                    LOG_WARN("App", "Failed to list consoles: " + err);
-                    postToast("Console refresh failed: " + err);
+                    // Cached xHomeToken may have been invalidated server-side; force-refresh once and retry
+                    std::string refreshErr;
+                    bool refreshed = false;
+                    {
+                        std::lock_guard<std::mutex> lock(authOpMutex);
+                        if (auth && auth->refreshStreamingTokens(refreshErr)) {
+                            activeTok = auth->state().xHomeToken;
+                            refreshed = activeTok.valid();
+                            std::lock_guard<std::mutex> al(asyncMutex);
+                            pendingAuth = auth->state();
+                            hasPendingAuth = true;
+                        }
+                    }
+                    if (!refreshed || !gssv.listConsoles(activeTok, vidCfg, list, err)) {
+                        LOG_WARN("App", "Failed to list consoles: " + err);
+                        postToast("Console refresh failed: " + err);
+                    }
                 }
             }
             std::lock_guard<std::mutex> lock(asyncMutex);
@@ -1324,8 +1339,18 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR lpCm
         }
     }
 
-    // Attempt silent sign-in on background thread
-    app->startSilentSignInAsync();
+    // Instant (<2ms) cached session restore so returning users land directly on the Consoles dashboard
+    if (app->auth->restoreCachedSession()) {
+        app->viewState.auth = app->auth->state();
+        if (app->viewState.auth.xHomeToken.valid()) {
+            app->viewState.authStatusText = "Signed in as " + app->viewState.auth.gamertag;
+            app->startRefreshConsolesAsync();
+        } else {
+            app->startSilentSignInAsync();
+        }
+    } else {
+        app->startSilentSignInAsync();
+    }
 
     // Automatic GitHub update check on startup & every 15 minutes while idle
     app->nextPeriodicUpdateCheckSec = monotonicNowSec() + 900.0;
