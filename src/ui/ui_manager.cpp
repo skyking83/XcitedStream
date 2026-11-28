@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <unordered_map>
 
@@ -115,6 +116,95 @@ void drawQrCodeWidget(const QrMatrix& qr, float pixelSize) {
 
 ImU32 toU32(const ImVec4& c, float alphaMul = 1.0f) {
     return ImGui::GetColorU32(ImVec4(c.x, c.y, c.z, c.w * alphaMul));
+}
+
+bool detectSteamDeckHandheld() {
+#if !defined(_WIN32) && !defined(__APPLE__)
+    auto envTruthy = [](const char* name) {
+        const char* v = std::getenv(name);
+        return v && *v && std::string(v) != "0";
+    };
+    if (envTruthy("GAMESCOPE_WAYLAND_DISPLAY") || envTruthy("SteamGamepadUI")) {
+        return true;
+    }
+    std::ifstream f("/sys/class/dmi/id/product_name");
+    std::string prod;
+    if (std::getline(f, prod)) {
+        std::transform(prod.begin(), prod.end(), prod.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (prod.find("jupiter") != std::string::npos || prod.find("galileo") != std::string::npos) {
+            return true;
+        }
+    }
+#endif
+    return false;
+}
+
+void drawFocusRing(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float rounding) {
+    // Soft outer emerald halo + crisp 2.5px focus ring for unmistakable controller navigation
+    dl->AddRectFilled(ImVec2(p0.x - 4.0f, p0.y - 4.0f), ImVec2(p1.x + 4.0f, p1.y + 4.0f),
+                      ImGui::GetColorU32(ImVec4(0.133f, 0.820f, 0.392f, 0.18f)), rounding + 4.0f);
+    dl->AddRect(ImVec2(p0.x - 1.5f, p0.y - 1.5f), ImVec2(p1.x + 1.5f, p1.y + 1.5f),
+                toU32(kColEmeraldHi), rounding + 1.5f, 0, 2.5f);
+}
+
+void drawBumperChip(const char* label, ImFont* fontSmall) {
+    if (fontSmall) ImGui::PushFont(fontSmall);
+    const ImVec2 sz = ImGui::CalcTextSize(label);
+    const float padX = 9.0f;
+    const float padY = 4.0f;
+    const ImVec2 chipSz(sz.x + padX * 2.0f, sz.y + padY * 2.0f);
+    const ImVec2 pos = ImGui::GetCursorScreenPos();
+    ImGui::Dummy(chipSz);
+
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(pos, ImVec2(pos.x + chipSz.x, pos.y + chipSz.y),
+                      toU32(ImVec4(0.16f, 0.20f, 0.26f, 1.0f)), 7.0f);
+    dl->AddRect(pos, ImVec2(pos.x + chipSz.x, pos.y + chipSz.y),
+                toU32(kColBorderStrong), 7.0f, 0, 1.2f);
+    dl->AddText(ImVec2(pos.x + padX, pos.y + padY), toU32(kColTextPrimary), label);
+    if (fontSmall) ImGui::PopFont();
+}
+
+void drawControllerHintItem(const char* keyLabel, const char* desc, const ImVec4& capBg, const ImVec4& capText, ImFont* fontSmall) {
+    if (fontSmall) ImGui::PushFont(fontSmall);
+    const ImVec2 keySz = ImGui::CalcTextSize(keyLabel);
+    const ImVec2 descSz = ImGui::CalcTextSize(desc);
+    const float padX = (keySz.x <= 14.0f) ? 8.0f : 8.0f;
+    const float capH = std::max(22.0f, keySz.y + 5.0f);
+    const float capW = std::max(capH, keySz.x + padX * 2.0f);
+    const float totalW = capW + 7.0f + descSz.x;
+    const float rowH = std::max(capH, descSz.y);
+
+    const ImVec2 pos = ImGui::GetCursorScreenPos();
+    ImGui::Dummy(ImVec2(totalW, rowH));
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+
+    const float capY = pos.y + (rowH - capH) * 0.5f;
+    const float rounding = (capW <= capH + 2.0f) ? (capH * 0.5f) : 6.0f;
+    dl->AddRectFilled(ImVec2(pos.x, capY), ImVec2(pos.x + capW, capY + capH), toU32(capBg), rounding);
+    dl->AddRect(ImVec2(pos.x, capY), ImVec2(pos.x + capW, capY + capH),
+                ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 0.20f)), rounding, 0, 1.0f);
+    dl->AddText(ImVec2(pos.x + (capW - keySz.x) * 0.5f, capY + (capH - keySz.y) * 0.5f),
+                toU32(capText), keyLabel);
+    dl->AddText(ImVec2(pos.x + capW + 7.0f, pos.y + (rowH - descSz.y) * 0.5f),
+                toU32(kColTextMuted), desc);
+    if (fontSmall) ImGui::PopFont();
+}
+
+void applyRightStickScroll() {
+    const ImGuiIO& io = ImGui::GetIO();
+    const float down = io.KeysData[ImGuiKey_GamepadRStickDown - ImGuiKey_NamedKey_BEGIN].AnalogValue;
+    const float up = io.KeysData[ImGuiKey_GamepadRStickUp - ImGuiKey_NamedKey_BEGIN].AnalogValue;
+    const float axis = down - up;
+    if (std::fabs(axis) > 0.18f) {
+        const float dt = std::clamp(io.DeltaTime, 0.001f, 0.05f);
+        const float maxY = ImGui::GetScrollMaxY();
+        if (maxY > 0.0f) {
+            const float nextY = std::clamp(ImGui::GetScrollY() + axis * 720.0f * dt, 0.0f, maxY);
+            ImGui::SetScrollY(nextY);
+        }
+    }
 }
 
 // ============================================================================
@@ -274,27 +364,32 @@ bool fluentPrimaryButton(const char* label, const ImVec2& size = ImVec2(0.0f, 38
     const ImVec2 pos = ImGui::GetCursorScreenPos();
     const bool clicked = ImGui::InvisibleButton("##btn", ImVec2(w, h));
     const bool hovered = ImGui::IsItemHovered();
+    const bool focused = ImGui::IsItemFocused();
     const bool held = ImGui::IsItemActive();
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 p1(pos.x + w, pos.y + h);
     const float rounding = 8.0f;
 
-    // Subtle emerald glow halo on hover
-    if (hovered) {
+    // Subtle emerald glow halo on hover or bright focus ring on gamepad focus
+    if (focused) {
+        drawFocusRing(dl, pos, p1, rounding);
+    } else if (hovered) {
         dl->AddRectFilled(ImVec2(pos.x - 2.0f, pos.y - 2.0f), ImVec2(p1.x + 2.0f, p1.y + 2.0f),
                           ImGui::GetColorU32(ImVec4(0.133f, 0.820f, 0.392f, 0.18f)), rounding + 2.0f);
     }
 
     ImU32 fillCol = held ? toU32(ImVec4(0.055f, 0.44f, 0.19f, 1.0f))
-                         : (hovered ? toU32(ImVec4(0.115f, 0.72f, 0.34f, 1.0f))
-                                    : toU32(ImVec4(0.082f, 0.59f, 0.26f, 1.0f)));
+                         : ((hovered || focused) ? toU32(ImVec4(0.115f, 0.72f, 0.34f, 1.0f))
+                                                 : toU32(ImVec4(0.082f, 0.59f, 0.26f, 1.0f)));
     dl->AddRectFilled(pos, p1, fillCol, rounding);
     // Subtle top highlight sheen clipped inside rounded top edge
     dl->AddRectFilled(ImVec2(pos.x + 1.0f, pos.y + 1.0f), ImVec2(p1.x - 1.0f, pos.y + h * 0.45f),
-                      ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, hovered ? 0.10f : 0.06f)),
+                      ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, (hovered || focused) ? 0.12f : 0.06f)),
                       rounding, ImDrawFlags_RoundCornersTop);
-    dl->AddRect(pos, p1, ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, hovered ? 0.30f : 0.16f)), rounding, 0, 1.0f);
+    if (!focused) {
+        dl->AddRect(pos, p1, ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, hovered ? 0.30f : 0.16f)), rounding, 0, 1.0f);
+    }
 
     const float contentW = textSz.x + (showPlayIcon ? 20.0f : 0.0f);
     float curX = pos.x + (w - contentW) * 0.5f;
@@ -317,6 +412,7 @@ bool fluentSecondaryButton(const char* label, const ImVec2& size = ImVec2(0.0f, 
     const ImVec2 pos = ImGui::GetCursorScreenPos();
     const bool clicked = ImGui::InvisibleButton("##sbtn", ImVec2(w, h));
     const bool hovered = ImGui::IsItemHovered();
+    const bool focused = ImGui::IsItemFocused();
     const bool held = ImGui::IsItemActive();
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -325,14 +421,19 @@ bool fluentSecondaryButton(const char* label, const ImVec2& size = ImVec2(0.0f, 
 
     ImVec4 bg = danger
                     ? (held ? ImVec4(0.45f, 0.11f, 0.11f, 1.0f)
-                            : (hovered ? ImVec4(0.68f, 0.17f, 0.17f, 1.0f) : ImVec4(0.50f, 0.13f, 0.13f, 0.85f)))
+                            : ((hovered || focused) ? ImVec4(0.68f, 0.17f, 0.17f, 1.0f) : ImVec4(0.50f, 0.13f, 0.13f, 0.85f)))
                     : (held ? ImVec4(0.11f, 0.13f, 0.17f, 1.0f)
-                            : (hovered ? kColControlHover : kColControlBg));
+                            : ((hovered || focused) ? kColControlHover : kColControlBg));
     ImVec4 bd = danger ? ImVec4(1.0f, 0.40f, 0.40f, hovered ? 0.45f : 0.22f)
                        : (hovered ? kColBorderStrong : kColBorder);
 
+    if (focused) {
+        drawFocusRing(dl, pos, p1, rounding);
+    }
     dl->AddRectFilled(pos, p1, toU32(bg), rounding);
-    dl->AddRect(pos, p1, toU32(bd), rounding, 0, 1.0f);
+    if (!focused) {
+        dl->AddRect(pos, p1, toU32(bd), rounding, 0, 1.0f);
+    }
     dl->AddText(ImVec2(pos.x + (w - textSz.x) * 0.5f, pos.y + (h - textSz.y) * 0.5f),
                 toU32(kColTextPrimary), label);
 
@@ -344,8 +445,8 @@ bool fluentToggleSwitch(const char* id, bool* value) {
     static std::unordered_map<ImGuiID, float> sAnim;
 
     const ImGuiID gid = ImGui::GetID(id);
-    const float w = 44.0f;
-    const float h = 24.0f;
+    const float w = 48.0f;
+    const float h = 26.0f;
     const ImVec2 pos = ImGui::GetCursorScreenPos();
 
     const bool clicked = ImGui::InvisibleButton(id, ImVec2(w, h));
@@ -353,6 +454,7 @@ bool fluentToggleSwitch(const char* id, bool* value) {
         *value = !(*value);
     }
     const bool hovered = ImGui::IsItemHovered();
+    const bool focused = ImGui::IsItemFocused();
 
     float& t = sAnim[gid];
     const float target = *value ? 1.0f : 0.0f;
@@ -363,19 +465,24 @@ bool fluentToggleSwitch(const char* id, bool* value) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const float r = h * 0.5f;
 
-    ImVec4 offBg = hovered ? ImVec4(0.20f, 0.24f, 0.30f, 1.0f) : ImVec4(0.15f, 0.18f, 0.23f, 1.0f);
-    ImVec4 onBg  = hovered ? kColEmeraldHi : kColEmerald;
+    ImVec4 offBg = (hovered || focused) ? ImVec4(0.22f, 0.27f, 0.34f, 1.0f) : ImVec4(0.15f, 0.18f, 0.23f, 1.0f);
+    ImVec4 onBg  = (hovered || focused) ? kColEmeraldHi : kColEmerald;
     ImVec4 track(
         offBg.x + (onBg.x - offBg.x) * t,
         offBg.y + (onBg.y - offBg.y) * t,
         offBg.z + (onBg.z - offBg.z) * t,
         1.0f);
 
+    if (focused) {
+        drawFocusRing(dl, pos, ImVec2(pos.x + w, pos.y + h), r);
+    }
     dl->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), toU32(track), r);
-    dl->AddRect(pos, ImVec2(pos.x + w, pos.y + h),
-                ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, *value ? 0.22f : 0.12f)), r, 0, 1.0f);
+    if (!focused) {
+        dl->AddRect(pos, ImVec2(pos.x + w, pos.y + h),
+                    ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, *value ? 0.22f : 0.12f)), r, 0, 1.0f);
+    }
 
-    const float thumbR = 8.5f;
+    const float thumbR = 9.5f;
     const float thumbX = pos.x + r + t * (w - h);
     const float thumbY = pos.y + r;
     dl->AddCircleFilled(ImVec2(thumbX, thumbY + 1.0f), thumbR, IM_COL32(0, 0, 0, 75), 20);
@@ -410,6 +517,7 @@ bool fluentSegmentedControl(const char* id, int* currentIdx, const char* const* 
         ImGui::PushID(i);
         const bool clicked = ImGui::InvisibleButton("##seg", ImVec2(segW, segH));
         const bool hovered = ImGui::IsItemHovered();
+        const bool focused = ImGui::IsItemFocused();
         ImGui::PopID();
 
         if (clicked && *currentIdx != i) {
@@ -421,14 +529,19 @@ bool fluentSegmentedControl(const char* id, int* currentIdx, const char* const* 
         if (active) {
             const ImVec4 fill = emeraldActive ? kColEmerald : ImVec4(0.18f, 0.22f, 0.28f, 1.0f);
             dl->AddRectFilled(s0, s1, toU32(fill), 6.5f);
-            dl->AddRect(s0, s1, ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, emeraldActive ? 0.22f : 0.12f)), 6.5f, 0, 1.0f);
-        } else if (hovered) {
-            dl->AddRectFilled(s0, s1, ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 0.055f)), 6.5f);
+            if (!focused) {
+                dl->AddRect(s0, s1, ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, emeraldActive ? 0.22f : 0.12f)), 6.5f, 0, 1.0f);
+            }
+        } else if (hovered || focused) {
+            dl->AddRectFilled(s0, s1, ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, focused ? 0.11f : 0.055f)), 6.5f);
+        }
+        if (focused) {
+            drawFocusRing(dl, s0, s1, 6.5f);
         }
 
         const ImVec2 txtSz = ImGui::CalcTextSize(labels[i]);
         dl->AddText(ImVec2(s0.x + (segW - txtSz.x) * 0.5f, s0.y + (segH - txtSz.y) * 0.5f),
-                    toU32(active ? kColTextPrimary : (hovered ? kColTextPrimary : kColTextMuted)),
+                    toU32(active ? kColTextPrimary : ((hovered || focused) ? kColTextPrimary : kColTextMuted)),
                     labels[i]);
     }
 
@@ -439,17 +552,18 @@ bool fluentSegmentedControl(const char* id, int* currentIdx, const char* const* 
 
 bool fluentSliderFloat(const char* id, float* val, float vMin, float vMax, const char* fmt, float width = 200.0f) {
     ImGui::PushID(id);
-    const float h = 24.0f;
-    const float labelSpace = 56.0f;
+    const float h = 28.0f;
+    const float labelSpace = 72.0f;
     const float trackW = std::max(80.0f, width - labelSpace);
     const ImVec2 pos = ImGui::GetCursorScreenPos();
 
     ImGui::InvisibleButton("##fsl", ImVec2(trackW, h));
     const bool hovered = ImGui::IsItemHovered();
+    const bool focused = ImGui::IsItemFocused();
     const bool active = ImGui::IsItemActive();
 
     bool changed = false;
-    if (active) {
+    if (active && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
         const float mx = ImGui::GetIO().MousePos.x;
         const float norm = std::clamp((mx - (pos.x + 8.0f)) / std::max(1.0f, trackW - 16.0f), 0.0f, 1.0f);
         const float nextVal = vMin + norm * (vMax - vMin);
@@ -458,27 +572,49 @@ bool fluentSliderFloat(const char* id, float* val, float vMin, float vMax, const
             changed = true;
         }
     }
+    if (focused) {
+        const float range = vMax - vMin;
+        const float step = (range <= 0.5f) ? 0.02f : ((range <= 1.2f) ? 0.05f : 0.10f);
+        const bool dec = ImGui::IsKeyPressed(ImGuiKey_GamepadDpadLeft, true) ||
+                         ImGui::IsKeyPressed(ImGuiKey_LeftArrow, true);
+        const bool inc = ImGui::IsKeyPressed(ImGuiKey_GamepadDpadRight, true) ||
+                         ImGui::IsKeyPressed(ImGuiKey_RightArrow, true);
+        if (dec || inc) {
+            const float nextVal = std::clamp(*val + (inc ? step : -step), vMin, vMax);
+            if (std::fabs(nextVal - *val) > 1e-4f) {
+                *val = nextVal;
+                changed = true;
+            }
+        }
+    }
 
     const float norm = std::clamp((*val - vMin) / std::max(1e-5f, vMax - vMin), 0.0f, 1.0f);
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const float cy = pos.y + h * 0.5f;
-    const float x0 = pos.x + 8.0f;
-    const float x1 = pos.x + trackW - 8.0f;
+    const float x0 = pos.x + 10.0f;
+    const float x1 = pos.x + trackW - 10.0f;
     const float thumbX = x0 + norm * (x1 - x0);
 
-    dl->AddRectFilled(ImVec2(x0, cy - 3.0f), ImVec2(x1, cy + 3.0f), toU32(kColControlBg), 3.0f);
-    dl->AddRectFilled(ImVec2(x0, cy - 3.0f), ImVec2(thumbX, cy + 3.0f), toU32(hovered || active ? kColEmeraldHi : kColEmerald), 3.0f);
-
-    if (hovered || active) {
-        dl->AddCircleFilled(ImVec2(thumbX, cy), 10.5f, ImGui::GetColorU32(ImVec4(0.133f, 0.820f, 0.392f, 0.25f)), 20);
+    if (focused) {
+        drawFocusRing(dl, pos, ImVec2(pos.x + trackW, pos.y + h), 8.0f);
     }
-    dl->AddCircleFilled(ImVec2(thumbX, cy), 7.5f, IM_COL32(250, 252, 255, 255), 20);
-    dl->AddCircle(ImVec2(thumbX, cy), 7.5f, toU32(kColEmerald), 20, 1.5f);
 
-    char valBuf[32];
+    dl->AddRectFilled(ImVec2(x0, cy - 3.5f), ImVec2(x1, cy + 3.5f), toU32(kColControlBg), 3.5f);
+    dl->AddRectFilled(ImVec2(x0, cy - 3.5f), ImVec2(thumbX, cy + 3.5f),
+                      toU32((hovered || active || focused) ? kColEmeraldHi : kColEmerald), 3.5f);
+
+    if (hovered || active || focused) {
+        dl->AddCircleFilled(ImVec2(thumbX, cy), 11.5f, ImGui::GetColorU32(ImVec4(0.133f, 0.820f, 0.392f, 0.28f)), 20);
+    }
+    dl->AddCircleFilled(ImVec2(thumbX, cy), 8.0f, IM_COL32(250, 252, 255, 255), 20);
+    dl->AddCircle(ImVec2(thumbX, cy), 8.0f, toU32(kColEmerald), 20, 1.5f);
+
+    char valBuf[40];
     std::snprintf(valBuf, sizeof(valBuf), fmt, *val);
-    const ImVec2 valSz = ImGui::CalcTextSize(valBuf);
-    dl->AddText(ImVec2(pos.x + width - valSz.x, pos.y + (h - valSz.y) * 0.5f), toU32(kColTextPrimary), valBuf);
+    const std::string displayStr = focused ? (std::string("< ") + valBuf + " >") : std::string(valBuf);
+    const ImVec2 valSz = ImGui::CalcTextSize(displayStr.c_str());
+    dl->AddText(ImVec2(pos.x + width - valSz.x, pos.y + (h - valSz.y) * 0.5f),
+                toU32(focused ? kColEmeraldHi : kColTextPrimary), displayStr.c_str());
 
     ImGui::PopID();
     return changed;
@@ -488,42 +624,62 @@ bool fluentSliderInt(const char* id, int* val, int vMin, int vMax, const char* f
     float f = static_cast<float>(*val);
     const int old = *val;
     ImGui::PushID(id);
-    const float h = 24.0f;
-    const float labelSpace = 66.0f;
+    const float h = 28.0f;
+    const float labelSpace = 84.0f;
     const float trackW = std::max(80.0f, width - labelSpace);
     const ImVec2 pos = ImGui::GetCursorScreenPos();
 
     ImGui::InvisibleButton("##isl", ImVec2(trackW, h));
     const bool hovered = ImGui::IsItemHovered();
+    const bool focused = ImGui::IsItemFocused();
     const bool active = ImGui::IsItemActive();
 
-    if (active) {
+    if (active && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
         const float mx = ImGui::GetIO().MousePos.x;
         const float norm = std::clamp((mx - (pos.x + 8.0f)) / std::max(1.0f, trackW - 16.0f), 0.0f, 1.0f);
         *val = std::clamp(static_cast<int>(std::lround(vMin + norm * static_cast<float>(vMax - vMin))), vMin, vMax);
         f = static_cast<float>(*val);
     }
+    if (focused) {
+        const int range = vMax - vMin;
+        const int step = (range >= 30) ? 5 : 1;
+        const bool dec = ImGui::IsKeyPressed(ImGuiKey_GamepadDpadLeft, true) ||
+                         ImGui::IsKeyPressed(ImGuiKey_LeftArrow, true);
+        const bool inc = ImGui::IsKeyPressed(ImGuiKey_GamepadDpadRight, true) ||
+                         ImGui::IsKeyPressed(ImGuiKey_RightArrow, true);
+        if (dec || inc) {
+            *val = std::clamp(*val + (inc ? step : -step), vMin, vMax);
+            f = static_cast<float>(*val);
+        }
+    }
 
     const float norm = std::clamp((f - static_cast<float>(vMin)) / std::max(1.0f, static_cast<float>(vMax - vMin)), 0.0f, 1.0f);
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const float cy = pos.y + h * 0.5f;
-    const float x0 = pos.x + 8.0f;
-    const float x1 = pos.x + trackW - 8.0f;
+    const float x0 = pos.x + 10.0f;
+    const float x1 = pos.x + trackW - 10.0f;
     const float thumbX = x0 + norm * (x1 - x0);
 
-    dl->AddRectFilled(ImVec2(x0, cy - 3.0f), ImVec2(x1, cy + 3.0f), toU32(kColControlBg), 3.0f);
-    dl->AddRectFilled(ImVec2(x0, cy - 3.0f), ImVec2(thumbX, cy + 3.0f), toU32(hovered || active ? kColEmeraldHi : kColEmerald), 3.0f);
-
-    if (hovered || active) {
-        dl->AddCircleFilled(ImVec2(thumbX, cy), 10.5f, ImGui::GetColorU32(ImVec4(0.133f, 0.820f, 0.392f, 0.25f)), 20);
+    if (focused) {
+        drawFocusRing(dl, pos, ImVec2(pos.x + trackW, pos.y + h), 8.0f);
     }
-    dl->AddCircleFilled(ImVec2(thumbX, cy), 7.5f, IM_COL32(250, 252, 255, 255), 20);
-    dl->AddCircle(ImVec2(thumbX, cy), 7.5f, toU32(kColEmerald), 20, 1.5f);
 
-    char valBuf[32];
+    dl->AddRectFilled(ImVec2(x0, cy - 3.5f), ImVec2(x1, cy + 3.5f), toU32(kColControlBg), 3.5f);
+    dl->AddRectFilled(ImVec2(x0, cy - 3.5f), ImVec2(thumbX, cy + 3.5f),
+                      toU32((hovered || active || focused) ? kColEmeraldHi : kColEmerald), 3.5f);
+
+    if (hovered || active || focused) {
+        dl->AddCircleFilled(ImVec2(thumbX, cy), 11.5f, ImGui::GetColorU32(ImVec4(0.133f, 0.820f, 0.392f, 0.28f)), 20);
+    }
+    dl->AddCircleFilled(ImVec2(thumbX, cy), 8.0f, IM_COL32(250, 252, 255, 255), 20);
+    dl->AddCircle(ImVec2(thumbX, cy), 8.0f, toU32(kColEmerald), 20, 1.5f);
+
+    char valBuf[40];
     std::snprintf(valBuf, sizeof(valBuf), fmt, *val);
-    const ImVec2 valSz = ImGui::CalcTextSize(valBuf);
-    dl->AddText(ImVec2(pos.x + width - valSz.x, pos.y + (h - valSz.y) * 0.5f), toU32(kColTextPrimary), valBuf);
+    const std::string displayStr = focused ? (std::string("< ") + valBuf + " >") : std::string(valBuf);
+    const ImVec2 valSz = ImGui::CalcTextSize(displayStr.c_str());
+    dl->AddText(ImVec2(pos.x + width - valSz.x, pos.y + (h - valSz.y) * 0.5f),
+                toU32(focused ? kColEmeraldHi : kColTextPrimary), displayStr.c_str());
 
     ImGui::PopID();
     return (*val != old);
@@ -543,30 +699,37 @@ bool fluentPresetTile(const char* id, const char* title, const char* subtitle, b
     const ImVec2 pos = ImGui::GetCursorScreenPos();
     const bool clicked = ImGui::InvisibleButton("##preset", size);
     const bool hovered = ImGui::IsItemHovered();
+    const bool focused = ImGui::IsItemFocused();
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 p1(pos.x + size.x, pos.y + size.y);
     const float rounding = 10.0f;
 
     ImVec4 bg = active ? ImVec4(0.075f, 0.165f, 0.115f, 1.0f)
-                       : (hovered ? kColCardHover : kColCard);
+                       : ((hovered || focused) ? kColCardHover : kColCard);
     ImVec4 bd = active ? ImVec4(0.133f, 0.820f, 0.392f, 0.65f)
                        : (hovered ? kColBorderStrong : kColBorder);
 
+    if (focused) {
+        drawFocusRing(dl, pos, p1, rounding);
+    }
     dl->AddRectFilled(pos, p1, toU32(bg), rounding);
-    dl->AddRect(pos, p1, toU32(bd), rounding, 0, active ? 1.5f : 1.0f);
+    if (!focused) {
+        dl->AddRect(pos, p1, toU32(bd), rounding, 0, active ? 1.5f : 1.0f);
+    }
 
     if (active) {
-        dl->AddCircleFilled(ImVec2(p1.x - 14.0f, pos.y + 14.0f), 4.0f, toU32(kColEmeraldHi), 12);
+        dl->AddCircleFilled(ImVec2(p1.x - 14.0f, pos.y + 14.0f), 4.5f, toU32(kColEmeraldHi), 12);
     }
 
     if (fontBold) ImGui::PushFont(fontBold);
+    const float titleH = ImGui::CalcTextSize(title).y;
     dl->AddText(ImVec2(pos.x + 14.0f, pos.y + 11.0f),
                 toU32(active ? kColEmeraldHi : kColTextPrimary), title);
     if (fontBold) ImGui::PopFont();
 
     if (fontSmall) ImGui::PushFont(fontSmall);
-    dl->AddText(ImVec2(pos.x + 14.0f, pos.y + 33.0f), toU32(kColTextMuted), subtitle);
+    dl->AddText(ImVec2(pos.x + 14.0f, pos.y + 15.0f + titleH), toU32(kColTextMuted), subtitle);
     if (fontSmall) ImGui::PopFont();
 
     ImGui::PopID();
@@ -582,28 +745,34 @@ bool fluentNavItem(const char* id, IconFn iconFn, const char* label, bool active
     const ImVec2 pos = ImGui::GetCursorScreenPos();
     const bool clicked = ImGui::InvisibleButton("##nav", ImVec2(w, h));
     const bool hovered = ImGui::IsItemHovered();
+    const bool focused = ImGui::IsItemFocused();
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 p1(pos.x + w, pos.y + h);
 
+    if (focused) {
+        drawFocusRing(dl, pos, p1, 9.0f);
+    }
     if (active) {
         dl->AddRectFilled(pos, p1, toU32(ImVec4(0.086f, 0.639f, 0.290f, 0.14f)), 9.0f);
-        dl->AddRect(pos, p1, toU32(ImVec4(0.133f, 0.820f, 0.392f, 0.28f)), 9.0f, 0, 1.0f);
+        if (!focused) {
+            dl->AddRect(pos, p1, toU32(ImVec4(0.133f, 0.820f, 0.392f, 0.28f)), 9.0f, 0, 1.0f);
+        }
         // Fluent active indicator pill on left edge
         dl->AddRectFilled(ImVec2(pos.x + 3.0f, pos.y + 10.0f),
                           ImVec2(pos.x + 6.5f, pos.y + h - 10.0f),
                           toU32(kColEmeraldHi), 2.0f);
-    } else if (hovered) {
-        dl->AddRectFilled(pos, p1, ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 0.05f)), 9.0f);
+    } else if (hovered || focused) {
+        dl->AddRectFilled(pos, p1, ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, focused ? 0.09f : 0.05f)), 9.0f);
     }
 
-    const ImU32 iconCol = toU32(active ? kColEmeraldHi : (hovered ? kColTextPrimary : kColTextMuted));
+    const ImU32 iconCol = toU32(active ? kColEmeraldHi : ((hovered || focused) ? kColTextPrimary : kColTextMuted));
     iconFn(dl, ImVec2(pos.x + 24.0f, pos.y + h * 0.5f), 8.5f, iconCol);
 
     if (fontLabel) ImGui::PushFont(fontLabel);
     const ImVec2 txtSz = ImGui::CalcTextSize(label);
     dl->AddText(ImVec2(pos.x + 44.0f, pos.y + (h - txtSz.y) * 0.5f),
-                toU32(active ? kColTextPrimary : (hovered ? kColTextPrimary : kColTextMuted)),
+                toU32(active ? kColTextPrimary : ((hovered || focused) ? kColTextPrimary : kColTextMuted)),
                 label);
     if (fontLabel) ImGui::PopFont();
 
@@ -630,34 +799,40 @@ bool fluentQuickTile(const char* id, IconFn iconFn, const char* label, const cha
     const ImVec2 pos = ImGui::GetCursorScreenPos();
     const bool clicked = ImGui::InvisibleButton("##qtile", size);
     const bool hovered = ImGui::IsItemHovered();
+    const bool focused = ImGui::IsItemFocused();
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 p1(pos.x + size.x, pos.y + size.y);
 
     ImVec4 bg = danger
-                    ? (hovered ? ImVec4(0.58f, 0.14f, 0.14f, 0.92f) : ImVec4(0.38f, 0.10f, 0.10f, 0.72f))
+                    ? ((hovered || focused) ? ImVec4(0.58f, 0.14f, 0.14f, 0.92f) : ImVec4(0.38f, 0.10f, 0.10f, 0.72f))
                     : (highlighted
-                           ? (hovered ? ImVec4(0.11f, 0.45f, 0.22f, 0.90f) : ImVec4(0.08f, 0.32f, 0.16f, 0.78f))
-                           : (hovered ? kColCardHover : ImVec4(0.11f, 0.14f, 0.18f, 0.85f)));
+                           ? ((hovered || focused) ? ImVec4(0.11f, 0.45f, 0.22f, 0.90f) : ImVec4(0.08f, 0.32f, 0.16f, 0.78f))
+                           : ((hovered || focused) ? kColCardHover : ImVec4(0.11f, 0.14f, 0.18f, 0.85f)));
     ImVec4 bd = danger ? ImVec4(0.95f, 0.35f, 0.35f, hovered ? 0.60f : 0.30f)
                        : (highlighted ? ImVec4(0.133f, 0.820f, 0.392f, 0.55f)
                                       : (hovered ? kColBorderStrong : kColBorder));
 
+    if (focused) {
+        drawFocusRing(dl, pos, p1, 10.0f);
+    }
     dl->AddRectFilled(pos, p1, toU32(bg), 10.0f);
-    dl->AddRect(pos, p1, toU32(bd), 10.0f, 0, 1.0f);
+    if (!focused) {
+        dl->AddRect(pos, p1, toU32(bd), 10.0f, 0, 1.0f);
+    }
 
     const ImU32 iconCol = danger ? toU32(ImVec4(1.0f, 0.75f, 0.75f, 1.0f))
                                  : (highlighted ? toU32(kColEmeraldHi) : toU32(kColTextPrimary));
-    iconFn(dl, ImVec2(pos.x + size.x * 0.5f, pos.y + 21.0f), 9.0f, iconCol);
+    iconFn(dl, ImVec2(pos.x + size.x * 0.5f, pos.y + size.y * 0.28f), 9.0f, iconCol);
 
     const ImVec2 lblSz = ImGui::CalcTextSize(label);
-    dl->AddText(ImVec2(pos.x + (size.x - lblSz.x) * 0.5f, pos.y + 36.0f),
+    dl->AddText(ImVec2(pos.x + (size.x - lblSz.x) * 0.5f, pos.y + size.y * 0.48f),
                 toU32(kColTextPrimary), label);
 
     if (shortcut && *shortcut) {
         if (fontSmall) ImGui::PushFont(fontSmall);
         const ImVec2 scSz = ImGui::CalcTextSize(shortcut);
-        dl->AddText(ImVec2(pos.x + (size.x - scSz.x) * 0.5f, pos.y + 53.0f),
+        dl->AddText(ImVec2(pos.x + (size.x - scSz.x) * 0.5f, pos.y + size.y * 0.72f),
                     toU32(kColTextSubtle), shortcut);
         if (fontSmall) ImGui::PopFont();
     }
@@ -770,30 +945,32 @@ void UiManager::loadFonts() {
     const char* boldPath = findFirst(boldCandidates);
     const char* monoPath = findFirst(monoCandidates);
 
+    const float s = std::clamp(uiScale_, 1.0f, 1.6f);
+
     if (regPath) {
-        fontBody_  = io.Fonts->AddFontFromFileTTF(regPath, 16.5f);
-        fontSmall_ = io.Fonts->AddFontFromFileTTF(regPath, 14.0f);
+        fontBody_  = io.Fonts->AddFontFromFileTTF(regPath, 16.5f * s);
+        fontSmall_ = io.Fonts->AddFontFromFileTTF(regPath, 14.0f * s);
     } else {
         fontBody_  = io.Fonts->AddFontDefault();
         fontSmall_ = fontBody_;
     }
 
     if (semiPath) {
-        fontSemibold_ = io.Fonts->AddFontFromFileTTF(semiPath, 16.5f);
-        fontHeading_  = io.Fonts->AddFontFromFileTTF(semiPath, 21.5f);
+        fontSemibold_ = io.Fonts->AddFontFromFileTTF(semiPath, 16.5f * s);
+        fontHeading_  = io.Fonts->AddFontFromFileTTF(semiPath, 21.5f * s);
     } else {
         fontSemibold_ = fontBody_;
         fontHeading_  = fontBody_;
     }
 
     if (boldPath) {
-        fontTitle_ = io.Fonts->AddFontFromFileTTF(boldPath, 27.0f);
+        fontTitle_ = io.Fonts->AddFontFromFileTTF(boldPath, 27.0f * s);
     } else {
         fontTitle_ = fontHeading_;
     }
 
     if (monoPath) {
-        fontMono_ = io.Fonts->AddFontFromFileTTF(monoPath, 14.5f);
+        fontMono_ = io.Fonts->AddFontFromFileTTF(monoPath, 14.5f * s);
     } else {
         fontMono_ = fontSmall_;
     }
@@ -922,6 +1099,19 @@ bool UiManager::handleWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 bool UiManager::initLinux(SDL_Window* window, void* glContext) {
     if (initialized_) return true;
 
+    handheldMode_ = detectSteamDeckHandheld();
+    uiScale_ = 1.0f;
+    if (handheldMode_) {
+        int drawW = 1280;
+        int drawH = 800;
+        if (window) {
+            SDL_GL_GetDrawableSize(window, &drawW, &drawH);
+        }
+        // Crisp handheld legibility on Steam Deck 7-inch LCD/OLED (1280x800) & DeckHD Native (1920x1200)
+        uiScale_ = (drawW >= 1600) ? 1.38f : 1.18f;
+        focusContentNextFrame_ = true;
+    }
+
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
 
@@ -938,6 +1128,7 @@ bool UiManager::initLinux(SDL_Window* window, void* glContext) {
         ImGui::DestroyContext();
         return false;
     }
+    ImGui_ImplSDL2_SetGamepadMode(ImGui_ImplSDL2_GamepadMode_AutoAll);
     if (!ImGui_ImplOpenGL3_Init("#version 330 core")) {
         LOG_ERROR("UI", "ImGui_ImplOpenGL3_Init failed.");
         ImGui_ImplSDL2_Shutdown();
@@ -947,7 +1138,8 @@ bool UiManager::initLinux(SDL_Window* window, void* glContext) {
 
     lastRenderTimeSec_ = monotonicNowSec();
     initialized_ = true;
-    LOG_INFO("UI", "Fluent Dark UI Manager initialized (OpenGL3/SDL2 + Gamepad Nav).");
+    LOG_INFO("UI", std::string("Fluent Dark UI Manager initialized (OpenGL3/SDL2 + Gamepad Nav") +
+                       (handheldMode_ ? ", SteamOS Handheld UI scale=" + std::to_string(uiScale_) : "") + ").");
     return true;
 }
 
@@ -1004,11 +1196,11 @@ void UiManager::applyFluentDarkTheme() {
     style.GrabRounding      = 8.0f;
     style.TabRounding       = 8.0f;
 
-    style.WindowPadding     = ImVec2(18.0f, 16.0f);
-    style.FramePadding      = ImVec2(12.0f, 8.0f);
-    style.ItemSpacing       = ImVec2(12.0f, 10.0f);
-    style.ItemInnerSpacing  = ImVec2(8.0f, 6.0f);
-    style.ScrollbarSize     = 10.0f;
+    style.WindowPadding     = ImVec2(18.0f * uiScale_, 16.0f * uiScale_);
+    style.FramePadding      = ImVec2(12.0f * uiScale_, 8.0f * uiScale_);
+    style.ItemSpacing       = ImVec2(12.0f * uiScale_, 10.0f * uiScale_);
+    style.ItemInnerSpacing  = ImVec2(8.0f * uiScale_, 6.0f * uiScale_);
+    style.ScrollbarSize     = 11.0f * uiScale_;
     style.WindowBorderSize  = 1.0f;
     style.ChildBorderSize   = 1.0f;
     style.FrameBorderSize   = 1.0f;
@@ -1077,6 +1269,14 @@ void UiManager::render(AppConfig& config, UiViewState& viewState, const UiCallba
         samplePerfHistory(viewState.stats);
     }
 
+    // Enable ImGui gamepad navigation in menus/drawer, disable during active gameplay
+    ImGuiIO& io = ImGui::GetIO();
+    if (!isStreaming || viewState.showInStreamDrawer) {
+        io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
+    } else {
+        io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableGamepad;
+    }
+
 #ifdef _WIN32
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplWin32_NewFrame();
@@ -1111,7 +1311,235 @@ void UiManager::render(AppConfig& config, UiViewState& viewState, const UiCallba
 }
 
 // ============================================================================
-// Launcher Shell (Left Fluent Sidebar + Main Content Area)
+// Controller Shortcuts, Handheld Top Bar & Persistent Button Hint Footer
+// ============================================================================
+void UiManager::handleLauncherGamepadShortcuts(AppConfig& /*config*/, UiViewState& viewState, const UiCallbacks& callbacks) {
+    if (!viewState.auth.signedIn) return;
+    if (ImGui::IsAnyItemActive()) return;
+
+    // L1 / R1: Switch primary tabs (Consoles <-> Settings <-> Logs)
+    if (ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false)) {
+        activeNav_ = (activeNav_ + 2) % 3;
+        focusContentNextFrame_ = true;
+    } else if (ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false)) {
+        activeNav_ = (activeNav_ + 1) % 3;
+        focusContentNextFrame_ = true;
+    }
+
+    // L2 / R2: Switch sub-tabs (Settings categories or Log level filter)
+    if (activeNav_ == 1) {
+        if (ImGui::IsKeyPressed(ImGuiKey_GamepadL2, false)) {
+            activeSettingsTab_ = (activeSettingsTab_ + 3) % 4;
+            focusContentNextFrame_ = true;
+        } else if (ImGui::IsKeyPressed(ImGuiKey_GamepadR2, false)) {
+            activeSettingsTab_ = (activeSettingsTab_ + 1) % 4;
+            focusContentNextFrame_ = true;
+        }
+    } else if (activeNav_ == 2) {
+        if (ImGui::IsKeyPressed(ImGuiKey_GamepadL2, false)) {
+            logFilterLevel_ = (logFilterLevel_ + 3) % 4;
+        } else if (ImGui::IsKeyPressed(ImGuiKey_GamepadR2, false)) {
+            logFilterLevel_ = (logFilterLevel_ + 1) % 4;
+        }
+    }
+
+    // X button: Context quick action (Auto-Tune on Consoles, Clear on Logs)
+    if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceLeft, false)) {
+        if (activeNav_ == 0 && !viewState.autoTuneRunning && callbacks.onRunAutoTune) {
+            callbacks.onRunAutoTune(true);
+        } else if (activeNav_ == 2) {
+            Logger::instance().clear();
+        }
+    }
+
+    // Y button: Context secondary action (Refresh Consoles on Consoles, Run Auto-Tune on Settings)
+    if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceUp, false)) {
+        if (activeNav_ == 0 && !viewState.loadingConsoles && callbacks.onRefreshConsoles) {
+            callbacks.onRefreshConsoles();
+        } else if (activeNav_ == 1 && !viewState.autoTuneRunning && callbacks.onRunAutoTune) {
+            callbacks.onRunAutoTune(false);
+        }
+    }
+
+    // B button: Cancel connecting / Dismiss Auto-Tune / Return to Consoles
+    if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) {
+        const bool isConnectingOrErr =
+            viewState.sessionState == SessionState::Authenticating ||
+            viewState.sessionState == SessionState::Provisioning ||
+            viewState.sessionState == SessionState::WaitingForConsoleAuth ||
+            viewState.sessionState == SessionState::NegotiatingWebRTC ||
+            viewState.sessionState == SessionState::ConnectingICE ||
+            viewState.sessionState == SessionState::Error;
+        if (isConnectingOrErr) {
+            viewState.sessionState = SessionState::Disconnected;
+            viewState.sessionStatusText.clear();
+            if (callbacks.onDisconnect) callbacks.onDisconnect();
+        } else if (viewState.showAutoTuneCard) {
+            viewState.showAutoTuneCard = false;
+        } else if (activeNav_ != 0) {
+            activeNav_ = 0;
+            focusContentNextFrame_ = true;
+        }
+    }
+}
+
+void UiManager::renderHandheldTopBar(UiViewState& viewState, const UiCallbacks& callbacks) {
+    const float barH = 60.0f * uiScale_;
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, kColSidebar);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18.0f * uiScale_, 10.0f * uiScale_));
+    ImGui::BeginChild("##HandheldTopBar", ImVec2(0.0f, barH),
+                      ImGuiChildFlags_AlwaysUseWindowPadding,
+                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    {
+        const float winW = ImGui::GetWindowWidth();
+        const float contentH = barH - 20.0f * uiScale_;
+
+        // Left: Compact Brand Emblem + Name
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const float logoSz = 34.0f * uiScale_;
+        if (void* texId = logoImGuiTextureId()) {
+            ImGui::Image(reinterpret_cast<ImTextureID>(texId), ImVec2(logoSz, logoSz));
+        } else {
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            dl->AddRectFilled(p, ImVec2(p.x + logoSz, p.y + logoSz), toU32(kColEmeraldDeep), 8.0f);
+            drawIconGuide(dl, ImVec2(p.x + logoSz * 0.5f, p.y + logoSz * 0.5f), 10.0f * uiScale_, IM_COL32(255, 255, 255, 255));
+            ImGui::Dummy(ImVec2(logoSz, logoSz));
+        }
+        ImGui::SameLine(0.0f, 10.0f);
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 4.0f * uiScale_);
+        ImGui::PushFont(fontSemibold_);
+        ImGui::TextColored(kColTextPrimary, "XcitedStream");
+        ImGui::PopFont();
+
+        // Center: [L1]  Consoles | Settings | Logs  [R1]
+        char consolesLbl[32];
+        if (!viewState.consoles.empty()) {
+            std::snprintf(consolesLbl, sizeof(consolesLbl), "Consoles (%zu)", viewState.consoles.size());
+        } else {
+            std::snprintf(consolesLbl, sizeof(consolesLbl), "Consoles");
+        }
+        const char* navLabels[] = { consolesLbl, "Settings", "Logs" };
+        const float segW = std::clamp(winW * 0.40f, 340.0f * uiScale_, 500.0f * uiScale_);
+        const float bumperW = 46.0f * uiScale_;
+        const float groupW = segW + bumperW * 2.0f + 16.0f;
+        const float centerStartX = std::max(210.0f * uiScale_, (winW - groupW) * 0.5f);
+
+        ImGui::SameLine(centerStartX);
+        ImGui::SetCursorPosY((barH - 28.0f * uiScale_) * 0.5f);
+        drawBumperChip("L1", fontSmall_);
+
+        ImGui::SameLine(0.0f, 8.0f);
+        ImGui::SetCursorPosY((barH - std::min(contentH, 40.0f * uiScale_)) * 0.5f);
+        ImGui::PushFont(fontSemibold_);
+        if (fluentSegmentedControl("##handheld_nav", &activeNav_, navLabels, 3, segW, std::min(contentH, 40.0f * uiScale_), true)) {
+            focusContentNextFrame_ = true;
+        }
+        ImGui::PopFont();
+
+        ImGui::SameLine(0.0f, 8.0f);
+        ImGui::SetCursorPosY((barH - 28.0f * uiScale_) * 0.5f);
+        drawBumperChip("R1", fontSmall_);
+
+        // Right: Gamertag + Sign Out
+        const float signOutW = 92.0f * uiScale_;
+        const std::string gt = viewState.auth.gamertag;
+        ImGui::PushFont(fontSmall_);
+        const float gtW = ImGui::CalcTextSize(gt.c_str()).x;
+        ImGui::PopFont();
+
+        const float rightX = winW - 18.0f * uiScale_ - signOutW - (gt.empty() ? 0.0f : (gtW + 14.0f));
+        if (rightX > centerStartX + groupW + 12.0f && !gt.empty()) {
+            ImGui::SameLine(rightX);
+            ImGui::SetCursorPosY((barH - 20.0f * uiScale_) * 0.5f);
+            ImGui::PushFont(fontSmall_);
+            ImGui::TextColored(kColEmeraldHi, "%s", gt.c_str());
+            ImGui::PopFont();
+            ImGui::SameLine(0.0f, 12.0f);
+        } else {
+            ImGui::SameLine(winW - 18.0f * uiScale_ - signOutW);
+        }
+        ImGui::SetCursorPosY((barH - 34.0f * uiScale_) * 0.5f);
+        ImGui::PushFont(fontSmall_);
+        if (fluentSecondaryButton("Sign Out", ImVec2(signOutW, 34.0f * uiScale_), false)) {
+            if (callbacks.onSignOut) callbacks.onSignOut();
+        }
+        ImGui::PopFont();
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleVar(3);
+    ImGui::PopStyleColor();
+}
+
+void UiManager::renderControllerHintBar(const UiViewState& viewState) {
+    const float barH = 42.0f * uiScale_;
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, kColSidebar);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18.0f * uiScale_, 8.0f * uiScale_));
+    ImGui::BeginChild("##ControllerHintBar", ImVec2(0.0f, barH),
+                      ImGuiChildFlags_AlwaysUseWindowPadding,
+                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoNav);
+    {
+        const ImVec4 colA(0.086f, 0.58f, 0.27f, 1.0f);
+        const ImVec4 colB(0.75f, 0.21f, 0.22f, 1.0f);
+        const ImVec4 colX(0.16f, 0.44f, 0.78f, 1.0f);
+        const ImVec4 colY(0.76f, 0.54f, 0.12f, 1.0f);
+        const ImVec4 colNeutral(0.18f, 0.22f, 0.29f, 1.0f);
+
+        auto sep = [&]() { ImGui::SameLine(0.0f, 18.0f * uiScale_); };
+
+        if (!viewState.auth.signedIn) {
+            drawControllerHintItem("A", "Select / Sign In", colA, kColTextPrimary, fontSmall_);
+            sep();
+            ImGui::PushFont(fontSmall_);
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 2.0f);
+            ImGui::TextColored(kColTextMuted, "Tip: Scan the QR code with your phone for instant login");
+            ImGui::PopFont();
+        } else if (activeNav_ == 0) {
+            drawControllerHintItem("A", "Stream / Select", colA, kColTextPrimary, fontSmall_);
+            sep();
+            drawControllerHintItem("L1 / R1", "Switch Tabs", colNeutral, kColTextPrimary, fontSmall_);
+            sep();
+            drawControllerHintItem("X", "Auto-Tune", colX, kColTextPrimary, fontSmall_);
+            sep();
+            drawControllerHintItem("Y", "Refresh", colY, kColTextPrimary, fontSmall_);
+            sep();
+            drawControllerHintItem("B", "Back / Cancel", colB, kColTextPrimary, fontSmall_);
+            sep();
+            drawControllerHintItem("R-Stick", "Scroll", colNeutral, kColTextPrimary, fontSmall_);
+        } else if (activeNav_ == 1) {
+            drawControllerHintItem("A", "Toggle", colA, kColTextPrimary, fontSmall_);
+            sep();
+            drawControllerHintItem("D-Pad </>", "Adjust Slider", colNeutral, kColTextPrimary, fontSmall_);
+            sep();
+            drawControllerHintItem("L1 / R1", "Main Tabs", colNeutral, kColTextPrimary, fontSmall_);
+            sep();
+            drawControllerHintItem("L2 / R2", "Settings Tab", colNeutral, kColTextPrimary, fontSmall_);
+            sep();
+            drawControllerHintItem("Y", "Auto-Tune", colY, kColTextPrimary, fontSmall_);
+            sep();
+            drawControllerHintItem("B", "Consoles", colB, kColTextPrimary, fontSmall_);
+        } else {
+            drawControllerHintItem("L1 / R1", "Main Tabs", colNeutral, kColTextPrimary, fontSmall_);
+            sep();
+            drawControllerHintItem("L2 / R2", "Filter Level", colNeutral, kColTextPrimary, fontSmall_);
+            sep();
+            drawControllerHintItem("X", "Clear Logs", colX, kColTextPrimary, fontSmall_);
+            sep();
+            drawControllerHintItem("R-Stick", "Scroll", colNeutral, kColTextPrimary, fontSmall_);
+            sep();
+            drawControllerHintItem("B", "Consoles", colB, kColTextPrimary, fontSmall_);
+        }
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleVar(3);
+    ImGui::PopStyleColor();
+}
+
+// ============================================================================
+// Launcher Shell (Handheld Top Bar OR Desktop Left Fluent Sidebar + Canvas)
 // ============================================================================
 void UiManager::renderLauncher(AppConfig& config, UiViewState& viewState, const UiCallbacks& callbacks) {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
@@ -1133,38 +1561,62 @@ void UiManager::renderLauncher(AppConfig& config, UiViewState& viewState, const 
     ImGui::Begin("##XcitedLauncherRoot", nullptr, kRootFlags);
     ImGui::PopStyleVar(3);
 
+    handleLauncherGamepadShortcuts(config, viewState, callbacks);
+
+    const bool showControllerBar = handheldMode_ || (viewState.connectedGamepads > 0);
+    const float footerBarH = showControllerBar ? (42.0f * uiScale_) : 0.0f;
+
     if (!viewState.auth.signedIn) {
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, kColCanvas);
+        ImGui::BeginChild("##SignInArea", ImVec2(0.0f, -footerBarH), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
         renderSignInView(viewState, callbacks);
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+        if (showControllerBar) {
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            const float y = vp->Pos.y + vp->Size.y - footerBarH;
+            dl->AddLine(ImVec2(vp->Pos.x, y), ImVec2(vp->Pos.x + vp->Size.x, y), toU32(kColBorder), 1.0f);
+            renderControllerHintBar(viewState);
+        }
         ImGui::End();
         return;
     }
 
-    const float sidebarW = 232.0f;
-
-    // Left Sidebar Rail
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, kColSidebar);
-    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 0.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 18.0f));
-    ImGui::BeginChild("##Sidebar", ImVec2(sidebarW, 0.0f), ImGuiChildFlags_AlwaysUseWindowPadding);
-    renderSidebar(viewState, callbacks);
-    ImGui::EndChild();
-    ImGui::PopStyleVar(3);
-    ImGui::PopStyleColor();
-
-    // Vertical hairline divider between sidebar and canvas
     ImDrawList* rootDl = ImGui::GetWindowDrawList();
-    rootDl->AddLine(ImVec2(vp->Pos.x + sidebarW, vp->Pos.y),
-                    ImVec2(vp->Pos.x + sidebarW, vp->Pos.y + vp->Size.y),
-                    toU32(kColBorder), 1.0f);
+
+    if (handheldMode_) {
+        // Full-width Steam Deck / SteamOS Console Top Bar
+        renderHandheldTopBar(viewState, callbacks);
+        const float topY = vp->Pos.y + 60.0f * uiScale_;
+        rootDl->AddLine(ImVec2(vp->Pos.x, topY), ImVec2(vp->Pos.x + vp->Size.x, topY), toU32(kColBorder), 1.0f);
+    } else {
+        const float sidebarW = 232.0f;
+
+        // Left Sidebar Rail (Desktop layout)
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, kColSidebar);
+        ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 0.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 18.0f));
+        ImGui::BeginChild("##Sidebar", ImVec2(sidebarW, -footerBarH), ImGuiChildFlags_AlwaysUseWindowPadding);
+        renderSidebar(viewState, callbacks);
+        ImGui::EndChild();
+        ImGui::PopStyleVar(3);
+        ImGui::PopStyleColor();
+
+        // Vertical hairline divider between sidebar and canvas
+        rootDl->AddLine(ImVec2(vp->Pos.x + sidebarW, vp->Pos.y),
+                        ImVec2(vp->Pos.x + sidebarW, vp->Pos.y + vp->Size.y - footerBarH),
+                        toU32(kColBorder), 1.0f);
+        ImGui::SameLine(0.0f, 0.0f);
+    }
 
     // Main Content Canvas
-    ImGui::SameLine(0.0f, 0.0f);
     ImGui::PushStyleColor(ImGuiCol_ChildBg, kColCanvas);
     ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 0.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(28.0f, 24.0f));
-    ImGui::BeginChild("##MainCanvas", ImVec2(0.0f, 0.0f), ImGuiChildFlags_AlwaysUseWindowPadding);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
+                        ImVec2(handheldMode_ ? 24.0f * uiScale_ : 28.0f, handheldMode_ ? 18.0f * uiScale_ : 24.0f));
+    ImGui::BeginChild("##MainCanvas", ImVec2(0.0f, -footerBarH), ImGuiChildFlags_AlwaysUseWindowPadding);
     {
         // Active Connection / Error Banner at top of canvas
         const bool isConnecting =
@@ -1178,28 +1630,30 @@ void UiManager::renderLauncher(AppConfig& config, UiViewState& viewState, const 
             const bool isErr = (viewState.sessionState == SessionState::Error);
             const ImVec4 bannerBg = isErr ? ImVec4(0.28f, 0.08f, 0.09f, 1.0f) : ImVec4(0.06f, 0.20f, 0.12f, 1.0f);
             const ImVec4 bannerBd = isErr ? ImVec4(0.94f, 0.27f, 0.27f, 0.45f) : ImVec4(0.133f, 0.820f, 0.392f, 0.45f);
+            const float bannerH = 56.0f * uiScale_;
 
             ImGui::PushStyleColor(ImGuiCol_ChildBg, bannerBg);
             ImGui::PushStyleColor(ImGuiCol_Border, bannerBd);
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16.0f, 12.0f));
-            ImGui::BeginChild("##SessionBanner", ImVec2(0.0f, 54.0f), ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16.0f * uiScale_, 12.0f * uiScale_));
+            ImGui::BeginChild("##SessionBanner", ImVec2(0.0f, bannerH), ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
             {
                 ImDrawList* dl = ImGui::GetWindowDrawList();
                 const ImVec2 sp = ImGui::GetCursorScreenPos();
                 if (isConnecting) {
                     const float pulse = 0.55f + 0.45f * std::sin(static_cast<float>(monotonicNowSec()) * 6.0f);
-                    dl->AddCircleFilled(ImVec2(sp.x + 8.0f, sp.y + 14.0f), 5.0f,
+                    dl->AddCircleFilled(ImVec2(sp.x + 8.0f, sp.y + 14.0f * uiScale_), 5.5f * uiScale_,
                                         ImGui::GetColorU32(ImVec4(0.133f, 0.820f, 0.392f, pulse)), 14);
-                    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 24.0f);
+                    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 24.0f * uiScale_);
                 }
-                ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 4.0f);
+                ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 3.0f * uiScale_);
                 ImGui::PushFont(fontSemibold_);
                 ImGui::TextUnformatted(viewState.sessionStatusText.empty() ? "Connecting..." : viewState.sessionStatusText.c_str());
                 ImGui::PopFont();
 
-                ImGui::SameLine(ImGui::GetWindowWidth() - 122.0f);
-                ImGui::SetCursorPosY(10.0f);
-                if (fluentSecondaryButton(isConnecting ? "Cancel" : "Dismiss", ImVec2(104.0f, 32.0f), true)) {
+                const float cancelW = 112.0f * uiScale_;
+                ImGui::SameLine(ImGui::GetWindowWidth() - cancelW - 18.0f * uiScale_);
+                ImGui::SetCursorPosY((bannerH - 34.0f * uiScale_) * 0.5f);
+                if (fluentSecondaryButton(isConnecting ? "Cancel" : "Dismiss", ImVec2(cancelW, 34.0f * uiScale_), true)) {
                     viewState.sessionState = SessionState::Disconnected;
                     viewState.sessionStatusText.clear();
                     if (callbacks.onDisconnect) callbacks.onDisconnect();
@@ -1223,6 +1677,12 @@ void UiManager::renderLauncher(AppConfig& config, UiViewState& viewState, const 
     ImGui::EndChild();
     ImGui::PopStyleVar(3);
     ImGui::PopStyleColor();
+
+    if (showControllerBar) {
+        const float y = vp->Pos.y + vp->Size.y - footerBarH;
+        rootDl->AddLine(ImVec2(vp->Pos.x, y), ImVec2(vp->Pos.x + vp->Size.x, y), toU32(kColBorder), 1.0f);
+        renderControllerHintBar(viewState);
+    }
 
     ImGui::End();
 }
@@ -1470,24 +1930,34 @@ void UiManager::renderConsolesView(AppConfig& config, UiViewState& viewState, co
     ImGui::TextUnformatted("Consoles");
     ImGui::PopFont();
 
-    ImGui::SameLine(ImGui::GetContentRegionAvail().x - 270.0f);
-    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 4.0f);
-    if (fluentPrimaryButton(viewState.autoTuneRunning ? "Probing..." : "Auto-Tune", ImVec2(146.0f, 34.0f), false)) {
+    const float autoW = 152.0f * uiScale_;
+    const float refW = 120.0f * uiScale_;
+    const float btnH = 38.0f * uiScale_;
+    const float rightStart = std::max(220.0f * uiScale_, ImGui::GetContentRegionAvail().x - (autoW + refW + 10.0f));
+    ImGui::SameLine(rightStart);
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 2.0f);
+    if (fluentPrimaryButton(viewState.autoTuneRunning ? "Probing..." : "Auto-Tune", ImVec2(autoW, btnH), false)) {
         if (!viewState.autoTuneRunning && callbacks.onRunAutoTune) {
             callbacks.onRunAutoTune(true);
         }
     }
     ImGui::SameLine(0.0f, 10.0f);
-    if (fluentSecondaryButton(viewState.loadingConsoles ? "Scanning..." : "Refresh", ImVec2(114.0f, 34.0f))) {
+    if (fluentSecondaryButton(viewState.loadingConsoles ? "Scanning..." : "Refresh", ImVec2(refW, btnH))) {
         if (!viewState.loadingConsoles && callbacks.onRefreshConsoles) {
             callbacks.onRefreshConsoles();
         }
     }
 
     ImGui::PushFont(fontSmall_);
+#ifdef _WIN32
     ImGui::TextColored(kColTextMuted, "Stream directly from your Xbox over LAN with zero-copy NVDEC & Flip Model VRR.");
+#elif defined(__APPLE__)
+    ImGui::TextColored(kColTextMuted, "Stream directly from your Xbox over LAN with Apple VideoToolbox hardware decode.");
+#else
+    ImGui::TextColored(kColTextMuted, "Stream directly from your Xbox over LAN with AMD VA-API hardware decode & Gamescope VRR.");
+#endif
     ImGui::PopFont();
-    ImGui::Dummy(ImVec2(0.0f, 10.0f));
+    ImGui::Dummy(ImVec2(0.0f, 8.0f * uiScale_));
 
     if (viewState.showAutoTuneCard) {
         renderAutoTuneCard(viewState, callbacks);
@@ -1496,9 +1966,9 @@ void UiManager::renderConsolesView(AppConfig& config, UiViewState& viewState, co
 
     // Quick Stream Presets Strip
     {
-        const float gap = 12.0f;
+        const float gap = 12.0f * uiScale_;
         const float tileW = (ImGui::GetContentRegionAvail().x - gap * 2.0f) / 3.0f;
-        const float tileH = 62.0f;
+        const float tileH = 68.0f * uiScale_;
 
         const bool isMaxQual = (config.video.resolution == ResolutionTier::Res1440p &&
                                 config.video.aspectMode == AspectRatioMode::Pillarbox16x9 &&
@@ -1531,9 +2001,10 @@ void UiManager::renderConsolesView(AppConfig& config, UiViewState& viewState, co
             presetApplied = true;
         }
         ImGui::SameLine(0.0f, gap);
-        if (fluentPresetTile("##p_uw", "21:9 Ultrawide Fill", "1440p · Zoom Crop · Full Screen", isUltrawide,
+        if (fluentPresetTile("##p_uw", handheldMode_ ? "16:10 Full Fill" : "21:9 Ultrawide Fill",
+                             handheldMode_ ? "1080p HQ · Zoom Crop · Fill" : "1440p · Zoom Crop · Full Screen", isUltrawide,
                              ImVec2(tileW, tileH), fontSemibold_, fontSmall_)) {
-            config.video.resolution = ResolutionTier::Res1440p;
+            config.video.resolution = handheldMode_ ? ResolutionTier::Res1080pHQ : ResolutionTier::Res1440p;
             config.video.aspectMode = AspectRatioMode::ZoomCrop;
             config.video.upscaler = UpscalerMode::FidelityFXCAS;
             presetApplied = true;
@@ -1544,19 +2015,19 @@ void UiManager::renderConsolesView(AppConfig& config, UiViewState& viewState, co
         }
     }
 
-    ImGui::Dummy(ImVec2(0.0f, 12.0f));
+    ImGui::Dummy(ImVec2(0.0f, 10.0f * uiScale_));
 
     if (viewState.consoles.empty()) {
         ImGui::PushStyleColor(ImGuiCol_ChildBg, kColCard);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f, 24.0f));
-        ImGui::BeginChild("##NoConsoles", ImVec2(0.0f, 130.0f), ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f * uiScale_, 24.0f * uiScale_));
+        ImGui::BeginChild("##NoConsoles", ImVec2(0.0f, 136.0f * uiScale_), ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
         {
             ImGui::PushFont(fontSemibold_);
             ImGui::TextUnformatted(viewState.loadingConsoles ? "Discovering your Xbox consoles..." : "No consoles found");
             ImGui::PopFont();
             ImGui::Spacing();
             ImGui::PushFont(fontSmall_);
-            ImGui::TextColored(kColTextMuted, "Make sure Remote Features are enabled on your Xbox console and click Refresh.");
+            ImGui::TextWrapped("Make sure Remote Features are enabled on your Xbox console and press Y or click Refresh.");
             ImGui::PopFont();
         }
         ImGui::EndChild();
@@ -1568,14 +2039,15 @@ void UiManager::renderConsolesView(AppConfig& config, UiViewState& viewState, co
     // Console Hero Cards
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
     ImGui::BeginChild("##ConsoleList", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None);
+    applyRightStickScroll();
     for (size_t i = 0; i < viewState.consoles.size(); ++i) {
         const auto& c = viewState.consoles[i];
         ImGui::PushID(static_cast<int>(i));
 
-        const float cardH = 148.0f;
+        const float cardH = 152.0f * uiScale_;
         ImGui::PushStyleColor(ImGuiCol_ChildBg, kColCard);
         ImGui::PushStyleColor(ImGuiCol_Border, kColBorderStrong);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(22.0f, 20.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20.0f * uiScale_, 18.0f * uiScale_));
         ImGui::BeginChild("##HeroConsoleCard", ImVec2(0.0f, cardH), ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
         {
             ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -1589,16 +2061,17 @@ void UiManager::renderConsolesView(AppConfig& config, UiViewState& viewState, co
                 toU32(kColEmeraldHi, 0.85f), toU32(kColEmerald, 0.12f),
                 toU32(kColEmerald, 0.0f), toU32(kColEmeraldHi, 0.15f));
 
-            // Left Console Emblem Tile (64x64)
+            // Left Console Emblem Tile
+            const float emSz = 64.0f * uiScale_;
             const ImVec2 emPos = ImGui::GetCursorScreenPos();
-            dl->AddRectFilled(emPos, ImVec2(emPos.x + 64.0f, emPos.y + 64.0f), toU32(kColSurface), 14.0f);
-            dl->AddRect(emPos, ImVec2(emPos.x + 64.0f, emPos.y + 64.0f),
+            dl->AddRectFilled(emPos, ImVec2(emPos.x + emSz, emPos.y + emSz), toU32(kColSurface), 14.0f);
+            dl->AddRect(emPos, ImVec2(emPos.x + emSz, emPos.y + emSz),
                         toU32(ImVec4(0.133f, 0.820f, 0.392f, 0.25f)), 14.0f, 0, 1.0f);
-            drawIconConsole(dl, ImVec2(emPos.x + 32.0f, emPos.y + 32.0f), 17.0f, toU32(kColEmeraldHi));
-            ImGui::Dummy(ImVec2(64.0f, 64.0f));
+            drawIconConsole(dl, ImVec2(emPos.x + emSz * 0.5f, emPos.y + emSz * 0.5f), 17.0f * uiScale_, toU32(kColEmeraldHi));
+            ImGui::Dummy(ImVec2(emSz, emSz));
 
             // Console Metadata Column
-            ImGui::SameLine(0.0f, 18.0f);
+            ImGui::SameLine(0.0f, 18.0f * uiScale_);
             ImGui::BeginGroup();
             {
                 ImGui::PushFont(fontHeading_);
@@ -1618,7 +2091,7 @@ void UiManager::renderConsolesView(AppConfig& config, UiViewState& viewState, co
                 ImGui::TextColored(kColTextMuted, "%s  ·  ID %s", c.consoleType.c_str(), c.serverId.c_str());
                 ImGui::PopFont();
 
-                ImGui::Dummy(ImVec2(0.0f, 6.0f));
+                ImGui::Dummy(ImVec2(0.0f, 6.0f * uiScale_));
 
                 // Status & Active Spec Chips
                 ImGui::PushFont(fontSmall_);
@@ -1650,13 +2123,17 @@ void UiManager::renderConsolesView(AppConfig& config, UiViewState& viewState, co
             }
             ImGui::EndGroup();
 
-            // Right-Aligned Prominent Stream CTA
-            const float btnW = 178.0f;
-            const float btnH = 46.0f;
-            ImGui::SetCursorPos(ImVec2(winSz.x - btnW - 22.0f, (cardH - btnH) * 0.5f));
+            // Right-Aligned Prominent Stream CTA (receives default gamepad focus on Consoles tab)
+            const float ctaW = 190.0f * uiScale_;
+            const float ctaH = 48.0f * uiScale_;
+            ImGui::SetCursorPos(ImVec2(winSz.x - ctaW - 20.0f * uiScale_, (cardH - ctaH) * 0.5f));
             const char* btnLabel = (c.powerState == "ConnectedStandby") ? "Wake & Stream" : "Stream Now";
             ImGui::PushFont(fontSemibold_);
-            if (fluentPrimaryButton(btnLabel, ImVec2(btnW, btnH), true)) {
+            if (i == 0 && focusContentNextFrame_) {
+                ImGui::SetKeyboardFocusHere();
+                focusContentNextFrame_ = false;
+            }
+            if (fluentPrimaryButton(btnLabel, ImVec2(ctaW, ctaH), true)) {
                 if (callbacks.onConnectConsole) callbacks.onConnectConsole(c);
             }
             ImGui::PopFont();
@@ -1704,26 +2181,31 @@ void UiManager::renderAutoTuneCard(UiViewState& viewState, const UiCallbacks& ca
             drawPillBadge(scorePill, ImVec4(0.086f, 0.639f, 0.290f, 0.20f), kColEmeraldHi, &emBd);
             ImGui::PopFont();
 
-            ImGui::SameLine(ImGui::GetWindowWidth() - 332.0f);
-            ImGui::SetCursorPosY(14.0f);
-            if (fluentPrimaryButton("Apply Optimal", ImVec2(138.0f, 32.0f), false)) {
+            const float applyW = 148.0f * uiScale_;
+            const float rerunW = 90.0f * uiScale_;
+            const float hideW = 72.0f * uiScale_;
+            const float atBtnH = 34.0f * uiScale_;
+            const float totalBtnW = applyW + rerunW + hideW + 16.0f;
+            ImGui::SameLine(std::max(380.0f * uiScale_, ImGui::GetWindowWidth() - totalBtnW - 20.0f * uiScale_));
+            ImGui::SetCursorPosY(14.0f * uiScale_);
+            if (fluentPrimaryButton("Apply Optimal", ImVec2(applyW, atBtnH), false)) {
                 if (callbacks.onApplyAutoTune) callbacks.onApplyAutoTune();
             }
             ImGui::SameLine(0.0f, 8.0f);
-            if (fluentSecondaryButton("Re-Run", ImVec2(84.0f, 32.0f))) {
+            if (fluentSecondaryButton("Re-Run", ImVec2(rerunW, atBtnH))) {
                 if (callbacks.onRunAutoTune) callbacks.onRunAutoTune(false);
             }
             ImGui::SameLine(0.0f, 8.0f);
-            if (fluentSecondaryButton("Hide", ImVec2(66.0f, 32.0f))) {
+            if (fluentSecondaryButton("Hide", ImVec2(hideW, atBtnH))) {
                 viewState.showAutoTuneCard = false;
             }
 
             drawHairlineDivider();
 
             // 3 Probe Summary Tiles (Host | Client | Network)
-            const float gap = 10.0f;
+            const float gap = 10.0f * uiScale_;
             const float colW = (ImGui::GetContentRegionAvail().x - gap * 2.0f) / 3.0f;
-            const float tileH = 76.0f;
+            const float tileH = 82.0f * uiScale_;
 
             auto drawProbeTile = [&](const char* id, const char* title, const std::string& line1, const std::string& line2, const ImVec4& accent) {
                 ImGui::PushStyleColor(ImGuiCol_ChildBg, kColSurface);
@@ -1808,9 +2290,11 @@ void UiManager::renderSettingsView(AppConfig& config, UiViewState& viewState, co
     ImGui::TextUnformatted("Settings & Unlocks");
     ImGui::PopFont();
 
-    ImGui::SameLine(ImGui::GetContentRegionAvail().x - 196.0f);
-    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 4.0f);
-    if (fluentPrimaryButton(viewState.autoTuneRunning ? "Running Suite..." : "Run Auto-Tune Suite", ImVec2(204.0f, 34.0f), false)) {
+    const float atW = 216.0f * uiScale_;
+    const float atH = 38.0f * uiScale_;
+    ImGui::SameLine(std::max(300.0f * uiScale_, ImGui::GetContentRegionAvail().x - atW));
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 2.0f);
+    if (fluentPrimaryButton(viewState.autoTuneRunning ? "Running Suite..." : "Run Auto-Tune Suite", ImVec2(atW, atH), false)) {
         if (!viewState.autoTuneRunning && callbacks.onRunAutoTune) {
             callbacks.onRunAutoTune(false);
         }
@@ -1819,7 +2303,7 @@ void UiManager::renderSettingsView(AppConfig& config, UiViewState& viewState, co
     ImGui::PushFont(fontSmall_);
     ImGui::TextColored(kColTextMuted, "Tune streaming unlocks, GPU upscaling, low-latency audio, and controller behavior.");
     ImGui::PopFont();
-    ImGui::Dummy(ImVec2(0.0f, 10.0f));
+    ImGui::Dummy(ImVec2(0.0f, 8.0f * uiScale_));
 
     if (viewState.showAutoTuneCard) {
         renderAutoTuneCard(viewState, callbacks);
@@ -1827,16 +2311,41 @@ void UiManager::renderSettingsView(AppConfig& config, UiViewState& viewState, co
     }
 
     const char* tabLabels[] = { "Video & Upscaling", "Audio & Mic", "Input & Controller", "Capture & App" };
-    ImGui::PushFont(fontSemibold_);
-    fluentSegmentedControl("##settings_tabs", &activeSettingsTab_, tabLabels, 4,
-                           std::min(680.0f, ImGui::GetContentRegionAvail().x), 38.0f, true);
-    ImGui::PopFont();
-    ImGui::Dummy(ImVec2(0.0f, 6.0f));
+    const bool showBumpers = handheldMode_ || (viewState.connectedGamepads > 0);
+    const float segH = 40.0f * uiScale_;
+    if (showBumpers) {
+        const float availW = ImGui::GetContentRegionAvail().x;
+        const float bumperReserve = 108.0f * uiScale_;
+        const float segW = std::min(760.0f * uiScale_, std::max(320.0f, availW - bumperReserve));
+        const float startY = ImGui::GetCursorPosY();
+        ImGui::SetCursorPosY(startY + (segH - 28.0f * uiScale_) * 0.5f);
+        drawBumperChip("L2", fontSmall_);
+        ImGui::SameLine(0.0f, 8.0f);
+        ImGui::SetCursorPosY(startY);
+        ImGui::PushFont(fontSemibold_);
+        fluentSegmentedControl("##settings_tabs", &activeSettingsTab_, tabLabels, 4, segW, segH, true);
+        ImGui::PopFont();
+        ImGui::SameLine(0.0f, 8.0f);
+        ImGui::SetCursorPosY(startY + (segH - 28.0f * uiScale_) * 0.5f);
+        drawBumperChip("R2", fontSmall_);
+        ImGui::SetCursorPosY(startY + segH + 8.0f);
+    } else {
+        ImGui::PushFont(fontSemibold_);
+        fluentSegmentedControl("##settings_tabs", &activeSettingsTab_, tabLabels, 4,
+                               std::min(680.0f, ImGui::GetContentRegionAvail().x), segH, true);
+        ImGui::PopFont();
+    }
+    ImGui::Dummy(ImVec2(0.0f, 4.0f));
 
     bool changed = false;
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
     ImGui::BeginChild("##SettingsContent", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None);
+    applyRightStickScroll();
     {
+        if (focusContentNextFrame_) {
+            ImGui::SetKeyboardFocusHere();
+            focusContentNextFrame_ = false;
+        }
         switch (activeSettingsTab_) {
             case 0: renderVideoSettingsCards(config, false, changed); break;
             case 1: renderAudioSettingsCards(config, false, changed); break;
@@ -1872,7 +2381,10 @@ void UiManager::renderVideoSettingsCards(AppConfig& config, bool compact, bool& 
 
     auto toggleRow = [&](const char* id, const char* title, const char* desc, bool* val) {
         const float startY = ImGui::GetCursorPosY();
+        const float winPadR = ImGui::GetStyle().WindowPadding.x;
+        const float textMaxX = std::max(140.0f, ImGui::GetWindowWidth() - winPadR - 72.0f);
         ImGui::BeginGroup();
+        ImGui::PushTextWrapPos(textMaxX);
         ImGui::PushFont(fontSemibold_);
         ImGui::TextUnformatted(title);
         ImGui::PopFont();
@@ -1881,14 +2393,15 @@ void UiManager::renderVideoSettingsCards(AppConfig& config, bool compact, bool& 
             ImGui::TextColored(kColTextMuted, "%s", desc);
             ImGui::PopFont();
         }
+        ImGui::PopTextWrapPos();
         ImGui::EndGroup();
+        const float groupEndY = ImGui::GetCursorPosY();
 
-        const float winPadR = ImGui::GetStyle().WindowPadding.x;
-        ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() - winPadR - 44.0f, startY + (compact ? 0.0f : 8.0f)));
+        ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() - winPadR - 48.0f, startY + (compact ? 0.0f : 6.0f * uiScale_)));
         if (fluentToggleSwitch(id, val)) {
             changed = true;
         }
-        ImGui::SetCursorPosY(std::max(ImGui::GetCursorPosY(), startY + (compact ? 28.0f : 44.0f)));
+        ImGui::SetCursorPosY(std::max(groupEndY, startY + (compact ? 30.0f : 44.0f * uiScale_)));
     };
 
     // Card 1: Stream Quality & Unlocks
@@ -2065,7 +2578,10 @@ void UiManager::renderVideoSettingsCards(AppConfig& config, bool compact, bool& 
 void UiManager::renderAudioSettingsCards(AppConfig& config, bool compact, bool& changed) {
     auto toggleRow = [&](const char* id, const char* title, const char* desc, bool* val) {
         const float startY = ImGui::GetCursorPosY();
+        const float winPadR = ImGui::GetStyle().WindowPadding.x;
+        const float textMaxX = std::max(140.0f, ImGui::GetWindowWidth() - winPadR - 72.0f);
         ImGui::BeginGroup();
+        ImGui::PushTextWrapPos(textMaxX);
         ImGui::PushFont(fontSemibold_);
         ImGui::TextUnformatted(title);
         ImGui::PopFont();
@@ -2074,13 +2590,15 @@ void UiManager::renderAudioSettingsCards(AppConfig& config, bool compact, bool& 
             ImGui::TextColored(kColTextMuted, "%s", desc);
             ImGui::PopFont();
         }
+        ImGui::PopTextWrapPos();
         ImGui::EndGroup();
-        ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - 44.0f,
-                                   startY + (compact ? 0.0f : 8.0f)));
+        const float groupEndY = ImGui::GetCursorPosY();
+        ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() - winPadR - 48.0f,
+                                   startY + (compact ? 0.0f : 6.0f * uiScale_)));
         if (fluentToggleSwitch(id, val)) {
             changed = true;
         }
-        ImGui::SetCursorPosY(std::max(ImGui::GetCursorPosY(), startY + (compact ? 28.0f : 44.0f)));
+        ImGui::SetCursorPosY(std::max(groupEndY, startY + (compact ? 30.0f : 44.0f * uiScale_)));
     };
 
     const float sliderW = compact ? ImGui::GetContentRegionAvail().x : std::min(320.0f, ImGui::GetContentRegionAvail().x * 0.55f);
@@ -2092,11 +2610,21 @@ void UiManager::renderAudioSettingsCards(AppConfig& config, bool compact, bool& 
                       ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding);
     {
         ImGui::PushFont(fontSemibold_);
+#ifdef _WIN32
         ImGui::TextColored(kColEmeraldHi, "WASAPI Playback");
+#elif defined(__APPLE__)
+        ImGui::TextColored(kColEmeraldHi, "CoreAudio / SDL2 Playback");
+#else
+        ImGui::TextColored(kColEmeraldHi, "PipeWire / SDL2 Audio Playback");
+#endif
         ImGui::PopFont();
         drawHairlineDivider();
 
+#ifdef _WIN32
         toggleRow("##aud_en", "Audio Playback Enabled", "48 kHz stereo Opus decoding via low-latency WASAPI.", &config.audio.enabled);
+#else
+        toggleRow("##aud_en", "Audio Playback Enabled", "48 kHz stereo Opus decoding via low-latency PipeWire / SDL2.", &config.audio.enabled);
+#endif
         drawHairlineDivider();
 
         const float startY = ImGui::GetCursorPosY();
@@ -2113,10 +2641,12 @@ void UiManager::renderAudioSettingsCards(AppConfig& config, bool compact, bool& 
             changed = true;
         }
 
+#ifdef _WIN32
         drawHairlineDivider();
         toggleRow("##wasapi_excl", "WASAPI Exclusive Mode",
                   "Direct hardware buffer access for minimal audio delay (mutes other apps).",
                   &config.audio.exclusiveMode);
+#endif
     }
     ImGui::EndChild();
     ImGui::PopStyleVar();
@@ -2160,7 +2690,10 @@ void UiManager::renderAudioSettingsCards(AppConfig& config, bool compact, bool& 
 void UiManager::renderInputSettingsCards(AppConfig& config, bool compact, bool& changed) {
     auto toggleRow = [&](const char* id, const char* title, const char* desc, bool* val) {
         const float startY = ImGui::GetCursorPosY();
+        const float winPadR = ImGui::GetStyle().WindowPadding.x;
+        const float textMaxX = std::max(140.0f, ImGui::GetWindowWidth() - winPadR - 72.0f);
         ImGui::BeginGroup();
+        ImGui::PushTextWrapPos(textMaxX);
         ImGui::PushFont(fontSemibold_);
         ImGui::TextUnformatted(title);
         ImGui::PopFont();
@@ -2169,13 +2702,15 @@ void UiManager::renderInputSettingsCards(AppConfig& config, bool compact, bool& 
             ImGui::TextColored(kColTextMuted, "%s", desc);
             ImGui::PopFont();
         }
+        ImGui::PopTextWrapPos();
         ImGui::EndGroup();
-        ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - 44.0f,
-                                   startY + (compact ? 0.0f : 8.0f)));
+        const float groupEndY = ImGui::GetCursorPosY();
+        ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() - winPadR - 48.0f,
+                                   startY + (compact ? 0.0f : 6.0f * uiScale_)));
         if (fluentToggleSwitch(id, val)) {
             changed = true;
         }
-        ImGui::SetCursorPosY(std::max(ImGui::GetCursorPosY(), startY + (compact ? 28.0f : 44.0f)));
+        ImGui::SetCursorPosY(std::max(groupEndY, startY + (compact ? 30.0f : 44.0f * uiScale_)));
     };
 
     const float sliderW = compact ? ImGui::GetContentRegionAvail().x : std::min(300.0f, ImGui::GetContentRegionAvail().x * 0.52f);
@@ -2331,7 +2866,10 @@ void UiManager::renderUpdateBanner(UiViewState& viewState, const UiCallbacks& ca
 void UiManager::renderCaptureAppSettingsCards(AppConfig& config, UiViewState& viewState, const UiCallbacks& callbacks, bool compact, bool& changed) {
     auto toggleRow = [&](const char* id, const char* title, const char* desc, bool* val) {
         const float startY = ImGui::GetCursorPosY();
+        const float winPadR = ImGui::GetStyle().WindowPadding.x;
+        const float textMaxX = std::max(140.0f, ImGui::GetWindowWidth() - winPadR - 72.0f);
         ImGui::BeginGroup();
+        ImGui::PushTextWrapPos(textMaxX);
         ImGui::PushFont(fontSemibold_);
         ImGui::TextUnformatted(title);
         ImGui::PopFont();
@@ -2340,13 +2878,15 @@ void UiManager::renderCaptureAppSettingsCards(AppConfig& config, UiViewState& vi
             ImGui::TextColored(kColTextMuted, "%s", desc);
             ImGui::PopFont();
         }
+        ImGui::PopTextWrapPos();
         ImGui::EndGroup();
-        ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - 44.0f,
-                                   startY + (compact ? 0.0f : 8.0f)));
+        const float groupEndY = ImGui::GetCursorPosY();
+        ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() - winPadR - 48.0f,
+                                   startY + (compact ? 0.0f : 6.0f * uiScale_)));
         if (fluentToggleSwitch(id, val)) {
             changed = true;
         }
-        ImGui::SetCursorPosY(std::max(ImGui::GetCursorPosY(), startY + (compact ? 28.0f : 44.0f)));
+        ImGui::SetCursorPosY(std::max(groupEndY, startY + (compact ? 30.0f : 44.0f * uiScale_)));
     };
 
     const float sliderW = std::min(320.0f, ImGui::GetContentRegionAvail().x * 0.55f);
@@ -2404,13 +2944,18 @@ void UiManager::renderCaptureAppSettingsCards(AppConfig& config, UiViewState& vi
         drawHairlineDivider();
 
         toggleRow("##start_fs", "Start in Borderless Fullscreen", "Launch directly into full-screen mode.", &config.startFullscreen);
+#ifdef _WIN32
         drawHairlineDivider();
         toggleRow("##min_tray", "Minimize to System Tray", "Keep XcitedStream accessible in the Windows notification tray.", &config.minimizeToTray);
+#endif
 
         drawHairlineDivider();
         ImGui::PushFont(fontSmall_);
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextColored(kColTextMuted, "Controller Menus: L1/R1 Main Tabs · L2/R2 Sub-Tabs · D-Pad </> Sliders · X Auto-Tune · Y Refresh · R-Stick Scroll");
+        ImGui::TextColored(kColTextMuted, "Steam Deck In-Stream Chords: View+Menu Overlay · View+LB Guide · View+RB Perf HUD · View+Y Capture");
         ImGui::TextColored(kColTextMuted, "Keyboard: F8 Overlay · F9 HUD · F10 Record · F11 Fullscreen · F12 Capture · Home Guide · F6 End");
-        ImGui::TextColored(kColTextMuted, "Steam Deck Chords: View+Menu Overlay · View+LB Guide · View+RB Perf HUD · View+Y Capture");
+        ImGui::PopTextWrapPos();
         ImGui::PopFont();
     }
     ImGui::EndChild();
@@ -2516,21 +3061,38 @@ void UiManager::renderCaptureAppSettingsCards(AppConfig& config, UiViewState& vi
 void UiManager::renderLogsView(UiViewState& viewState, bool embedded) {
     auto drawLogBody = [&]() {
         const char* lvlLabels[] = { "All", "Info+", "Warn+", "Errors" };
+        const float barStartY = ImGui::GetCursorPosY();
+        const float segH = 34.0f * uiScale_;
+        const bool showBumpers = handheldMode_ || (viewState.connectedGamepads > 0);
+        if (showBumpers) {
+            ImGui::SetCursorPosY(barStartY + (segH - 26.0f * uiScale_) * 0.5f);
+            drawBumperChip("L2", fontSmall_);
+            ImGui::SameLine(0.0f, 6.0f);
+            ImGui::SetCursorPosY(barStartY);
+        }
         ImGui::PushFont(fontSmall_);
-        fluentSegmentedControl("##log_lvl", &logFilterLevel_, lvlLabels, 4, 280.0f, 30.0f, false);
+        fluentSegmentedControl("##log_lvl", &logFilterLevel_, lvlLabels, 4, 300.0f * uiScale_, segH, false);
         ImGui::PopFont();
-
-        ImGui::SameLine(ImGui::GetContentRegionAvail().x - 84.0f);
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() - 40.0f);
-        if (fluentSecondaryButton("Clear", ImVec2(84.0f, 30.0f))) {
-            Logger::instance().clear();
+        if (showBumpers) {
+            ImGui::SameLine(0.0f, 6.0f);
+            ImGui::SetCursorPosY(barStartY + (segH - 26.0f * uiScale_) * 0.5f);
+            drawBumperChip("R2", fontSmall_);
         }
 
+        const float clearW = 92.0f * uiScale_;
+        ImGui::SameLine(std::max(420.0f * uiScale_, ImGui::GetWindowWidth() - clearW - ImGui::GetStyle().WindowPadding.x));
+        ImGui::SetCursorPosY(barStartY);
+        if (fluentSecondaryButton("Clear", ImVec2(clearW, segH))) {
+            Logger::instance().clear();
+        }
+        ImGui::SetCursorPosY(barStartY + segH + 8.0f);
+
         ImGui::PushStyleColor(ImGuiCol_ChildBg, kColSurface);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 12.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f * uiScale_, 12.0f * uiScale_));
         ImGui::BeginChild("##LogScroll", ImVec2(0.0f, 0.0f),
                           ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding,
                           ImGuiWindowFlags_HorizontalScrollbar);
+        applyRightStickScroll();
         {
             ImGui::PushFont(fontMono_);
             const auto entries = Logger::instance().getRecentEntries(400);
@@ -2682,7 +3244,9 @@ void UiManager::renderPerfHud(const AppConfig& /*config*/, const UiViewState& vi
         // Bottom Telemetry Row
         ImGui::PushFont(fontMono_);
         ImGui::TextColored(kColTextMuted,
-                           "DEC %.2fms  ·  REN %.2fms  ·  RTT %.1fms  ·  JIT %.1fms  ·  LOSS %.2f%%   [F8 Menu]",
+                           handheldMode_
+                               ? "DEC %.2fms  ·  REN %.2fms  ·  RTT %.1fms  ·  JIT %.1fms  ·  LOSS %.2f%%   [View+Menu Overlay]"
+                               : "DEC %.2fms  ·  REN %.2fms  ·  RTT %.1fms  ·  JIT %.1fms  ·  LOSS %.2f%%   [F8 Menu]",
                            s.decodeTimeMs, s.renderTimeMs, s.rttMs, s.jitterMs, s.packetLossPct);
         ImGui::PopFont();
     }
@@ -2692,22 +3256,35 @@ void UiManager::renderPerfHud(const AppConfig& /*config*/, const UiViewState& vi
 }
 
 // ============================================================================
-// Animated Glass Slide-Over In-Stream Drawer (F8)
+// Animated Glass Slide-Over In-Stream Drawer (F8 / View+Menu)
 // ============================================================================
 void UiManager::renderInStreamDrawer(AppConfig& config, UiViewState& viewState, const UiCallbacks& callbacks) {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
+
+    // Controller shortcuts inside the in-stream drawer: L1/R1 switch tabs, B closes drawer
+    if (viewState.showInStreamDrawer && !ImGui::IsAnyItemActive()) {
+        if (ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false)) {
+            activeDrawerTab_ = (activeDrawerTab_ + 2) % 3;
+        } else if (ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false)) {
+            activeDrawerTab_ = (activeDrawerTab_ + 1) % 3;
+        } else if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) {
+            viewState.showInStreamDrawer = false;
+        }
+    }
 
     // Subtle frosted scrim over game stream while drawer is open
     ImDrawList* bgDl = ImGui::GetBackgroundDrawList();
     bgDl->AddRectFilled(vp->Pos, ImVec2(vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y),
                         ImGui::GetColorU32(ImVec4(0.015f, 0.024f, 0.035f, 0.38f * drawerAnim_)));
 
-    const float drawerW = std::clamp(vp->Size.x * 0.32f, 390.0f, 450.0f);
+    const float drawerW = handheldMode_
+                              ? std::clamp(vp->Size.x * 0.44f, 440.0f, 560.0f)
+                              : std::clamp(vp->Size.x * 0.32f, 390.0f, 450.0f);
     const float slideOffset = (1.0f - drawerAnim_) * (drawerW + 24.0f);
 
     ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + vp->Size.x - drawerW + slideOffset, vp->Pos.y), ImGuiCond_Always);
     ImGui::SetNextWindowSize(ImVec2(drawerW, vp->Size.y), ImGuiCond_Always);
-    ImGui::SetNextWindowBgAlpha(0.92f * drawerAnim_);
+    ImGui::SetNextWindowBgAlpha(0.94f * drawerAnim_);
 
     constexpr ImGuiWindowFlags kDrawerFlags =
         ImGuiWindowFlags_NoTitleBar |
@@ -2718,13 +3295,13 @@ void UiManager::renderInStreamDrawer(AppConfig& config, UiViewState& viewState, 
     ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.055f, 0.071f, 0.094f, 1.0f));
     ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 1.0f, 1.0f, 0.14f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18.0f, 18.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18.0f * uiScale_, 16.0f * uiScale_));
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, drawerAnim_);
 
     if (ImGui::Begin("##InStreamDrawer", nullptr, kDrawerFlags)) {
         // Branded Header
         if (void* texId = logoImGuiTextureId()) {
-            ImGui::Image(reinterpret_cast<ImTextureID>(texId), ImVec2(26.0f, 26.0f));
+            ImGui::Image(reinterpret_cast<ImTextureID>(texId), ImVec2(26.0f * uiScale_, 26.0f * uiScale_));
             ImGui::SameLine(0.0f, 10.0f);
         }
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 2.0f);
@@ -2732,53 +3309,58 @@ void UiManager::renderInStreamDrawer(AppConfig& config, UiViewState& viewState, 
         ImGui::TextUnformatted("Stream Controls");
         ImGui::PopFont();
 
-        ImGui::SameLine(ImGui::GetWindowWidth() - 104.0f);
-        ImGui::SetCursorPosY(16.0f);
-        if (fluentSecondaryButton("Close F8", ImVec2(86.0f, 30.0f))) {
+        const float closeW = 104.0f * uiScale_;
+        ImGui::SameLine(ImGui::GetWindowWidth() - closeW - 18.0f * uiScale_);
+        ImGui::SetCursorPosY(14.0f * uiScale_);
+        if (fluentSecondaryButton(handheldMode_ ? "Close (B)" : "Close F8", ImVec2(closeW, 34.0f * uiScale_))) {
             viewState.showInStreamDrawer = false;
         }
 
         drawHairlineDivider();
 
         // 4x2 Quick Action Icon Tile Grid
-        const float gap = 8.0f;
+        const float gap = 8.0f * uiScale_;
         const float tileW = (ImGui::GetContentRegionAvail().x - gap * 3.0f) / 4.0f;
-        const float tileH = 74.0f;
+        const float tileH = 78.0f * uiScale_;
 
-        if (fluentQuickTile("##qa_guide", drawIconGuide, "Guide", "Home", ImVec2(tileW, tileH), true, false, fontSmall_)) {
+        if (fluentQuickTile("##qa_guide", drawIconGuide, "Guide", handheldMode_ ? "View+LB" : "Home",
+                            ImVec2(tileW, tileH), true, false, fontSmall_)) {
             if (callbacks.onSendGuideButton) callbacks.onSendGuideButton();
         }
         ImGui::SameLine(0.0f, gap);
-        if (fluentQuickTile("##qa_kf", drawIconKeyframe, "Keyframe", "IDR", ImVec2(tileW, tileH), false, false, fontSmall_)) {
+        if (fluentQuickTile("##qa_kf", drawIconKeyframe, "Keyframe", "IDR",
+                            ImVec2(tileW, tileH), false, false, fontSmall_)) {
             if (callbacks.onRequestKeyframe) callbacks.onRequestKeyframe();
         }
         ImGui::SameLine(0.0f, gap);
-        if (fluentQuickTile("##qa_shot", drawIconCamera, "Capture", "F12", ImVec2(tileW, tileH), false, false, fontSmall_)) {
+        if (fluentQuickTile("##qa_shot", drawIconCamera, "Capture", handheldMode_ ? "View+Y" : "F12",
+                            ImVec2(tileW, tileH), false, false, fontSmall_)) {
             if (callbacks.onTakeScreenshot) callbacks.onTakeScreenshot();
         }
         ImGui::SameLine(0.0f, gap);
-        if (fluentQuickTile("##qa_rec", drawIconRecord, viewState.isRecording ? "Stop Rec" : "Record", "F10",
+        if (fluentQuickTile("##qa_rec", drawIconRecord, viewState.isRecording ? "Stop Rec" : "Record", handheldMode_ ? "Steam" : "F10",
                             ImVec2(tileW, tileH), false, viewState.isRecording, fontSmall_)) {
             if (callbacks.onToggleRecording) callbacks.onToggleRecording();
         }
 
-        if (fluentQuickTile("##qa_fs", drawIconFullscreen, "Fullscr", "F11", ImVec2(tileW, tileH), false, false, fontSmall_)) {
+        if (fluentQuickTile("##qa_fs", drawIconFullscreen, "Fullscr", handheldMode_ ? "Deck" : "F11",
+                            ImVec2(tileW, tileH), false, false, fontSmall_)) {
             if (callbacks.onToggleFullscreen) callbacks.onToggleFullscreen();
         }
         ImGui::SameLine(0.0f, gap);
-        if (fluentQuickTile("##qa_mic", drawIconMic, config.audio.micMuted ? "Unmute" : "Mic Mute", "F7",
+        if (fluentQuickTile("##qa_mic", drawIconMic, config.audio.micMuted ? "Unmute" : "Mic Mute", handheldMode_ ? "Mic" : "F7",
                             ImVec2(tileW, tileH), !config.audio.micMuted && config.audio.micEnabled, false, fontSmall_)) {
             config.audio.micMuted = !config.audio.micMuted;
             if (callbacks.onConfigChanged) callbacks.onConfigChanged();
         }
         ImGui::SameLine(0.0f, gap);
-        if (fluentQuickTile("##qa_hud", drawIconHud, "Perf HUD", "F9",
+        if (fluentQuickTile("##qa_hud", drawIconHud, "Perf HUD", handheldMode_ ? "View+RB" : "F9",
                             ImVec2(tileW, tileH), config.showPerfHud, false, fontSmall_)) {
             config.showPerfHud = !config.showPerfHud;
             if (callbacks.onConfigChanged) callbacks.onConfigChanged();
         }
         ImGui::SameLine(0.0f, gap);
-        if (fluentQuickTile("##qa_disc", drawIconPower, "End", "F6",
+        if (fluentQuickTile("##qa_disc", drawIconPower, "End", handheldMode_ ? "Stop" : "F6",
                             ImVec2(tileW, tileH), false, true, fontSmall_)) {
             viewState.showInStreamDrawer = false;
             if (callbacks.onDisconnect) callbacks.onDisconnect();
@@ -2786,21 +3368,42 @@ void UiManager::renderInStreamDrawer(AppConfig& config, UiViewState& viewState, 
 
         ImGui::Spacing();
         if (fluentSecondaryButton(viewState.showLogWindow ? "Hide Diagnostics Window" : "Open Diagnostics Window",
-                                  ImVec2(-1.0f, 30.0f))) {
+                                  ImVec2(-1.0f, 34.0f * uiScale_))) {
             viewState.showLogWindow = !viewState.showLogWindow;
         }
 
         drawHairlineDivider();
 
-        // Compact Live Tuning Category Tabs
+        // Compact Live Tuning Category Tabs with L1/R1 hints
         const char* drawerTabs[] = { "Video", "Audio", "Input" };
-        ImGui::PushFont(fontSemibold_);
-        fluentSegmentedControl("##drawer_tabs", &activeDrawerTab_, drawerTabs, 3, 0.0f, 32.0f, true);
-        ImGui::PopFont();
+        const bool showDrawerBumpers = handheldMode_ || (viewState.connectedGamepads > 0);
+        const float tabH = 36.0f * uiScale_;
+        if (showDrawerBumpers) {
+            const float availW = ImGui::GetContentRegionAvail().x;
+            const float segW = std::max(180.0f, availW - 104.0f * uiScale_);
+            const float startY = ImGui::GetCursorPosY();
+            ImGui::SetCursorPosY(startY + (tabH - 26.0f * uiScale_) * 0.5f);
+            drawBumperChip("L1", fontSmall_);
+            ImGui::SameLine(0.0f, 6.0f);
+            ImGui::SetCursorPosY(startY);
+            ImGui::PushFont(fontSemibold_);
+            fluentSegmentedControl("##drawer_tabs", &activeDrawerTab_, drawerTabs, 3, segW, tabH, true);
+            ImGui::PopFont();
+            ImGui::SameLine(0.0f, 6.0f);
+            ImGui::SetCursorPosY(startY + (tabH - 26.0f * uiScale_) * 0.5f);
+            drawBumperChip("R1", fontSmall_);
+            ImGui::SetCursorPosY(startY + tabH + 8.0f);
+        } else {
+            ImGui::PushFont(fontSemibold_);
+            fluentSegmentedControl("##drawer_tabs", &activeDrawerTab_, drawerTabs, 3, 0.0f, tabH, true);
+            ImGui::PopFont();
+        }
 
+        const float drawerFooterH = showDrawerBumpers ? (34.0f * uiScale_) : 0.0f;
         bool changed = false;
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
-        ImGui::BeginChild("##DrawerSettingsScroll", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None);
+        ImGui::BeginChild("##DrawerSettingsScroll", ImVec2(0.0f, -drawerFooterH), ImGuiChildFlags_None);
+        applyRightStickScroll();
         {
             switch (activeDrawerTab_) {
                 case 0: renderVideoSettingsCards(config, true, changed); break;
@@ -2810,6 +3413,12 @@ void UiManager::renderInStreamDrawer(AppConfig& config, UiViewState& viewState, 
         }
         ImGui::EndChild();
         ImGui::PopStyleColor();
+
+        if (showDrawerBumpers) {
+            ImGui::PushFont(fontSmall_);
+            ImGui::TextColored(kColTextMuted, "[A] Select  ·  [D-Pad </>] Adjust  ·  [L1/R1] Tab  ·  [B] Close");
+            ImGui::PopFont();
+        }
 
         if (changed && callbacks.onConfigChanged) {
             callbacks.onConfigChanged();

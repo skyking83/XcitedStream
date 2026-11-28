@@ -110,6 +110,9 @@ private:
     void* logoImGuiTextureId() const;
 
     void renderLauncher(AppConfig& config, UiViewState& viewState, const UiCallbacks& callbacks);
+    void renderHandheldTopBar(UiViewState& viewState, const UiCallbacks& callbacks);
+    void renderControllerHintBar(const UiViewState& viewState);
+    void handleLauncherGamepadShortcuts(AppConfig& config, UiViewState& viewState, const UiCallbacks& callbacks);
     void renderSidebar(UiViewState& viewState, const UiCallbacks& callbacks);
     void renderSignInView(UiViewState& viewState, const UiCallbacks& callbacks);
     void renderConsolesView(AppConfig& config, UiViewState& viewState, const UiCallbacks& callbacks);
@@ -128,6 +131,9 @@ private:
     void renderToast(UiViewState& viewState);
 
     bool initialized_ = false;
+    bool handheldMode_ = false;
+    float uiScale_ = 1.0f;
+    bool focusContentNextFrame_ = false;
 
     int activeNav_ = 0;         // 0=Consoles, 1=Settings, 2=Logs
     int activeSettingsTab_ = 0; // 0=Video, 1=Audio, 2=Input, 3=Capture & App

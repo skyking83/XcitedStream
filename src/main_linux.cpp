@@ -943,12 +943,14 @@ int main(int argc, char** argv) {
         LOG_WARN("App", "VA-API / FFmpeg H.264 decoder init warning: " + app->decoder.lastError());
     }
 
+    // Initialize SDL GameController subsystem BEFORE ImGui_ImplSDL2 so gamepad nav detects
+    // the Steam Virtual Gamepad immediately on frame 1.
+    app->input.init();
+    app->input.updateSettings(app->config.input, app->config.hotkeys);
+
     if (!app->ui.initLinux(app->renderer.window(), app->renderer.glContext())) {
         LOG_ERROR("App", "Failed to initialize ImGui Linux UI.");
     }
-
-    app->input.init();
-    app->input.updateSettings(app->config.input, app->config.hotkeys);
 
     app->auth = std::make_unique<XboxAuth>(appDir + "/tokens.vault");
     if (!app->config.forceRegionIp.empty()) {
