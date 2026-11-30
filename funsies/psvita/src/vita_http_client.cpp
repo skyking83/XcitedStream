@@ -174,23 +174,32 @@ void loadCaBundleOnce() {
         return;
     }
 
-    BIO* bio = BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
-    if (!bio) return;
-    while (!BIO_eof(bio)) {
+    const std::string kBegin = "-----BEGIN CERTIFICATE-----";
+    const std::string kEnd = "-----END CERTIFICATE-----";
+    size_t pos = 0;
+    size_t skipped = 0;
+    while (pos < pem.size()) {
+        const size_t start = pem.find(kBegin, pos);
+        if (start == std::string::npos) break;
+        const size_t endTag = pem.find(kEnd, start);
+        if (endTag == std::string::npos) break;
+        const size_t blockEnd = endTag + kEnd.size();
+        pos = blockEnd;
+
+        BIO* bio = BIO_new_mem_buf(pem.data() + start, static_cast<int>(blockEnd - start));
+        if (!bio) continue;
         X509* cert = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr);
-        if (!cert) {
-            const unsigned long err = ERR_peek_last_error();
-            ERR_clear_error();
-            if (err == 0 || ERR_GET_REASON(err) == PEM_R_NO_START_LINE) {
-                break;
-            }
-            continue;
+        BIO_free(bio);
+        ERR_clear_error();
+        if (cert) {
+            g_parsedCaCerts.push_back(cert);
+        } else {
+            skipped++;
         }
-        g_parsedCaCerts.push_back(cert);
     }
-    BIO_free(bio);
     LOG_INFO("VitaNet", std::string("Parsed ") + std::to_string(g_parsedCaCerts.size()) +
-                            " root CA certs from " + (loadedFrom ? loadedFrom : "bundle"));
+                            " root CA certs (skipped " + std::to_string(skipped) + ") from " +
+                            (loadedFrom ? loadedFrom : "bundle"));
 }
 
 CURLcode vitaSslCtxCallback(CURL*, void* sslCtxPtr, void*) {
