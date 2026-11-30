@@ -419,6 +419,9 @@ int main(int, char**) {
                 if (btn.circle || btn.cross) {
                     stopActiveStream();
                 }
+            } else if (!app.showOverlay && decoder.framesDecoded() == 0 && btn.circle) {
+                // Allow backing out cleanly with [O] if still connecting / waiting for first video frame
+                stopActiveStream();
             } else if (app.showOverlay) {
                 constexpr int kOverlayCount = 7;
                 if (btn.up) app.selectedOverlayIdx = (app.selectedOverlayIdx + kOverlayCount - 1) % kOverlayCount;
@@ -557,7 +560,7 @@ int main(int, char**) {
                                          "Press [O] or [X] to return to Consoles");
                 } else {
                     vita2d_pgf_draw_text(font, 210, 325, kColTextMuted, 0.85f,
-                                         "SELECT + START: Menu   |   SELECT + L: Xbox Guide");
+                                         "[O] Cancel   |   SELECT + START: Menu   |   SELECT + L: Xbox Guide");
                 }
             }
 
