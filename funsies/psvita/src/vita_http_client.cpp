@@ -190,12 +190,15 @@ void loadCaBundleOnce() {
     auto isNeededCaHeader = [](const std::string& hdr) -> bool {
         static const char* kWanted[] = {
             "DigiCert Global Root",
-            "DigiCert High Assurance EV Root",
+            "DigiCert Trusted Root",
+            "DigiCert TLS",
+            "DigiCert Assured ID Root",
             "Microsoft RSA Root",
             "Microsoft ECC Root",
-            "Baltimore CyberTrust",
             "USERTrust RSA",
+            "USERTrust ECC",
             "ISRG Root X1",
+            "GlobalSign Root CA",
         };
         for (const char* w : kWanted) {
             if (hdr.find(w) != std::string::npos) return true;
@@ -207,7 +210,7 @@ void loadCaBundleOnce() {
     const std::string kEnd = "-----END CERTIFICATE-----";
     size_t pos = 0;
     size_t skipped = 0;
-    constexpr size_t kMaxVitaCaCerts = 20;
+    constexpr size_t kMaxVitaCaCerts = 24;
     while (pos < pem.size() && g_parsedCaCerts.size() < kMaxVitaCaCerts) {
         const size_t start = pem.find(kBegin, pos);
         if (start == std::string::npos) break;
@@ -215,8 +218,8 @@ void loadCaBundleOnce() {
         if (endTag == std::string::npos) break;
         const size_t blockEnd = endTag + kEnd.size();
 
-        const size_t hdrStart = (start > 160) ? (start - 160) : 0;
-        const std::string header = pem.substr(hdrStart, start - hdrStart);
+        // Slice the full comment/title block between the previous certificate and this one
+        const std::string header = pem.substr(pos, start - pos);
         pos = blockEnd;
 
         if (!isNeededCaHeader(header)) {
