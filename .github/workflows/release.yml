@@ -28,8 +28,55 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  check-changes:
+    name: Check if Desktop/SteamOS Rebuild Needed
+    runs-on: ubuntu-22.04
+    outputs:
+      should_build: ${{ steps.filter.outputs.should_build }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect non-funsies changes
+        id: filter
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" || "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "Manual dispatch or version tag: building all desktop/SteamOS targets."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
+            BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          else
+            BASE_SHA="${{ github.event.before }}"
+          fi
+
+          if [[ -z "$BASE_SHA" || "$BASE_SHA" == "0000000000000000000000000000000000000000" ]] || ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            echo "No valid base SHA; defaulting to build."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          CHANGED="$(git diff --name-only "$BASE_SHA" "$GITHUB_SHA")"
+          echo "Changed files:"
+          echo "$CHANGED"
+
+          NON_FUNSIES="$(echo "$CHANGED" | grep -Ev '^(funsies/|\.github/workflows/funsies-)' || true)"
+          if [[ -n "$NON_FUNSIES" ]]; then
+            echo "Desktop/SteamOS files changed; running full build."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Only funsies/ experimental files changed; skipping Desktop/SteamOS rebuild!"
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          fi
+
   build-linux-steamos:
     name: Build Linux & SteamOS (x86_64)
+    needs: [check-changes]
+    if: needs.check-changes.outputs.should_build == 'true'
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
@@ -101,6 +148,8 @@ jobs:
 
   build-macos:
     name: Build macOS (${{ matrix.arch }})
+    needs: [check-changes]
+    if: needs.check-changes.outputs.should_build == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -160,6 +209,8 @@ jobs:
 
   build-windows:
     name: Build Windows (x64 MSVC /MT)
+    needs: [check-changes]
+    if: needs.check-changes.outputs.should_build == 'true'
     runs-on: windows-2022
     steps:
       - name: Checkout repository
