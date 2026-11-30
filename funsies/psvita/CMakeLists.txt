@@ -109,9 +109,32 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
   ScePower_stub
   SceCommonDialog_stub
   SceAppMgr_stub
+  ScePromoterUtil_stub
 )
 
-# UNSAFE flag enables full hardware H.264 videodec & ux0:data encrypted token vault access
+# Tiny VitaShell-style OTA updater helper (XCITUPD01) bundled inside app0:updater/
+# so XcitedStream can close itself, promote the verified VPK via ScePromoterUtil,
+# and relaunch automatically without hitting EACCES on read-only ux0:app/XCIT00001.
+add_executable(XcitedUpdater
+  src/vita_updater_helper.cpp
+)
+target_compile_options(XcitedUpdater PRIVATE -O2 -Wall -Wno-unused-parameter)
+target_link_libraries(XcitedUpdater PRIVATE
+  SceAppMgr_stub
+  SceSysmodule_stub
+  ScePromoterUtil_stub
+)
+vita_create_self(updater_eboot.bin XcitedUpdater UNSAFE)
+
+add_custom_command(
+  OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/updater_param.sfo"
+  COMMAND "$ENV{VITASDK}/bin/vita-mksfoex" -s TITLE_ID=XCITUPD01 -s APP_VER=01.00 "XcitedUpdater" "${CMAKE_CURRENT_BINARY_DIR}/updater_param.sfo"
+  COMMENT "Generating XCITUPD01 updater_param.sfo"
+)
+add_custom_target(XcitedUpdaterSfo DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/updater_param.sfo")
+add_dependencies(${PROJECT_NAME} updater_eboot.bin XcitedUpdaterSfo)
+
+# UNSAFE flag enables full hardware H.264 videodec, ScePromoterUtil & ux0:data vault access
 vita_create_self(eboot.bin ${PROJECT_NAME} UNSAFE)
 
 set(VPK_FILES
@@ -119,6 +142,8 @@ set(VPK_FILES
   FILE sce_sys/livearea/contents/bg.png sce_sys/livearea/contents/bg.png
   FILE sce_sys/livearea/contents/startup.png sce_sys/livearea/contents/startup.png
   FILE sce_sys/livearea/contents/template.xml sce_sys/livearea/contents/template.xml
+  FILE "${CMAKE_CURRENT_BINARY_DIR}/updater_eboot.bin" updater/eboot.bin
+  FILE "${CMAKE_CURRENT_BINARY_DIR}/updater_param.sfo" updater/param.sfo
 )
 
 # Bundle Mozilla CA certificates so HTTPS works even on Vitas without iTLS-Enso!

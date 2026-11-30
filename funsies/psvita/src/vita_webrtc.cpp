@@ -1306,6 +1306,15 @@ void VitaWebRtcSession::runSession(XboxAuth* auth, std::string serverId, AppConf
         }
     };
 
+    // Dedicated background thread for 30-second HTTPS GSSV keepalives so synchronous
+    // TLS/HTTP round-trips NEVER stall the real-time Core 1 UDP/SRTP packet drain!
+    std::atomic<bool> keepaliveStop{false};
+    VitaThread keepaliveThread;
+    auto stopKeepalive = [&]() {
+        keepaliveStop.store(true);
+        keepaliveThread.join();
+    };
+
     try {
         // 1. Validate Xbox xHome streaming token
         setState(SessionState::Authenticating, "Validating Xbox xHome token...");
@@ -1694,6 +1703,28 @@ void VitaWebRtcSession::runSession(XboxAuth* auth, std::string serverId, AppConf
                             }
                             keyframeRequested_.store(true);
                             setState(SessionState::Streaming, "Streaming");
+
+                            // Start non-blocking 30s HTTPS keepalive worker on Core 0 (512 KB stack for OpenSSL TLS)
+                            const SessionHandle kaSession = sessionHandle_;
+                            const VideoSettings kaVideo = config.video;
+                            keepaliveStop.store(false);
+                            keepaliveThread.start(
+                                "XcitedKeepalive",
+                                [kaSession, kaVideo, &keepaliveStop, this]() {
+                                    GssvClient kaGssv;
+                                    int elapsedMs = 0;
+                                    while (!keepaliveStop.load() && !stopRequested_.load()) {
+                                        sceKernelDelayThread(100 * 1000);
+                                        elapsedMs += 100;
+                                        if (elapsedMs >= 30000) {
+                                            elapsedMs = 0;
+                                            if (!keepaliveStop.load() && !stopRequested_.load()) {
+                                                kaGssv.sendKeepalive(kaSession, kaVideo);
+                                            }
+                                        }
+                                    }
+                                },
+                                512 * 1024, 0x80, SCE_KERNEL_CPU_MASK_USER_0);
                         } else if (type == "TransactionStart") {
                             const std::string id = j.value("id", "");
                             const std::string target = j.value("target", "");
@@ -1718,7 +1749,6 @@ void VitaWebRtcSession::runSession(XboxAuth* auth, std::string serverId, AppConf
         double lastDtlsStepMs = 0.0;
         double lastSctpInitMs = 0.0;
         double lastInputMs = 0.0;
-        double lastKeepaliveMs = steadyNowMs();
         double lastBitrateMs = steadyNowMs();
         uint64_t lastBitrateBytes = 0;
         const double connectStartMs = steadyNowMs();
@@ -1892,11 +1922,8 @@ void VitaWebRtcSession::runSession(XboxAuth* auth, std::string serverId, AppConf
                 }
             }
 
-            // F. 30-second GSSV HTTP keepalive (only when streaming)
-            if (handshakeDone && (now - lastKeepaliveMs >= 30000.0)) {
-                lastKeepaliveMs = now;
-                gssv_.sendKeepalive(sessionHandle_, config.video);
-            }
+            // F. 30-second GSSV HTTP keepalive runs asynchronously on keepaliveThread (Core 0)
+            //    so UDP packet drain on Core 1 never stalls for ~500 ms every 30 s.
 
             // G. Drain all pending UDP packets (RFC 7983 demux) - high burst prevents Wi-Fi drops
             bool gotAnyPacket = false;
@@ -2053,6 +2080,7 @@ void VitaWebRtcSession::runSession(XboxAuth* auth, std::string serverId, AppConf
         }
     }
 
+    stopKeepalive();
     closeSock();
 }
 
