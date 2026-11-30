@@ -400,7 +400,7 @@ int main(int, char**) {
 
         // Prevent Vita auto-sleep during active stream
         if (app.inStreamView) {
-            scePowerTick(SCE_POWER_TICK_DISABLE_AUTO_SUSPEND);
+            sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND);
         }
 
         // Handle inputs

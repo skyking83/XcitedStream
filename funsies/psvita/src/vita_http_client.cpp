@@ -51,8 +51,8 @@ bool initNetwork() {
     }
 
     const int ctlRet = sceNetCtlInit();
-    if (ctlRet < 0 && ctlRet != static_cast<int>(SCE_NET_CTL_ERROR_NOT_TERMINATED)) {
-        LOG_WARN("VitaNet", "sceNetCtlInit returned: " + std::to_string(ctlRet));
+    if (ctlRet < 0) {
+        LOG_DEBUG("VitaNet", "sceNetCtlInit returned: " + std::to_string(ctlRet));
     }
 
     curl_global_init(CURL_GLOBAL_DEFAULT);
