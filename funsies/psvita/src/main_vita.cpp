@@ -5,10 +5,12 @@
 #include "ui/qr_code.h"
 
 #include "vita_audio.h"
+#include "vita_autotuner.h"
 #include "vita_decoder.h"
 #include "vita_input.h"
 #include "vita_net_init.h"
 #include "vita_thread.h"
+#include "vita_updater.h"
 #include "vita_webrtc.h"
 
 #include <psp2/kernel/processmgr.h>
@@ -62,6 +64,7 @@ enum class UiTab {
 
 struct AppState {
     AppConfig config;
+    VitaPersistedSettings persisted;
     TouchShoulderMode touchMode = TouchShoulderMode::RearTouch4Zone;
     bool audioMuted = false;
 
@@ -87,6 +90,10 @@ struct AppState {
     bool consolesBusy = false;
     std::string consolesStatus;
     std::vector<ConsoleInfo> consoles;
+
+    // Auto-Tune state
+    bool autoTuneBusy = false;
+    std::string autoTuneSummary = "Press [X] to probe Vita Wi-Fi & tune";
 
     // Stream state
     bool inStreamView = false;
@@ -147,10 +154,14 @@ void drawTopBar(vita2d_pgf* font, const AppState& app, const std::string& ipStr)
         vita2d_pgf_draw_text(font, tx + 2.0f, 35, kColTextMuted, 0.85f, "[R]");
     }
 
-    // Right status: Gamertag or IP
+    // Right status: Gamertag + IP + live Wi-Fi RSSI %
+    const int rssi = getWifiRssiPercent();
+    const std::string netStr = ipStr.empty()
+                                   ? "Wi-Fi Offline"
+                                   : (rssi >= 0 ? (ipStr + " (" + std::to_string(rssi) + "%)") : ipStr);
     std::string rightInfo = app.signedIn && !app.gamertag.empty()
-                                ? (app.gamertag + "  |  " + (ipStr.empty() ? "Offline" : ipStr))
-                                : (ipStr.empty() ? "Wi-Fi Offline" : ("Wi-Fi " + ipStr));
+                                ? (app.gamertag + "  |  " + netStr)
+                                : ("Wi-Fi " + netStr);
     const int rw = vita2d_pgf_text_width(font, 0.78f, rightInfo.c_str());
     vita2d_pgf_draw_text(font, kScreenW - rw - 18.0f, 35,
                          ipStr.empty() ? kColWarn : kColTextMuted, 0.78f, rightInfo.c_str());
@@ -185,23 +196,68 @@ int main(int, char**) {
     input.init();
 
     AppState app;
-    app.config.video.resolution = ResolutionTier::Res720p;
-    app.config.video.maxBitrateKbps = 8000; // Sweet spot for PS Vita 2.4 GHz Wi-Fi
-    app.config.showPerfHud = true;
+    loadVitaSettings(app.persisted);
+    auto syncConfigFromPersisted = [&]() {
+        app.config.video.resolution = ResolutionTier::Res720p;
+        app.config.video.maxBitrateKbps = app.persisted.maxBitrateKbps;
+        app.config.video.jitterBufferMaxFrames = app.persisted.jitterBufferMaxFrames;
+        app.config.video.enableRtcpNack = app.persisted.enableRtcpNack;
+        app.config.video.forceLowLatencyJitter = true;
+        app.config.audio.volume = app.persisted.audioVolume;
+        app.config.showPerfHud = app.persisted.showPerfHud;
+        app.touchMode = app.persisted.touchMode;
+    };
+    syncConfigFromPersisted();
 
     XboxAuth auth("ux0:data/XcitedStream/tokens.vault");
     GssvClient gssv;
     VitaHardwareDecoder decoder;
     VitaAudio audio;
     VitaWebRtcSession session;
+    VitaSelfUpdater updater;
 
     std::atomic<bool> quit{false};
     VitaThread authThread;
     VitaThread consolesThread;
+    VitaThread autoTuneThread;
 
     auto joinThread = [](VitaThread& t) {
         if (t.joinable()) t.join();
     };
+
+    auto runAutoTuneAsync = [&]() {
+        {
+            std::lock_guard<std::mutex> lock(app.dataMutex);
+            if (app.autoTuneBusy) return;
+            app.autoTuneBusy = true;
+            app.autoTuneSummary = "Probing Vita Wi-Fi RSSI & latency...";
+        }
+        autoTuneThread.start("XcitedTune", [&]() {
+            VitaPersistedSettings sCopy;
+            {
+                std::lock_guard<std::mutex> lock(app.dataMutex);
+                sCopy = app.persisted;
+            }
+            const VitaAutoTuneResult res = runVitaAutoTune(sCopy);
+            std::lock_guard<std::mutex> lock(app.dataMutex);
+            app.persisted = sCopy;
+            syncConfigFromPersisted();
+            session.setTargetBitrateKbps(app.config.video.maxBitrateKbps);
+            app.autoTuneSummary = res.summary;
+            app.autoTuneBusy = false;
+        }, 256 * 1024);
+    };
+
+    // Auto-run Vita Auto-Tuner once on first launch + check for OTA updates silently on startup
+    if (!app.persisted.autoTunedOnce) {
+        runAutoTuneAsync();
+    } else {
+        app.autoTuneSummary = "Tuned: " + std::to_string(app.persisted.maxBitrateKbps / 1000u) +
+                              " Mbps, " + std::to_string(app.persisted.jitterBufferMaxFrames) + "f jitter (Press [X] to re-run)";
+    }
+    if (app.persisted.autoCheckUpdates) {
+        updater.checkForUpdateAsync();
+    }
 
     auto refreshConsolesAsync = [&]() {
         {
@@ -342,8 +398,8 @@ int main(int, char**) {
     std::mutex gpMutex;
     GamepadState latestGamepad{};
 
-    session.setVideoFrameCallback([&](const uint8_t* annexB, size_t size, bool) {
-        decoder.decodeAccessUnit(annexB, size);
+    session.setVideoFrameCallback([&](const uint8_t* annexB, size_t size, bool isKeyframe) {
+        decoder.enqueueAccessUnit(annexB, size, isKeyframe);
     });
     session.setAudioPacketCallback([&](const uint8_t* opus, size_t size) {
         audio.pushOpusPacket(opus, size);
@@ -458,6 +514,12 @@ int main(int, char**) {
                 isSignedIn = app.signedIn;
             }
 
+            // Global 1-button OTA update trigger from any dashboard screen when update is ready
+            const VitaUpdateStatus updNow = updater.status();
+            if (btn.triangle && updNow.updateAvailable && !updNow.installing) {
+                updater.installUpdateAsync();
+            }
+
             if (!isSignedIn) {
                 if (btn.cross) {
                     startDeviceSignInAsync();
@@ -489,26 +551,40 @@ int main(int, char**) {
                         refreshConsolesAsync();
                     }
                 } else if (app.activeTab == UiTab::Settings) {
-                    constexpr int kSetCount = 5;
+                    constexpr int kSetCount = 7;
                     if (btn.up) app.selectedSettingIdx = (app.selectedSettingIdx + kSetCount - 1) % kSetCount;
                     if (btn.down) app.selectedSettingIdx = (app.selectedSettingIdx + 1) % kSetCount;
 
+                    bool settingsDirty = false;
                     if (app.selectedSettingIdx == 0) {
-                        if (btn.left && app.config.video.maxBitrateKbps > 3000) app.config.video.maxBitrateKbps -= 1000;
-                        if (btn.right && app.config.video.maxBitrateKbps < 15000) app.config.video.maxBitrateKbps += 1000;
+                        if (btn.cross) runAutoTuneAsync();
                     } else if (app.selectedSettingIdx == 1) {
-                        if (btn.left || btn.right || btn.cross) {
-                            app.touchMode = (app.touchMode == TouchShoulderMode::RearTouch4Zone)
-                                                ? TouchShoulderMode::FrontCorners4Zone
-                                                : TouchShoulderMode::RearTouch4Zone;
-                        }
+                        if (btn.left && app.persisted.maxBitrateKbps > 3000) { app.persisted.maxBitrateKbps -= 1000; settingsDirty = true; }
+                        if (btn.right && app.persisted.maxBitrateKbps < 15000) { app.persisted.maxBitrateKbps += 1000; settingsDirty = true; }
                     } else if (app.selectedSettingIdx == 2) {
-                        if (btn.left) app.config.audio.volume = std::max(0.0f, app.config.audio.volume - 0.1f);
-                        if (btn.right) app.config.audio.volume = std::min(1.0f, app.config.audio.volume + 0.1f);
+                        if (btn.left && app.persisted.jitterBufferMaxFrames > 1) { app.persisted.jitterBufferMaxFrames--; settingsDirty = true; }
+                        if (btn.right && app.persisted.jitterBufferMaxFrames < 3) { app.persisted.jitterBufferMaxFrames++; settingsDirty = true; }
                     } else if (app.selectedSettingIdx == 3) {
-                        if (btn.left || btn.right || btn.cross) app.config.showPerfHud = !app.config.showPerfHud;
+                        if (btn.left || btn.right || btn.cross) {
+                            app.persisted.touchMode = (app.persisted.touchMode == TouchShoulderMode::RearTouch4Zone)
+                                                          ? TouchShoulderMode::FrontCorners4Zone
+                                                          : TouchShoulderMode::RearTouch4Zone;
+                            settingsDirty = true;
+                        }
                     } else if (app.selectedSettingIdx == 4) {
+                        if (btn.left) { app.persisted.audioVolume = std::max(0.0f, app.persisted.audioVolume - 0.1f); settingsDirty = true; }
+                        if (btn.right) { app.persisted.audioVolume = std::min(1.0f, app.persisted.audioVolume + 0.1f); settingsDirty = true; }
+                    } else if (app.selectedSettingIdx == 5) {
+                        if (btn.left || btn.right || btn.cross) { app.persisted.showPerfHud = !app.persisted.showPerfHud; settingsDirty = true; }
+                    } else if (app.selectedSettingIdx == 6) {
                         if (btn.cross) {
+                            if (updNow.updateAvailable && !updNow.installing) {
+                                updater.installUpdateAsync();
+                            } else if (!updNow.checking && !updNow.installing) {
+                                updater.checkForUpdateAsync();
+                            }
+                        }
+                        if (btn.square) {
                             auth.signOut();
                             std::lock_guard<std::mutex> lock(app.dataMutex);
                             app.signedIn = false;
@@ -516,6 +592,12 @@ int main(int, char**) {
                             app.consoles.clear();
                             app.authStatus = "Signed out. Press [X] to sign in again.";
                         }
+                    }
+                    if (settingsDirty) {
+                        std::lock_guard<std::mutex> lock(app.dataMutex);
+                        syncConfigFromPersisted();
+                        session.setTargetBitrateKbps(app.config.video.maxBitrateKbps);
+                        saveVitaSettings(app.persisted);
                     }
                 } else if (app.activeTab == UiTab::Logs) {
                     if (btn.up) app.logScrollOffset = std::max(0, app.logScrollOffset + 1);
@@ -567,15 +649,18 @@ int main(int, char**) {
             // Compact emerald Perf HUD pill
             if (app.config.showPerfHud && drewVideo) {
                 const StreamStats stats = session.getStats();
-                char hud[192];
+                char hud[220];
                 std::snprintf(hud, sizeof(hud),
-                              "%ux%u  |  %.0f FPS  |  %.1f Mbps  |  Dec %.1fms  |  %s",
+                              "%ux%u | %.0f FPS | %.1f Mbps (REMB %uM) | Dec %.1fms | NACK %llu | %s",
                               decoder.decodedWidth(), decoder.decodedHeight(),
-                              hudFps, stats.bitrateMbps, decoder.lastDecodeMs(),
+                              hudFps, stats.bitrateMbps,
+                              stats.rembMbps > 0 ? stats.rembMbps : (app.config.video.maxBitrateKbps / 1000u),
+                              decoder.lastDecodeMs(),
+                              static_cast<unsigned long long>(stats.nacksSent),
                               stats.iceCandidateType.empty() ? "ICE" : stats.iceCandidateType.c_str());
-                const float pillW = static_cast<float>(vita2d_pgf_text_width(font, 0.78f, hud)) + 24.0f;
-                drawBorderedRect(14, 12, pillW, 30, kColHudBg, kColEmeraldGlow, 1.5f);
-                vita2d_pgf_draw_text(font, 26, 32, kColText, 0.78f, hud);
+                const float pillW = static_cast<float>(vita2d_pgf_text_width(font, 0.74f, hud)) + 22.0f;
+                drawBorderedRect(14, 12, pillW, 28, kColHudBg, kColEmeraldGlow, 1.5f);
+                vita2d_pgf_draw_text(font, 25, 31, kColText, 0.74f, hud);
             }
 
             // Subtle touch shoulder feedback badges when touching L2/R2/L3/R3
@@ -639,6 +724,24 @@ int main(int, char**) {
 
             drawTopBar(font, app, getLocalIpv4());
 
+            // Global glowing OTA Self-Update Banner whenever an update is available or installing
+            const VitaUpdateStatus upd = updater.status();
+            const bool showUpdBanner = upd.updateAvailable || upd.installing || upd.readyToReboot;
+            const float contentYOffset = showUpdBanner ? 34.0f : 0.0f;
+            if (showUpdBanner) {
+                drawBorderedRect(28, 60, 904, 30, kColEmerald, kColEmeraldGlow, 1.5f);
+                if (upd.installing) {
+                    const float barW = 898.0f * (upd.downloadPct / 100.0f);
+                    vita2d_draw_rectangle(31, 63, barW, 24, RGBA8(46, 200, 102, 120));
+                    vita2d_pgf_draw_text(font, 42, 81, kColWhite, 0.80f, upd.message.c_str());
+                } else if (upd.readyToReboot) {
+                    vita2d_pgf_draw_text(font, 42, 81, kColWhite, 0.82f, upd.message.c_str());
+                } else {
+                    std::string btxt = upd.message + "   Press [Triangle] to download, verify SHA-256 & auto-reboot!";
+                    vita2d_pgf_draw_text(font, 42, 81, kColWhite, 0.80f, btxt.c_str());
+                }
+            }
+
             if (!signedIn) {
                 // Microsoft OAuth Device Code + Scannable QR Screen!
                 drawBorderedRect(60, 82, 840, 400, kColSurface, kColBorder, 2.0f);
@@ -672,12 +775,12 @@ int main(int, char**) {
                 }
                 drawBottomBar(font, "[X] Sign in with Xbox   |   PS Button: Home / Exit");
             } else if (app.activeTab == UiTab::Consoles) {
-                vita2d_pgf_draw_text(font, 28, 92, kColWhite, 1.15f, "Your Xbox Consoles");
-                vita2d_pgf_draw_text(font, 28, 118, kColTextMuted, 0.82f, consolesStatus.c_str());
+                vita2d_pgf_draw_text(font, 28, 92 + contentYOffset, kColWhite, 1.12f, "Your Xbox Consoles");
+                vita2d_pgf_draw_text(font, 28, 116 + contentYOffset, kColTextMuted, 0.80f, consolesStatus.c_str());
 
                 if (consolesCopy.empty()) {
-                    drawBorderedRect(28, 140, 904, 140, kColSurface, kColBorder, 2.0f);
-                    vita2d_pgf_draw_text(font, 56, 198, kColText, 0.95f,
+                    drawBorderedRect(28, 134 + contentYOffset, 904, 140, kColSurface, kColBorder, 2.0f);
+                    vita2d_pgf_draw_text(font, 56, 192 + contentYOffset, kColText, 0.95f,
                                          consolesBusy ? "Refreshing consoles from Xbox Live..."
                                                       : "No consoles listed yet. Press [Square] to refresh.");
                 } else {
@@ -685,53 +788,70 @@ int main(int, char**) {
                     for (int i = 0; i < maxVis; ++i) {
                         const auto& c = consolesCopy[i];
                         const bool sel = (app.selectedConsoleIdx == i);
-                        const float cy = 136.0f + i * 86.0f;
-                        drawBorderedRect(28, cy, 904, 74, sel ? kColSurfaceHi : kColSurface,
+                        const float cy = 132.0f + contentYOffset + i * 82.0f;
+                        drawBorderedRect(28, cy, 904, 72, sel ? kColSurfaceHi : kColSurface,
                                          sel ? kColEmeraldGlow : kColBorder, sel ? 2.5f : 1.5f);
-                        vita2d_pgf_draw_text(font, 48, cy + 32, kColWhite, 1.10f, c.deviceName.c_str());
-                        vita2d_pgf_draw_textf(font, 48, cy + 58, kColTextMuted, 0.80f,
+                        vita2d_pgf_draw_text(font, 48, cy + 30, kColWhite, 1.08f, c.deviceName.c_str());
+                        vita2d_pgf_draw_textf(font, 48, cy + 56, kColTextMuted, 0.78f,
                                               "%s   |   Power: %s   |   ID: %s",
                                               c.consoleType.c_str(), c.powerState.c_str(), c.serverId.c_str());
                         if (sel) {
-                            drawBorderedRect(746, cy + 16, 166, 42, kColEmerald, kColEmeraldGlow, 2.0f);
-                            vita2d_pgf_draw_text(font, 766, cy + 44, kColWhite, 0.92f, "[X] Stream");
+                            drawBorderedRect(746, cy + 15, 166, 42, kColEmerald, kColEmeraldGlow, 2.0f);
+                            vita2d_pgf_draw_text(font, 766, cy + 43, kColWhite, 0.92f, "[X] Stream");
                         }
                     }
                 }
-                drawBottomBar(font, "[D-Pad] Select   |   [X] Connect & Stream   |   [Square] Refresh   |   [L]/[R] Switch Tab");
+                drawBottomBar(font, "[D-Pad] Select   |   [X] Stream   |   [Square] Refresh   |   [L]/[R] Tab");
             } else if (app.activeTab == UiTab::Settings) {
-                vita2d_pgf_draw_text(font, 28, 92, kColWhite, 1.15f, "Vita Streaming Settings");
+                std::string tuneTxt;
+                {
+                    std::lock_guard<std::mutex> lock(app.dataMutex);
+                    tuneTxt = app.autoTuneSummary;
+                }
+                vita2d_pgf_draw_text(font, 28, 86 + contentYOffset, kColWhite, 1.05f, "Vita Streaming Settings (Auto-Saved)");
 
-                std::string vals[5] = {
-                    std::to_string(app.config.video.maxBitrateKbps / 1000u) + " Mbps (720p H.264 HW)",
+                const char* jitterNames[3] = {"1 Frame (Ultra-Low Latency)", "2 Frames (Balanced 2.4 GHz)", "3 Frames (Smooth Weak Wi-Fi)"};
+                const int jIdx = std::clamp(app.config.video.jitterBufferMaxFrames - 1, 0, 2);
+
+                std::string updVal = upd.updateAvailable
+                                         ? (upd.message + " [X=Install | Sq=SignOut]")
+                                         : (upd.message + " [X=Check | Sq=SignOut]");
+
+                std::string vals[7] = {
+                    tuneTxt,
+                    std::to_string(app.config.video.maxBitrateKbps / 1000u) + " Mbps (Adaptive REMB + NACK)",
+                    jitterNames[jIdx],
                     (app.touchMode == TouchShoulderMode::RearTouch4Zone)
                         ? "Rear Touchpad (Top=LT/RT, Bottom=LS/RS)"
                         : "Front Screen Corners (LT/RT/LS/RS)",
                     std::to_string(static_cast<int>(std::round(app.config.audio.volume * 100.0f))) + "%",
-                    app.config.showPerfHud ? "Visible" : "Hidden",
-                    "Sign out & clear encrypted vault",
+                    app.config.showPerfHud ? "Visible (FPS, Mbps, REMB, NACK)" : "Hidden",
+                    updVal,
                 };
-                const char* labels[5] = {
+                const char* labels[7] = {
+                    "Auto-Tune (Vita Wi-Fi)",
                     "Target Video Bitrate",
+                    "Jitter Buffer Depth",
                     "L2 / R2 / L3 / R3 Mapping",
                     "Audio Volume",
                     "Performance HUD",
-                    "Account",
+                    "Updates & Account",
                 };
 
-                for (int i = 0; i < 5; ++i) {
-                    const float sy = 122.0f + i * 68.0f;
+                const float rowStep = showUpdBanner ? 48.0f : 52.0f;
+                const float rowH = showUpdBanner ? 42.0f : 46.0f;
+                for (int i = 0; i < 7; ++i) {
+                    const float sy = 102.0f + contentYOffset + i * rowStep;
                     const bool sel = (app.selectedSettingIdx == i);
-                    drawBorderedRect(28, sy, 904, 58, sel ? kColSurfaceHi : kColSurface,
+                    drawBorderedRect(28, sy, 904, rowH, sel ? kColSurfaceHi : kColSurface,
                                      sel ? kColEmeraldGlow : kColBorder, sel ? 2.5f : 1.5f);
-                    vita2d_pgf_draw_text(font, 48, sy + 36, kColWhite, 0.95f, labels[i]);
-                    vita2d_pgf_draw_text(font, 420, sy + 36,
-                                         (i == 4 && sel) ? kColErr : kColEmeraldGlow, 0.92f, vals[i].c_str());
+                    vita2d_pgf_draw_text(font, 44, sy + rowH * 0.65f, kColWhite, 0.88f, labels[i]);
+                    vita2d_pgf_draw_text(font, 360, sy + rowH * 0.65f,
+                                         (i == 6 && upd.updateAvailable) ? kColWarn : kColEmeraldGlow,
+                                         0.82f, vals[i].c_str());
                 }
 
-                vita2d_pgf_draw_text(font, 28, 480, kColTextMuted, 0.78f,
-                                     "In-Stream Combos:  SELECT+START = Overlay   |   SELECT+L = Xbox Guide   |   SELECT+R = Perf HUD");
-                drawBottomBar(font, "[Up/Down] Select   |   [Left/Right] Adjust   |   [X] Toggle/Apply   |   [L]/[R] Switch Tab");
+                drawBottomBar(font, "[Up/Down] Select   |   [Left/Right] Adjust   |   [X] Run/Toggle   |   [Square] Sign Out");
             } else if (app.activeTab == UiTab::Logs) {
                 vita2d_pgf_draw_text(font, 28, 92, kColWhite, 1.15f, "Diagnostic Logs (ux0:data/XcitedStream/xcited_vita.log)");
                 drawBorderedRect(28, 108, 904, 386, kColSurface, kColBorder, 1.5f);
@@ -768,6 +888,7 @@ int main(int, char**) {
     stopActiveStream();
     joinThread(authThread);
     joinThread(consolesThread);
+    joinThread(autoTuneThread);
 
     if (font) vita2d_free_pgf(font);
     vita2d_fini();

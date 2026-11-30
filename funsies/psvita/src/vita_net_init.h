@@ -15,6 +15,9 @@ std::string getLocalIpv4();
 // Returns true if Wi-Fi is connected and has an IPv4 address.
 bool isNetworkConnected();
 
+// Returns live PS Vita Wi-Fi signal strength (0..100%), or -1 if unavailable.
+int getWifiRssiPercent();
+
 // Ensures ux0:data/XcitedStream exists.
 void ensureDataDir();
 

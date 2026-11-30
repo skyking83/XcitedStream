@@ -98,8 +98,10 @@ Since the PS Vita has `L` and `R` bumpers (no physical `L2`/`R2`/`L3`/`R3`), Xci
 ## Technical Highlights (How It Works)
 
 - **Shared Protocol Core:** Reuses XcitedStream's exact `XboxAuth`, `GssvClient`, `SdpUtils` (including Xbox Teredo IPv6 → direct IPv4 LAN expansion), `InputPacketBuilder`, `H264RtpDepacketizer`, and `QrCode` C++20 modules.
-- **Custom Vita WebRTC Engine (`src/vita_webrtc.cpp`):** Built directly over `SceNet` non-blocking UDP + OpenSSL DTLS 1.2 (`SRTP_AES128_CM_SHA1_80` + `EXTRACTOR-dtls_srtp`) + RFC 5389 STUN/ICE + RFC 3711 AES-128-CM SRTP + RFC 4960 SCTP + RFC 8832 DCEP.
-- **Hardware H.264 Video (`src/vita_decoder.cpp`):** Uses Sony's `SceVideodec` / `SceAvcdec` hardware decoder outputting `RGBA8888` directly into double-buffered `vita2d_texture` GPU memory (zero-copy!).
+- **Custom Vita WebRTC Engine (`src/vita_webrtc.cpp`):** Built directly over `SceNet` non-blocking UDP (1 MB receive buffer) + OpenSSL DTLS 1.2 (`SRTP_AES128_CM_SHA1_80`) + RFC 5389 STUN/ICE + RFC 3711 SRTP/SRTCP (with **RTCP REMB**, **PLI**, **RFC 4585 NACK**, and adaptive 2.4 GHz Wi-Fi bitrate recovery) + RFC 4960 SCTP + RFC 8832 DCEP.
+- **Async Hardware H.264 Video (`src/vita_decoder.cpp`):** Runs Sony's `SceVideodec` / `SceAvcdec` hardware decoder on its own dedicated `sceKernelCreateThread` worker (so UDP packets never stall during decode!) outputting hardware-scaled `960×544` `RGBA8888` directly into double-buffered `vita2d_texture` GPU memory.
+- **Built-In PS Vita Auto-Tuner (`src/vita_autotuner.cpp`):** Samples Sony's native live Wi-Fi RSSI % (`SceNetCtl`) + network RTT to automatically tune bitrate (3–8 Mbps) and jitter buffer depth, saving preferences to `ux0:data/XcitedStream/config.json`.
+- **1-Button In-App OTA Self-Updater (`src/vita_updater.cpp`):** Checks `vita-latest` on GitHub Releases automatically, displays a top update banner, verifies the `.vpk` SHA-256 checksum, atomically extracts the new `eboot.bin` to `ux0:app/XCIT00001/`, and hot-reboots straight into the new build via `sceAppMgrLoadExec` — no PC or FTP needed after initial install!
 - **Hardware Clock Boost:** Automatically sets Vita clocks to `444 MHz CPU / 222 MHz GPU` while running for smooth 720p streaming.
 - **Zero Plugin Hassle:** Uses `libvita2d` + built-in Sony PGF font (no `vitaGL` / `libshacccg.suprx` needed) and bundles Mozilla `cacert.pem` inside `app0:cacert.pem` (no `iTLS-Enso` needed).
 - **Wi-Fi Tip:** The PS Vita only has 2.4 GHz 802.11n Wi-Fi — for best results, wire your Xbox via Ethernet and keep bitrate at **6–10 Mbps** in Settings.

@@ -14,7 +14,7 @@ namespace xcited::vita {
 namespace {
 constexpr int kSampleRate = 48000;
 constexpr int kChannels = 2;
-constexpr int kGrainFrames = 1024;                    // ~21.3 ms per SceAudioOut grain
+constexpr int kGrainFrames = 512;                     // ~10.6 ms low-latency SceAudioOut grain
 constexpr int kGrainSamples = kGrainFrames * kChannels;
 constexpr size_t kRingCapacity = 48000 * 2 / 4;       // ~250 ms max buffer
 } // namespace

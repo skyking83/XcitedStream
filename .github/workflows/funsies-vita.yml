@@ -48,9 +48,11 @@ jobs:
       - name: Configure & Build XcitedStream-vita.vpk
         run: |
           set -eu
+          SHORT_SHA="$(printf '%.7s' "$GITHUB_SHA")"
           cmake -S funsies/psvita -B funsies/psvita/build \
             -DCMAKE_TOOLCHAIN_FILE="$VITASDK/share/vita.toolchain.cmake" \
-            -DCMAKE_BUILD_TYPE=Release
+            -DCMAKE_BUILD_TYPE=Release \
+            -DXCITED_VITA_GIT_SHA="$SHORT_SHA"
           cmake --build funsies/psvita/build -j"$(nproc)"
 
       - name: Verify VPK contents & generate checksum

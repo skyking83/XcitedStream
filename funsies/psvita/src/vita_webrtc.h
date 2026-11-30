@@ -38,6 +38,7 @@ public:
 
     void requestKeyframe(bool ifr = true);
     void sendGuideButtonPulse();
+    void setTargetBitrateKbps(uint32_t kbps);
 
     SessionState state() const { return state_.load(); }
     std::string statusText() const;
@@ -60,6 +61,7 @@ private:
     std::atomic<bool> stopRequested_{false};
     std::atomic<bool> keyframeRequested_{false};
     std::atomic<bool> guidePulsePending_{false};
+    std::atomic<uint32_t> targetBitrateKbps_{6000};
 
     mutable std::mutex statusMutex_;
     std::string statusText_ = "Idle";

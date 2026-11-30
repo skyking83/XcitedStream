@@ -274,17 +274,36 @@ bool VitaHardwareDecoder::init(uint32_t maxWidth, uint32_t maxHeight) {
     hasFrame_ = false;
     frontIndex_ = 0;
     framesDecoded_.store(0);
+    framesDroppedQueue_.store(0);
     decodedWidth_.store(0);
     decodedHeight_.store(0);
-    initialized_ = true;
+    initialized_.store(true);
 
-    LOG_INFO("VitaDec", "PS Vita HW H.264 decoder ready (" + std::to_string(maxWidth_) + "x" +
+    // Start dedicated high-priority hardware decode worker so WebRTC UDP socket NEVER stalls!
+    queueSema_ = sceKernelCreateSema("XcitedDecQ", 0, 0, 16, nullptr);
+    running_.store(true);
+    decodeThread_.start("XcitedDecode", [this]() { decodeThreadLoop(); }, 256 * 1024, 0x60);
+
+    LOG_INFO("VitaDec", "PS Vita async HW H.264 decoder ready (" + std::to_string(maxWidth_) + "x" +
                             std::to_string(maxHeight_) + ", refBuf=" + std::to_string(frameBufSize_ / 1024u) + " KB)");
     return true;
 }
 
 void VitaHardwareDecoder::shutdown() {
-    initialized_ = false;
+    running_.store(false);
+    initialized_.store(false);
+    if (queueSema_ >= 0) {
+        sceKernelSignalSema(queueSema_, 1);
+    }
+    decodeThread_.join();
+    if (queueSema_ >= 0) {
+        sceKernelDeleteSema(queueSema_);
+        queueSema_ = -1;
+    }
+    {
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        queue_.clear();
+    }
 
     if (decoderCtrl_) {
         auto* ctrl = static_cast<SceAvcdecCtrl*>(decoderCtrl_);
@@ -320,7 +339,52 @@ void VitaHardwareDecoder::shutdown() {
     }
 }
 
-bool VitaHardwareDecoder::decodeAccessUnit(const uint8_t* annexBData, size_t size) {
+void VitaHardwareDecoder::enqueueAccessUnit(const uint8_t* annexBData, size_t size, bool isKeyframe) {
+    if (!initialized_.load() || !annexBData || size == 0) return;
+    {
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        // Keep queue razor-thin (max 3 frames); on keyframe flush stale backlog immediately!
+        if (isKeyframe && !queue_.empty()) {
+            framesDroppedQueue_.fetch_add(queue_.size());
+            queue_.clear();
+        } else if (queue_.size() >= 3) {
+            queue_.pop_front();
+            framesDroppedQueue_.fetch_add(1);
+        }
+        QueuedAu item;
+        item.data.assign(annexBData, annexBData + size);
+        item.isKeyframe = isKeyframe;
+        queue_.push_back(std::move(item));
+    }
+    if (queueSema_ >= 0) {
+        sceKernelSignalSema(queueSema_, 1);
+    }
+}
+
+void VitaHardwareDecoder::decodeThreadLoop() {
+    while (running_.load()) {
+        if (queueSema_ >= 0) {
+            SceUInt timeout = 50000; // 50 ms
+            sceKernelWaitSema(queueSema_, 1, &timeout);
+        } else {
+            sceKernelDelayThread(2000);
+        }
+        if (!running_.load()) break;
+
+        while (running_.load()) {
+            QueuedAu item;
+            {
+                std::lock_guard<std::mutex> lock(queueMutex_);
+                if (queue_.empty()) break;
+                item = std::move(queue_.front());
+                queue_.pop_front();
+            }
+            decodeAccessUnitNow(item.data.data(), item.data.size());
+        }
+    }
+}
+
+bool VitaHardwareDecoder::decodeAccessUnitNow(const uint8_t* annexBData, size_t size) {
     if (!initialized_ || !decoderCtrl_ || !esBufPtr_ || !annexBData || size == 0) {
         return false;
     }

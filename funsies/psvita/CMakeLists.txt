@@ -31,6 +31,7 @@ set(JSON_BuildTests OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(nlohmann_json)
 
 set(XCITED_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+set(XCITED_VITA_GIT_SHA "dev" CACHE STRING "Short git commit SHA embedded for OTA self-updater")
 
 add_executable(${PROJECT_NAME}
   # PS Vita platform & native streaming engine
@@ -41,6 +42,8 @@ add_executable(${PROJECT_NAME}
   src/vita_audio.cpp
   src/vita_input.cpp
   src/vita_webrtc.cpp
+  src/vita_autotuner.cpp
+  src/vita_updater.cpp
 
   # Shared XcitedStream core / Xbox Live / GSSV / RTP / Input / QR modules
   ${XCITED_ROOT}/src/core/logger.cpp
@@ -59,6 +62,7 @@ target_include_directories(${PROJECT_NAME} PRIVATE
 
 target_compile_definitions(${PROJECT_NAME} PRIVATE
   XCITED_VITA=1
+  XCITED_VITA_GIT_SHA="${XCITED_VITA_GIT_SHA}"
 )
 
 target_compile_options(${PROJECT_NAME} PRIVATE

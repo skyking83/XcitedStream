@@ -103,6 +103,14 @@ bool isNetworkConnected() {
     return state == SCE_NETCTL_STATE_CONNECTED;
 }
 
+int getWifiRssiPercent() {
+    SceNetCtlInfo info{};
+    if (sceNetCtlInetGetInfo(SCE_NETCTL_INFO_GET_RSSI_PERCENTAGE, &info) >= 0) {
+        return static_cast<int>(info.rssi_percentage);
+    }
+    return -1;
+}
+
 } // namespace xcited::vita
 
 namespace xcited {
@@ -197,6 +205,7 @@ void loadCaBundleOnce() {
             "Microsoft ECC Root",
             "USERTrust RSA",
             "USERTrust ECC",
+            "Sectigo Public Server",
             "ISRG Root X1",
             "GlobalSign Root CA",
         };
@@ -461,6 +470,7 @@ HttpDownloadResult HttpClient::downloadToFile(
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, static_cast<long>(timeoutMs));
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
     applyVitaTlsOptions(curl);
 
     const CURLcode rc = curl_easy_perform(curl);
