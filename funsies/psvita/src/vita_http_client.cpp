@@ -4,6 +4,7 @@
 
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
+#include <psp2/kernel/rng.h>
 #include <psp2/net/net.h>
 #include <psp2/net/netctl.h>
 #include <psp2/sysmodule.h>
@@ -12,6 +13,7 @@
 #include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/pem.h>
+#include <openssl/rand.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 
@@ -61,10 +63,17 @@ bool initNetwork() {
         LOG_DEBUG("VitaNet", "sceNetCtlInit returned: " + std::to_string(ctlRet));
     }
 
+    // Seed OpenSSL PRNG using Sony's hardware RNG (PS Vita has no /dev/urandom!)
+    uint8_t rngSeed[256]{};
+    for (size_t off = 0; off < sizeof(rngSeed); off += 64) {
+        sceKernelGetRandomNumber(rngSeed + off, 64);
+    }
+    RAND_seed(rngSeed, static_cast<int>(sizeof(rngSeed)));
+
     curl_global_init(CURL_GLOBAL_DEFAULT);
     g_netInitialized = true;
     LOG_INFO("VitaNet", "PS Vita SceNet + libcurl initialized (IP=" + getLocalIpv4() +
-                            ", " + std::string(curl_version()) + ")");
+                            ", RAND=" + std::to_string(RAND_status()) + ", " + std::string(curl_version()) + ")");
     return true;
 }
 
