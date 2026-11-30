@@ -1240,7 +1240,7 @@ void VitaWebRtcSession::runSession(XboxAuth* auth, std::string serverId, AppConf
         }
 
         SceNetSockaddrIn boundAddr{};
-        SceNetSocklen_t boundLen = sizeof(boundAddr);
+        unsigned int boundLen = sizeof(boundAddr);
         sceNetGetsockname(udpSock, reinterpret_cast<SceNetSockaddr*>(&boundAddr), &boundLen);
         const uint16_t localUdpPort = sceNetNtohs(boundAddr.sin_port);
         const std::string localIp = getLocalIpv4();
@@ -1307,7 +1307,7 @@ void VitaWebRtcSession::runSession(XboxAuth* auth, std::string serverId, AppConf
                     uint8_t buf[512];
                     while (steadyNowMs() - tStart < 350.0 && !stopRequested_.load()) {
                         SceNetSockaddrIn from{};
-                        SceNetSocklen_t flen = sizeof(from);
+                        unsigned int flen = sizeof(from);
                         const int n = sceNetRecvfrom(udpSock, buf, sizeof(buf), 0,
                                                      reinterpret_cast<SceNetSockaddr*>(&from), &flen);
                         if (n >= 20 && readBE16(buf) == kStunBindingResponse) {
@@ -1643,7 +1643,7 @@ void VitaWebRtcSession::runSession(XboxAuth* auth, std::string serverId, AppConf
             bool gotAnyPacket = false;
             for (int burst = 0; burst < 64; ++burst) {
                 SceNetSockaddrIn from{};
-                SceNetSocklen_t flen = sizeof(from);
+                unsigned int flen = sizeof(from);
                 const int n = sceNetRecvfrom(udpSock, rxBuf.data(), rxBuf.size(), 0,
                                              reinterpret_cast<SceNetSockaddr*>(&from), &flen);
                 if (n <= 0) break;

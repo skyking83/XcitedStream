@@ -66,6 +66,7 @@ target_compile_options(${PROJECT_NAME} PRIVATE
   -Wall
   -Wno-unused-parameter
   -Wno-sign-compare
+  -Wno-psabi
 )
 
 target_link_libraries(${PROJECT_NAME} PRIVATE
