@@ -1463,7 +1463,7 @@ void VitaWebRtcSession::runSession(XboxAuth* auth, std::string serverId, AppConf
                 {"safeAreaTop", 0},
                 {"safeAreaRight", 1280},
                 {"safeAreaBottom", 720},
-                {"supportsCustomResolution", true},
+                {"supportsCustomResolution", false},
             });
             sendMsg("/streaming/characteristics/clientdevicecapabilities", nlohmann::json::object());
             flushDtlsOut();

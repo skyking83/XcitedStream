@@ -399,7 +399,12 @@ bool VitaHardwareDecoder::decodeAccessUnit(const uint8_t* annexBData, size_t siz
         const uint32_t h = (sps.valid && sps.height > 0) ? sps.height : ((pic.frame.verticalSize > 0) ? pic.frame.verticalSize : maxHeight_);
         decodedWidth_.store(w);
         decodedHeight_.store(h);
-        framesDecoded_.fetch_add(1);
+        const uint64_t count = framesDecoded_.fetch_add(1) + 1;
+        if (count == 1) {
+            LOG_INFO("VitaDec", "FIRST HARDWARE-DECODED XBOX FRAME RENDERED (" +
+                                    std::to_string(w) + "x" + std::to_string(h) +
+                                    ", dec=" + std::to_string(lastDecodeMs_.load()) + " ms)!");
+        }
 
         std::lock_guard<std::mutex> lock(swapMutex_);
         frontIndex_ = backIdx;

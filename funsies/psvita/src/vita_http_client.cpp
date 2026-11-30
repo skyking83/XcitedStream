@@ -309,6 +309,34 @@ HttpResponse HttpClient::request(
         merged[k] = v;
     }
 
+    // Force Xbox Remote Play (xHome) to provision a 720p mobile stream instead of 1440p desktop,
+    // since the PS Vita hardware H.264 decoder (SceAvcdec) caps out at 1280x720!
+    std::string effectiveBody = body;
+    for (auto& [k, v] : merged) {
+        if (k == "X-MS-Device-Info") {
+            auto replaceAll = [](std::string& s, const std::string& from, const std::string& to) {
+                size_t pos = 0;
+                while ((pos = s.find(from, pos)) != std::string::npos) {
+                    s.replace(pos, from.size(), to);
+                    pos += to.size();
+                }
+            };
+            replaceAll(v, "\"name\":\"windows\"", "\"name\":\"android\"");
+            replaceAll(v, "\"ver\":\"10.0.22631\"", "\"ver\":\"13.0\"");
+            replaceAll(v, "\"platform\":\"desktop\"", "\"platform\":\"mobile\"");
+            replaceAll(v, "\"model\":\"Windows Desktop\"", "\"model\":\"PS Vita\"");
+            replaceAll(v, "\"browserName\":\"edge\"", "\"browserName\":\"chrome\"");
+        }
+    }
+    if (url.find("/sessions/home/play") != std::string::npos ||
+        url.find("/sessions/cloud/play") != std::string::npos) {
+        const size_t pos = effectiveBody.find("\"osName\":\"windows\"");
+        if (pos != std::string::npos) {
+            effectiveBody.replace(pos, 18, "\"osName\":\"android\"");
+            LOG_INFO("VitaNet", "Requested 720p Android/mobile xHome stream profile for PS Vita HW decoder");
+        }
+    }
+
     struct curl_slist* slist = nullptr;
     bool hasUserAgent = false;
     bool hasExpect = false;
@@ -342,19 +370,19 @@ HttpResponse HttpClient::request(
 
     if (method == "POST") {
         curl_easy_setopt(curl, CURLOPT_POST, 1L);
-        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.data());
-        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(body.size()));
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, effectiveBody.data());
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(effectiveBody.size()));
     } else if (method == "DELETE") {
         curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "DELETE");
-        if (!body.empty()) {
-            curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.data());
-            curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(body.size()));
+        if (!effectiveBody.empty()) {
+            curl_easy_setopt(curl, CURLOPT_POSTFIELDS, effectiveBody.data());
+            curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(effectiveBody.size()));
         }
     } else if (method != "GET") {
         curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method.c_str());
-        if (!body.empty()) {
-            curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.data());
-            curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(body.size()));
+        if (!effectiveBody.empty()) {
+            curl_easy_setopt(curl, CURLOPT_POSTFIELDS, effectiveBody.data());
+            curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(effectiveBody.size()));
         }
     }
 
