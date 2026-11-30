@@ -34,6 +34,7 @@ public:
 
 private:
     std::atomic<bool> initialized_{false};
+    bool videodecLibInitialized_ = false;
     uint32_t maxWidth_ = 1280;
     uint32_t maxHeight_ = 720;
 

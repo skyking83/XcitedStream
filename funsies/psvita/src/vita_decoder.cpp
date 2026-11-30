@@ -49,6 +49,7 @@ bool VitaHardwareDecoder::init(uint32_t maxWidth, uint32_t maxHeight) {
         LOG_ERROR("VitaDec", "sceVideodecInitLibrary failed: " + std::to_string(libRet));
         return false;
     }
+    videodecLibInitialized_ = true;
 
     SceAvcdecQueryDecoderInfo decInfo{};
     decInfo.horizontal = maxWidth_;
@@ -59,19 +60,17 @@ bool VitaHardwareDecoder::init(uint32_t maxWidth, uint32_t maxHeight) {
     const int qRet = sceAvcdecQueryDecoderMemSize(SCE_VIDEODEC_TYPE_HW_AVCDEC, &decInfo, &outInfo);
     if (qRet < 0) {
         LOG_ERROR("VitaDec", "sceAvcdecQueryDecoderMemSize failed: " + std::to_string(qRet));
-        sceVideodecTermLibrary(SCE_VIDEODEC_TYPE_HW_AVCDEC);
+        shutdown();
         return false;
     }
 
-    // Allocate decoder reference frame memory (1 MB aligned, CDRAM preferred, PHYCONT fallback)
+    // Sony's hardware VPU (SceAvcdec) strictly requires PHYCONT non-cached main RAM
+    // (1 MB aligned) for reference frameBuf — CDRAM is rejected with 0x80620009!
     frameBufSize_ = alignUp(outInfo.frameMemSize, 1024u * 1024u);
-    frameBufUid_ = sceKernelAllocMemBlock("XcitedAvcFrame", SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, frameBufSize_, nullptr);
+    frameBufUid_ = sceKernelAllocMemBlock("XcitedAvcFrame", SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW, frameBufSize_, nullptr);
     if (frameBufUid_ < 0) {
-        frameBufUid_ = sceKernelAllocMemBlock("XcitedAvcFrame", SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW, frameBufSize_, nullptr);
-    }
-    if (frameBufUid_ < 0) {
-        LOG_ERROR("VitaDec", "Failed to allocate AVC frame buffer (" + std::to_string(frameBufSize_) + " bytes)");
-        sceVideodecTermLibrary(SCE_VIDEODEC_TYPE_HW_AVCDEC);
+        LOG_ERROR("VitaDec", "Failed to allocate PHYCONT AVC frame buffer (" + std::to_string(frameBufSize_) + " bytes, err=" + std::to_string(frameBufUid_) + ")");
+        shutdown();
         return false;
     }
     sceKernelGetMemBlockBase(frameBufUid_, &frameBufPtr_);
@@ -90,11 +89,13 @@ bool VitaHardwareDecoder::init(uint32_t maxWidth, uint32_t maxHeight) {
 
     auto* ctrl = new SceAvcdecCtrl{};
     ctrl->frameBuf.pBuf = frameBufPtr_;
-    ctrl->frameBuf.size = frameBufSize_;
+    ctrl->frameBuf.size = outInfo.frameMemSize;
 
     const int cRet = sceAvcdecCreateDecoder(SCE_VIDEODEC_TYPE_HW_AVCDEC, ctrl, &decInfo);
     if (cRet < 0) {
-        LOG_ERROR("VitaDec", "sceAvcdecCreateDecoder failed: " + std::to_string(cRet));
+        LOG_ERROR("VitaDec", "sceAvcdecCreateDecoder failed: " + std::to_string(cRet) +
+                                 " (queried=" + std::to_string(outInfo.frameMemSize) +
+                                 ", alloc=" + std::to_string(frameBufSize_) + ")");
         delete ctrl;
         shutdown();
         return false;
@@ -132,7 +133,10 @@ void VitaHardwareDecoder::shutdown() {
         sceAvcdecDeleteDecoder(ctrl);
         delete ctrl;
         decoderCtrl_ = nullptr;
+    }
+    if (videodecLibInitialized_) {
         sceVideodecTermLibrary(SCE_VIDEODEC_TYPE_HW_AVCDEC);
+        videodecLibInitialized_ = false;
     }
 
     {

@@ -26,8 +26,8 @@
 #include <string>
 #include <vector>
 
-// Increase PS Vita main thread stack & libc heap for OpenSSL DTLS + JSON + H.264 depacketizer
-unsigned int _newlib_heap_size_user = 96 * 1024 * 1024; // 96 MB heap (leaves plenty for SceVideodec CDRAM/PHYCONT)
+// Leave plenty of contiguous physical main RAM for SceAvcdec PHYCONT frame buffers (~20 MB)
+unsigned int _newlib_heap_size_user = 64 * 1024 * 1024;
 unsigned int sceUserMainThreadStackSize = 1 * 1024 * 1024;
 
 using namespace xcited;
