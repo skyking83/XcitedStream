@@ -1,0 +1,147 @@
+#include "vita_audio.h"
+#include "core/logger.h"
+
+#include <psp2/audioout.h>
+#include <psp2/kernel/threadmgr.h>
+#include <opus/opus.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+namespace xcited::vita {
+
+namespace {
+constexpr int kSampleRate = 48000;
+constexpr int kChannels = 2;
+constexpr int kGrainFrames = 1024;                    // ~21.3 ms per SceAudioOut grain
+constexpr int kGrainSamples = kGrainFrames * kChannels;
+constexpr size_t kRingCapacity = 48000 * 2 / 4;       // ~250 ms max buffer
+} // namespace
+
+VitaAudio::~VitaAudio() {
+    stop();
+}
+
+bool VitaAudio::start() {
+    if (running_.load()) return true;
+
+    int err = 0;
+    decoder_ = opus_decoder_create(kSampleRate, kChannels, &err);
+    if (!decoder_ || err != OPUS_OK) {
+        LOG_ERROR("VitaAudio", "opus_decoder_create failed: " + std::to_string(err));
+        return false;
+    }
+
+    port_ = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_BGM, kGrainFrames, kSampleRate, SCE_AUDIO_OUT_MODE_STEREO);
+    if (port_ < 0) {
+        LOG_ERROR("VitaAudio", "sceAudioOutOpenPort failed: " + std::to_string(port_));
+        opus_decoder_destroy(decoder_);
+        decoder_ = nullptr;
+        return false;
+    }
+
+    int vols[2] = {SCE_AUDIO_VOLUME_0DB, SCE_AUDIO_VOLUME_0DB};
+    sceAudioOutSetVolume(port_, static_cast<SceAudioOutChannelFlag>(SCE_AUDIO_VOLUME_FLAG_L_CH | SCE_AUDIO_VOLUME_FLAG_R_CH), vols);
+
+    {
+        std::lock_guard<std::mutex> lock(ringMutex_);
+        ring_.assign(kRingCapacity, 0);
+        readPos_ = 0;
+        writePos_ = 0;
+        available_ = 0;
+    }
+
+    running_.store(true);
+    thread_ = std::thread(&VitaAudio::audioLoop, this);
+    LOG_INFO("VitaAudio", "Opus 48kHz stereo -> SceAudioOut started");
+    return true;
+}
+
+void VitaAudio::stop() {
+    running_.store(false);
+    if (thread_.joinable()) {
+        thread_.join();
+    }
+    if (port_ >= 0) {
+        sceAudioOutReleasePort(port_);
+        port_ = -1;
+    }
+    if (decoder_) {
+        opus_decoder_destroy(decoder_);
+        decoder_ = nullptr;
+    }
+}
+
+void VitaAudio::setVolume(float vol) {
+    volume_.store(std::clamp(vol, 0.0f, 1.0f));
+}
+
+void VitaAudio::setMuted(bool muted) {
+    muted_.store(muted);
+}
+
+void VitaAudio::pushOpusPacket(const uint8_t* data, size_t size) {
+    if (!running_.load() || !decoder_ || !data || size == 0) return;
+
+    int16_t pcm[2880 * kChannels]; // up to 60ms Opus frame
+    const int frames = opus_decode(decoder_, data, static_cast<opus_int32>(size), pcm, 2880, 0);
+    if (frames <= 0) return;
+
+    const size_t numSamples = static_cast<size_t>(frames) * kChannels;
+    std::lock_guard<std::mutex> lock(ringMutex_);
+    if (ring_.empty()) return;
+
+    // Low-latency drift guard: if ring builds > 100ms, drop oldest audio
+    constexpr size_t kMaxLowLatencySamples = (kSampleRate / 10) * kChannels;
+    if (available_ + numSamples > kMaxLowLatencySamples) {
+        const size_t toDrop = (available_ + numSamples) - (kSampleRate / 25) * kChannels;
+        const size_t clampedDrop = std::min(toDrop, available_);
+        readPos_ = (readPos_ + clampedDrop) % ring_.size();
+        available_ -= clampedDrop;
+    }
+
+    for (size_t i = 0; i < numSamples; ++i) {
+        if (available_ == ring_.size()) {
+            readPos_ = (readPos_ + 1) % ring_.size();
+            available_--;
+        }
+        ring_[writePos_] = pcm[i];
+        writePos_ = (writePos_ + 1) % ring_.size();
+        available_++;
+    }
+}
+
+void VitaAudio::audioLoop() {
+    std::vector<int16_t> out(kGrainSamples, 0);
+    while (running_.load()) {
+        {
+            std::lock_guard<std::mutex> lock(ringMutex_);
+            const size_t toRead = std::min<size_t>(available_, kGrainSamples);
+            for (size_t i = 0; i < toRead; ++i) {
+                out[i] = ring_[readPos_];
+                readPos_ = (readPos_ + 1) % ring_.size();
+            }
+            available_ -= toRead;
+            if (toRead < kGrainSamples) {
+                std::memset(out.data() + toRead, 0, (kGrainSamples - toRead) * sizeof(int16_t));
+            }
+        }
+
+        const bool muted = muted_.load();
+        const float vol = muted ? 0.0f : volume_.load();
+        if (vol < 0.999f) {
+            for (int i = 0; i < kGrainSamples; ++i) {
+                out[i] = static_cast<int16_t>(out[i] * vol);
+            }
+        }
+
+        if (port_ >= 0) {
+            sceAudioOutOutput(port_, out.data());
+        } else {
+            sceKernelDelayThread(10000);
+        }
+    }
+}
+
+} // namespace xcited::vita

@@ -240,3 +240,10 @@ Highlight your Xbox console card and press **A** (**Stream Now** or **Wake & Str
   - **Flatpak / `.deb` / `.rpm` / AppImage:** `~/.config/XcitedStream/xcitedstream.log` *(Flatpak: `~/.var/app/io.github.skyking83.XcitedStream/config/XcitedStream/xcitedstream.log`)*
   - **Windows:** `data\xcitedstream.log` next to `XcitedStream.exe`
   - **macOS:** `~/Library/Application Support/XcitedStream/xcitedstream.log`
+
+---
+
+## Funsies *(Experimental Handheld Ports)*
+
+- **PlayStation Vita (`XCIT00001`):** Ridiculously fun experimental port featuring 720p hardware H.264 decoding (`SceVideodec`), zero-plugin `libvita2d` UI, scannable Microsoft OAuth QR sign-in, rear-touchpad `L2`/`R2`/`L3`/`R3` mapping, and **1-scan VitaShell QR installation**. See [**`funsies/psvita/README.md`**](funsies/psvita/README.md) for the QR code & setup guide!
+

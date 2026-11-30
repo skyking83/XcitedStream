@@ -1,0 +1,326 @@
+#include "core/http_client.h"
+#include "core/logger.h"
+#include "vita_net_init.h"
+
+#include <psp2/io/stat.h>
+#include <psp2/net/net.h>
+#include <psp2/net/netctl.h>
+#include <psp2/sysmodule.h>
+
+#include <curl/curl.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <vector>
+
+namespace xcited::vita {
+
+namespace {
+std::mutex g_netMutex;
+bool g_netInitialized = false;
+std::vector<uint8_t> g_netMemory;
+constexpr size_t kNetMemSize = 4 * 1024 * 1024; // 4 MB SceNet pool for TLS + WebRTC UDP
+} // namespace
+
+void ensureDataDir() {
+    sceIoMkdir("ux0:data", 0777);
+    sceIoMkdir("ux0:data/XcitedStream", 0777);
+}
+
+bool initNetwork() {
+    std::lock_guard<std::mutex> lock(g_netMutex);
+    if (g_netInitialized) return true;
+
+    sceSysmoduleLoadModule(SCE_SYSMODULE_NET);
+    sceSysmoduleLoadModule(SCE_SYSMODULE_SSL);
+    sceSysmoduleLoadModule(SCE_SYSMODULE_HTTP);
+
+    if (sceNetShowNetstat() == static_cast<int>(SCE_NET_ERROR_ENOTINIT)) {
+        g_netMemory.resize(kNetMemSize);
+        SceNetInitParam param{};
+        param.memory = g_netMemory.data();
+        param.size = static_cast<int>(g_netMemory.size());
+        param.flags = 0;
+        const int ret = sceNetInit(&param);
+        if (ret < 0 && ret != static_cast<int>(SCE_NET_ERROR_EALREADY)) {
+            LOG_ERROR("VitaNet", "sceNetInit failed: " + std::to_string(ret));
+            return false;
+        }
+    }
+
+    const int ctlRet = sceNetCtlInit();
+    if (ctlRet < 0 && ctlRet != static_cast<int>(SCE_NET_CTL_ERROR_NOT_TERMINATED)) {
+        LOG_WARN("VitaNet", "sceNetCtlInit returned: " + std::to_string(ctlRet));
+    }
+
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    g_netInitialized = true;
+    LOG_INFO("VitaNet", "PS Vita SceNet + libcurl initialized (IP=" + getLocalIpv4() + ")");
+    return true;
+}
+
+void shutdownNetwork() {
+    std::lock_guard<std::mutex> lock(g_netMutex);
+    if (!g_netInitialized) return;
+    curl_global_cleanup();
+    sceNetCtlTerm();
+    sceNetTerm();
+    g_netMemory.clear();
+    g_netInitialized = false;
+}
+
+std::string getLocalIpv4() {
+    SceNetCtlInfo info{};
+    if (sceNetCtlInetGetInfo(SCE_NETCTL_INFO_GET_IP_ADDRESS, &info) >= 0) {
+        if (info.ip_address[0] != '\0') {
+            return std::string(info.ip_address);
+        }
+    }
+    return {};
+}
+
+bool isNetworkConnected() {
+    int state = 0;
+    if (sceNetCtlInetGetState(&state) < 0) return false;
+    return state == SCE_NETCTL_STATE_CONNECTED;
+}
+
+} // namespace xcited::vita
+
+namespace xcited {
+
+namespace {
+
+size_t curlWriteToString(void* contents, size_t size, size_t nmemb, void* userp) {
+    const size_t total = size * nmemb;
+    auto* out = static_cast<std::string*>(userp);
+    out->append(static_cast<const char*>(contents), total);
+    return total;
+}
+
+struct FileDownloadCtx {
+    FILE* fp = nullptr;
+    uint64_t written = 0;
+    bool cancelled = false;
+    std::function<bool(uint64_t, uint64_t)> progressCb;
+};
+
+size_t curlWriteToFile(void* contents, size_t size, size_t nmemb, void* userp) {
+    const size_t total = size * nmemb;
+    auto* ctx = static_cast<FileDownloadCtx*>(userp);
+    if (!ctx || !ctx->fp) return 0;
+    const size_t n = std::fwrite(contents, 1, total, ctx->fp);
+    ctx->written += n;
+    return n;
+}
+
+int curlProgressCallback(void* clientp, curl_off_t dltotal, curl_off_t dlnow, curl_off_t, curl_off_t) {
+    auto* ctx = static_cast<FileDownloadCtx*>(clientp);
+    if (ctx && ctx->progressCb) {
+        if (!ctx->progressCb(static_cast<uint64_t>(dlnow), static_cast<uint64_t>(dltotal))) {
+            ctx->cancelled = true;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+bool fileExists(const char* path) {
+    SceIoStat st{};
+    return sceIoGetstat(path, &st) >= 0;
+}
+
+void applyVitaTlsOptions(CURL* curl) {
+    // Use our bundled Mozilla CA bundle inside the VPK so HTTPS works on ALL Vitas
+    // even without iTLS-Enso installed!
+    if (fileExists("app0:cacert.pem")) {
+        curl_easy_setopt(curl, CURLOPT_CAINFO, "app0:cacert.pem");
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+    } else if (fileExists("ux0:data/XcitedStream/cacert.pem")) {
+        curl_easy_setopt(curl, CURLOPT_CAINFO, "ux0:data/XcitedStream/cacert.pem");
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+    } else {
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    }
+}
+
+} // namespace
+
+HttpClient::HttpClient() {
+    vita::initNetwork();
+}
+
+HttpClient::~HttpClient() = default;
+
+void HttpClient::setDefaultHeader(const std::string& key, const std::string& value) {
+    defaultHeaders_[key] = value;
+}
+
+void HttpClient::clearDefaultHeader(const std::string& key) {
+    defaultHeaders_.erase(key);
+}
+
+HttpResponse HttpClient::request(
+    const std::string& method,
+    const std::string& url,
+    const std::string& body,
+    const std::map<std::string, std::string>& headers,
+    uint32_t timeoutMs,
+    bool followRedirects) {
+
+    HttpResponse resp;
+    CURL* curl = curl_easy_init();
+    if (!curl) {
+        resp.error = "curl_easy_init failed";
+        return resp;
+    }
+
+    std::map<std::string, std::string> merged = defaultHeaders_;
+    for (const auto& [k, v] : headers) {
+        merged[k] = v;
+    }
+
+    struct curl_slist* slist = nullptr;
+    bool hasUserAgent = false;
+    bool hasExpect = false;
+    for (const auto& [k, v] : merged) {
+        std::string lower = k;
+        std::transform(lower.begin(), lower.end(), lower.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (lower == "user-agent") hasUserAgent = true;
+        if (lower == "expect") hasExpect = true;
+        slist = curl_slist_append(slist, (k + ": " + v).c_str());
+    }
+    if (!hasUserAgent) {
+        slist = curl_slist_append(slist, "User-Agent: XcitedStream-Vita/1.0");
+    }
+    if (!hasExpect) {
+        // Avoid 100-continue stalls on small POSTs
+        slist = curl_slist_append(slist, "Expect:");
+    }
+
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, slist);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlWriteToString);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp.body);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, static_cast<long>(timeoutMs));
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, static_cast<long>(std::min<uint32_t>(timeoutMs, 10000u)));
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "gzip, deflate");
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, followRedirects ? 1L : 0L);
+    applyVitaTlsOptions(curl);
+
+    if (method == "POST") {
+        curl_easy_setopt(curl, CURLOPT_POST, 1L);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.data());
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(body.size()));
+    } else if (method == "DELETE") {
+        curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "DELETE");
+        if (!body.empty()) {
+            curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.data());
+            curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(body.size()));
+        }
+    } else if (method != "GET") {
+        curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method.c_str());
+        if (!body.empty()) {
+            curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.data());
+            curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(body.size()));
+        }
+    }
+
+    const CURLcode rc = curl_easy_perform(curl);
+    if (rc != CURLE_OK) {
+        resp.error = std::string("CURL error (") + std::to_string(static_cast<int>(rc)) + "): " + curl_easy_strerror(rc);
+    } else {
+        long httpCode = 0;
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
+        resp.statusCode = static_cast<int>(httpCode);
+    }
+
+    curl_slist_free_all(slist);
+    curl_easy_cleanup(curl);
+    return resp;
+}
+
+HttpResponse HttpClient::get(const std::string& url, const std::map<std::string, std::string>& headers,
+                             uint32_t timeoutMs, bool followRedirects) {
+    return request("GET", url, "", headers, timeoutMs, followRedirects);
+}
+
+HttpResponse HttpClient::post(const std::string& url, const std::string& body,
+                              const std::map<std::string, std::string>& headers, uint32_t timeoutMs) {
+    return request("POST", url, body, headers, timeoutMs, false);
+}
+
+HttpResponse HttpClient::del(const std::string& url, const std::map<std::string, std::string>& headers, uint32_t timeoutMs) {
+    return request("DELETE", url, "", headers, timeoutMs, false);
+}
+
+HttpDownloadResult HttpClient::downloadToFile(
+    const std::string& url,
+    const std::string& destPath,
+    const std::map<std::string, std::string>& headers,
+    std::function<bool(uint64_t downloaded, uint64_t total)> progressCb,
+    uint32_t timeoutMs) {
+
+    HttpDownloadResult res;
+    FILE* fp = std::fopen(destPath.c_str(), "wb");
+    if (!fp) {
+        res.error = "Failed to open destination file: " + destPath;
+        return res;
+    }
+
+    CURL* curl = curl_easy_init();
+    if (!curl) {
+        std::fclose(fp);
+        res.error = "curl_easy_init failed";
+        return res;
+    }
+
+    struct curl_slist* slist = nullptr;
+    for (const auto& [k, v] : defaultHeaders_) {
+        slist = curl_slist_append(slist, (k + ": " + v).c_str());
+    }
+    for (const auto& [k, v] : headers) {
+        slist = curl_slist_append(slist, (k + ": " + v).c_str());
+    }
+
+    FileDownloadCtx ctx;
+    ctx.fp = fp;
+    ctx.progressCb = std::move(progressCb);
+
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, slist);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlWriteToFile);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &ctx);
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, curlProgressCallback);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &ctx);
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, static_cast<long>(timeoutMs));
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    applyVitaTlsOptions(curl);
+
+    const CURLcode rc = curl_easy_perform(curl);
+    std::fclose(fp);
+
+    long httpCode = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
+    res.statusCode = static_cast<int>(httpCode);
+    res.bytesWritten = ctx.written;
+    res.cancelled = ctx.cancelled;
+    if (rc != CURLE_OK && !ctx.cancelled) {
+        res.error = curl_easy_strerror(rc);
+    }
+
+    curl_slist_free_all(slist);
+    curl_easy_cleanup(curl);
+    return res;
+}
+
+} // namespace xcited

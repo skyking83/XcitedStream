@@ -1,0 +1,112 @@
+name: Funsies - PS Vita Experimental Build
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'funsies/psvita/**'
+      - '.github/workflows/funsies-vita.yml'
+      - 'src/core/logger.*'
+      - 'src/core/types.h'
+      - 'src/auth/xbox_auth.*'
+      - 'src/protocol/**'
+      - 'src/webrtc/h264_depacketizer.*'
+      - 'src/ui/qr_code.*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-psvita:
+    name: Build PS Vita VPK (Funsies)
+    runs-on: ubuntu-22.04
+    container:
+      image: vitasdk/vitasdk:latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure VitaSDK packages (curl, openssl, opus, vita2d, zlib, png, jpeg, freetype)
+        run: |
+          set -euo pipefail
+          echo "VITASDK=$VITASDK"
+          ls -la "$VITASDK/arm-vita-eabi/lib" | head -n 40
+          for pkg in zlib openssl curl libopus libpng libjpeg-turbo freetype libvita2d; do
+            if command -v vdpm >/dev/null 2>&1; then
+              vdpm "$pkg" || true
+            fi
+          done
+          ls -la "$VITASDK/arm-vita-eabi/lib"/lib{curl,ssl,crypto,opus,vita2d,z}*.a || true
+
+      - name: Bundle Mozilla CA certificates for zero-plugin HTTPS
+        run: |
+          mkdir -p funsies/psvita/build
+          curl -fsSL https://curl.se/ca/cacert.pem -o funsies/psvita/build/cacert.pem
+          ls -lh funsies/psvita/build/cacert.pem
+
+      - name: Configure & Build XcitedStream-vita.vpk
+        run: |
+          set -euo pipefail
+          cmake -S funsies/psvita -B funsies/psvita/build \
+            -DCMAKE_TOOLCHAIN_FILE="$VITASDK/share/vita.toolchain.cmake" \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build funsies/psvita/build -j"$(nproc)"
+
+      - name: Verify VPK contents & generate checksum
+        run: |
+          set -euo pipefail
+          mkdir -p dist-vita
+          cp funsies/psvita/build/XcitedStream-vita.vpk dist-vita/XcitedStream-vita.vpk
+          unzip -l dist-vita/XcitedStream-vita.vpk
+          (cd dist-vita && sha256sum XcitedStream-vita.vpk > SHA256SUMS.txt)
+          cat dist-vita/SHA256SUMS.txt
+
+      - name: Upload VPK build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: XcitedStream-PSVita-Funsies
+          path: dist-vita/
+          retention-days: 14
+
+  publish-vita-release:
+    name: Publish PS Vita Funsies Release (vita-latest)
+    needs: [build-psvita]
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Download VPK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: XcitedStream-PSVita-Funsies
+          path: release-vita
+
+      - name: Publish vita-latest prerelease
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: vita-latest
+          name: XcitedStream PS Vita (Funsies Edition)
+          prerelease: true
+          make_latest: false
+          body: |
+            ## XcitedStream for PlayStation Vita *(Funsies Experimental Build)*
+
+            Built automatically from commit `${{ github.sha }}` using `vitasdk/vitasdk:latest`.
+
+            ### Quick Install
+            - **VitaShell QR Scanner:** Open VitaShell → press **`L + R`** → scan the QR code in [`funsies/psvita/README.md`](https://github.com/skyking83/XcitedStream/blob/main/funsies/psvita/README.md).
+            - **1-Command Wireless FTP:** Press `SELECT` in VitaShell, then run:
+              ```bash
+              curl -fsSL https://raw.githubusercontent.com/skyking83/XcitedStream/main/funsies/psvita/push-to-vita.py | python3 - <VITA_IP>
+              ```
+            - **Manual:** Download `XcitedStream-vita.vpk` below, copy to `ux0:/`, and install in VitaShell.
+
+            > Zero extra Vita plugins required (`libvita2d` + bundled Mozilla `cacert.pem`).
+          files: |
+            release-vita/XcitedStream-vita.vpk
+            release-vita/SHA256SUMS.txt
