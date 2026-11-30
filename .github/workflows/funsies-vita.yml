@@ -36,7 +36,6 @@ jobs:
         run: |
           set -euo pipefail
           echo "VITASDK=$VITASDK"
-          ls -la "$VITASDK/arm-vita-eabi/lib" | head -n 40
           for pkg in zlib openssl curl libopus libpng libjpeg-turbo freetype libvita2d; do
             if command -v vdpm >/dev/null 2>&1; then
               vdpm "$pkg" || true
