@@ -2,6 +2,7 @@
 #include "core/logger.h"
 #include "vita_net_init.h"
 
+#include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
 #include <psp2/net/net.h>
 #include <psp2/net/netctl.h>
@@ -127,20 +128,51 @@ int curlProgressCallback(void* clientp, curl_off_t dltotal, curl_off_t dlnow, cu
     return 0;
 }
 
-bool fileExists(const char* path) {
-    SceIoStat st{};
-    return sceIoGetstat(path, &st) >= 0;
+std::mutex g_caMutex;
+std::string g_caBundlePem;
+bool g_caBundleLoaded = false;
+
+void loadCaBundleOnce() {
+    std::lock_guard<std::mutex> lock(g_caMutex);
+    if (g_caBundleLoaded) return;
+    g_caBundleLoaded = true;
+    const char* paths[] = {
+        "app0:cacert.pem",
+        "app0:/cacert.pem",
+        "ux0:data/XcitedStream/cacert.pem",
+    };
+    for (const char* path : paths) {
+        SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
+        if (fd < 0) continue;
+        SceOff sz = sceIoLseek(fd, 0, SCE_SEEK_END);
+        sceIoLseek(fd, 0, SCE_SEEK_SET);
+        if (sz > 1024 && sz < 4 * 1024 * 1024) {
+            std::string buf(static_cast<size_t>(sz), '\0');
+            const int rd = sceIoRead(fd, buf.data(), static_cast<SceSize>(sz));
+            sceIoClose(fd);
+            if (rd == static_cast<int>(sz)) {
+                g_caBundlePem = std::move(buf);
+                LOG_INFO("VitaNet", std::string("Loaded TLS CA bundle from ") + path +
+                                        " (" + std::to_string(g_caBundlePem.size()) + " bytes)");
+                return;
+            }
+        } else {
+            sceIoClose(fd);
+        }
+    }
+    LOG_WARN("VitaNet", "Could not load cacert.pem from app0: or ux0:; falling back to unverified TLS");
 }
 
 void applyVitaTlsOptions(CURL* curl) {
-    // Use our bundled Mozilla CA bundle inside the VPK so HTTPS works on ALL Vitas
-    // even without iTLS-Enso installed!
-    if (fileExists("app0:cacert.pem")) {
-        curl_easy_setopt(curl, CURLOPT_CAINFO, "app0:cacert.pem");
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
-    } else if (fileExists("ux0:data/XcitedStream/cacert.pem")) {
-        curl_easy_setopt(curl, CURLOPT_CAINFO, "ux0:data/XcitedStream/cacert.pem");
+    loadCaBundleOnce();
+    curl_easy_setopt(curl, CURLOPT_CAINFO, nullptr);
+    curl_easy_setopt(curl, CURLOPT_CAPATH, nullptr);
+    if (!g_caBundlePem.empty()) {
+        struct curl_blob blob{};
+        blob.data = const_cast<char*>(g_caBundlePem.data());
+        blob.len = g_caBundlePem.size();
+        blob.flags = CURL_BLOB_NOCOPY;
+        curl_easy_setopt(curl, CURLOPT_CAINFO_BLOB, &blob);
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
     } else {
