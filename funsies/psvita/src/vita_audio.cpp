@@ -14,9 +14,9 @@ namespace xcited::vita {
 namespace {
 constexpr int kSampleRate = 48000;
 constexpr int kChannels = 2;
-constexpr int kGrainFrames = 512;                     // ~10.6 ms low-latency SceAudioOut grain
+constexpr int kGrainFrames = 960;                     // Exact 20.0 ms match for Xbox 48kHz Opus frames (15 * 64)
 constexpr int kGrainSamples = kGrainFrames * kChannels;
-constexpr size_t kRingCapacity = 48000 * 2 / 4;       // ~250 ms max buffer
+constexpr size_t kRingCapacity = 48000 * 2 / 2;       // 500 ms ring buffer
 } // namespace
 
 VitaAudio::~VitaAudio() {
@@ -53,8 +53,9 @@ bool VitaAudio::start() {
     }
 
     running_.store(true);
-    thread_.start("XcitedAudio", [this]() { audioLoop(); }, 256 * 1024);
-    LOG_INFO("VitaAudio", "Opus 48kHz stereo -> SceAudioOut started");
+    // Pin audio playback to Core 2 at high priority (0x60) so 20 ms grains never stutter!
+    thread_.start("XcitedAudio", [this]() { audioLoop(); }, 256 * 1024, 0x60, SCE_KERNEL_CPU_MASK_USER_2);
+    LOG_INFO("VitaAudio", "Opus 48kHz stereo (20ms/960-sample grain) -> SceAudioOut started");
     return true;
 }
 
@@ -92,10 +93,11 @@ void VitaAudio::pushOpusPacket(const uint8_t* data, size_t size) {
     std::lock_guard<std::mutex> lock(ringMutex_);
     if (ring_.empty()) return;
 
-    // Low-latency drift guard: if ring builds > 100ms, drop oldest audio
-    constexpr size_t kMaxLowLatencySamples = (kSampleRate / 10) * kChannels;
+    // Drift guard: if ring builds > 140ms, trim gently back to 40ms (2 frames)
+    constexpr size_t kMaxLowLatencySamples = (kSampleRate * 140 / 1000) * kChannels;
     if (available_ + numSamples > kMaxLowLatencySamples) {
-        const size_t toDrop = (available_ + numSamples) - (kSampleRate / 25) * kChannels;
+        const size_t targetSamples = (kSampleRate * 40 / 1000) * kChannels;
+        const size_t toDrop = (available_ + numSamples) - targetSamples;
         const size_t clampedDrop = std::min(toDrop, available_);
         readPos_ = (readPos_ + clampedDrop) % ring_.size();
         available_ -= clampedDrop;
@@ -114,17 +116,26 @@ void VitaAudio::pushOpusPacket(const uint8_t* data, size_t size) {
 
 void VitaAudio::audioLoop() {
     std::vector<int16_t> out(kGrainSamples, 0);
+    bool prebuffered = false;
     while (running_.load()) {
         {
             std::lock_guard<std::mutex> lock(ringMutex_);
-            const size_t toRead = std::min<size_t>(available_, kGrainSamples);
-            for (size_t i = 0; i < toRead; ++i) {
-                out[i] = ring_[readPos_];
-                readPos_ = (readPos_ + 1) % ring_.size();
+            // Wait for 2 full 20ms frames (40ms jitter cushion) before initial audio start
+            if (!prebuffered) {
+                if (available_ >= static_cast<size_t>(kGrainSamples * 2)) {
+                    prebuffered = true;
+                }
             }
-            available_ -= toRead;
-            if (toRead < kGrainSamples) {
-                std::memset(out.data() + toRead, 0, (kGrainSamples - toRead) * sizeof(int16_t));
+            if (prebuffered && available_ >= static_cast<size_t>(kGrainSamples)) {
+                for (int i = 0; i < kGrainSamples; ++i) {
+                    out[i] = ring_[readPos_];
+                    readPos_ = (readPos_ + 1) % ring_.size();
+                }
+                available_ -= kGrainSamples;
+            } else {
+                // Clean silence on underrun and re-arm 1-frame cushion to prevent crackling
+                std::memset(out.data(), 0, kGrainSamples * sizeof(int16_t));
+                if (available_ == 0) prebuffered = false;
             }
         }
 

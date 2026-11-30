@@ -279,10 +279,11 @@ bool VitaHardwareDecoder::init(uint32_t maxWidth, uint32_t maxHeight) {
     decodedHeight_.store(0);
     initialized_.store(true);
 
-    // Start dedicated high-priority hardware decode worker so WebRTC UDP socket NEVER stalls!
-    queueSema_ = sceKernelCreateSema("XcitedDecQ", 0, 0, 16, nullptr);
+    // Pin hardware H.264 decode worker to User CPU Core 2 (priority 0x70, below WebRTC & Audio)
+    // so video decoding NEVER starves UDP packet reception or audio playback!
+    queueSema_ = sceKernelCreateSema("XcitedDecQ", 0, 0, 32, nullptr);
     running_.store(true);
-    decodeThread_.start("XcitedDecode", [this]() { decodeThreadLoop(); }, 256 * 1024, 0x60);
+    decodeThread_.start("XcitedDecode", [this]() { decodeThreadLoop(); }, 256 * 1024, 0x70, SCE_KERNEL_CPU_MASK_USER_2);
 
     LOG_INFO("VitaDec", "PS Vita async HW H.264 decoder ready (" + std::to_string(maxWidth_) + "x" +
                             std::to_string(maxHeight_) + ", refBuf=" + std::to_string(frameBufSize_ / 1024u) + " KB)");
@@ -343,13 +344,15 @@ void VitaHardwareDecoder::enqueueAccessUnit(const uint8_t* annexBData, size_t si
     if (!initialized_.load() || !annexBData || size == 0) return;
     {
         std::lock_guard<std::mutex> lock(queueMutex_);
-        // Keep queue razor-thin (max 3 frames); on keyframe flush stale backlog immediately!
+        // On a fresh IDR keyframe, flush any stale backlog cleanly.
+        // NEVER drop a P-frame from the front of the queue (breaks H.264 ref chain!).
         if (isKeyframe && !queue_.empty()) {
             framesDroppedQueue_.fetch_add(queue_.size());
             queue_.clear();
-        } else if (queue_.size() >= 3) {
-            queue_.pop_front();
+        } else if (queue_.size() >= 12) {
+            // Extreme backlog safeguard: only drop tail non-keyframes until next IDR arrives
             framesDroppedQueue_.fetch_add(1);
+            return;
         }
         QueuedAu item;
         item.data.assign(annexBData, annexBData + size);

@@ -363,6 +363,14 @@ struct SrtpDecryptor {
     bool ready = false;
     uint8_t encKey[16]{};
     uint8_t salt[14]{};
+    EVP_CIPHER_CTX* cipherCtx = nullptr;
+
+    ~SrtpDecryptor() {
+        if (cipherCtx) {
+            EVP_CIPHER_CTX_free(cipherCtx);
+            cipherCtx = nullptr;
+        }
+    }
 
     struct SsrcState {
         bool initialized = false;
@@ -371,8 +379,8 @@ struct SrtpDecryptor {
     };
     std::unordered_map<uint32_t, SsrcState> ssrcs;
 
-    static void aes128Ctr(const uint8_t key[16], const uint8_t iv[16],
-                          const uint8_t* in, uint8_t* out, size_t len) {
+    static void aes128CtrOneShot(const uint8_t key[16], const uint8_t iv[16],
+                                 const uint8_t* in, uint8_t* out, size_t len) {
         EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
         if (!ctx) return;
         int outLen = 0;
@@ -387,37 +395,39 @@ struct SrtpDecryptor {
             uint8_t iv[16]{};
             std::memcpy(iv, masterSalt, 14);
             iv[7] ^= label;
-            // r = 0 (key_derivation_rate == 0), counter = 0
-            std::vector<uint8_t> zeros(dstLen, 0);
-            aes128Ctr(masterKey, iv, zeros.data(), dst, dstLen);
+            uint8_t zeros[20]{};
+            aes128CtrOneShot(masterKey, iv, zeros, dst, dstLen);
         };
         derive(0x00u, encKey, 16);
         derive(0x02u, salt, 14);
+        if (!cipherCtx) {
+            cipherCtx = EVP_CIPHER_CTX_new();
+        }
         ssrcs.clear();
-        ready = true;
+        ready = (cipherCtx != nullptr);
     }
 
-    // Decrypts SRTP packet in-place and strips 10-byte HMAC-SHA1-80 auth tag.
-    bool unprotectRtp(std::vector<uint8_t>& pkt) {
-        if (!ready || pkt.size() < 22) return false; // 12 RTP hdr + 10 auth tag minimum
-        const size_t rtpLen = pkt.size() - 10; // strip 80-bit tag
+    // Zero-allocation in-place SRTP decryption directly inside rxBuf; returns plaintext RTP length (0 on error).
+    size_t unprotectRtpInPlace(uint8_t* pkt, size_t pktSize) {
+        if (!ready || !cipherCtx || pktSize < 22) return 0; // 12 RTP hdr + 10 auth tag minimum
+        const size_t rtpLen = pktSize - 10; // strip 80-bit tag
 
         // Parse RTP header length
         const uint8_t v = (pkt[0] >> 6) & 0x03u;
-        if (v != 2) return false;
+        if (v != 2) return 0;
         const uint8_t cc = pkt[0] & 0x0Fu;
         const bool hasExt = (pkt[0] & 0x10u) != 0;
         size_t hdrLen = 12 + static_cast<size_t>(cc) * 4;
-        if (hdrLen > rtpLen) return false;
+        if (hdrLen > rtpLen) return 0;
         if (hasExt) {
-            if (hdrLen + 4 > rtpLen) return false;
-            const uint16_t extWords = readBE16(pkt.data() + hdrLen + 2);
+            if (hdrLen + 4 > rtpLen) return 0;
+            const uint16_t extWords = readBE16(pkt + hdrLen + 2);
             hdrLen += 4 + static_cast<size_t>(extWords) * 4;
-            if (hdrLen > rtpLen) return false;
+            if (hdrLen > rtpLen) return 0;
         }
 
-        const uint16_t seq = readBE16(pkt.data() + 2);
-        const uint32_t ssrc = readBE32(pkt.data() + 8);
+        const uint16_t seq = readBE16(pkt + 2);
+        const uint32_t ssrc = readBE32(pkt + 8);
 
         // Estimate 48-bit packet index (RFC 3711 §3.3.1)
         auto& st = ssrcs[ssrc];
@@ -460,43 +470,52 @@ struct SrtpDecryptor {
 
         const size_t payloadLen = rtpLen - hdrLen;
         if (payloadLen > 0) {
-            aes128Ctr(encKey, iv, pkt.data() + hdrLen, pkt.data() + hdrLen, payloadLen);
+            int outLen = 0;
+            EVP_EncryptInit_ex(cipherCtx, EVP_aes_128_ctr(), nullptr, encKey, iv);
+            EVP_EncryptUpdate(cipherCtx, pkt + hdrLen, &outLen, pkt + hdrLen, static_cast<int>(payloadLen));
         }
-        pkt.resize(rtpLen);
-        return true;
+        return rtpLen;
     }
 };
 
-// RFC 3711 §3.4 & §4.3.2 SRTCP Sender (AES128_CM_HMAC_SHA1_80) for RTCP REMB, PLI & NACK
+// RFC 3711 §3.4 & §4.3.2 SRTCP Sender (AES128_CM_HMAC_SHA1_80) for RTCP RR, REMB, PLI & NACK
 struct SrtcpSender {
     bool ready = false;
     uint8_t encKey[16]{};
     uint8_t authKey[20]{};
     uint8_t salt[14]{};
     uint32_t srtcpIndex = 0;
+    EVP_CIPHER_CTX* cipherCtx = nullptr;
+
+    ~SrtcpSender() {
+        if (cipherCtx) {
+            EVP_CIPHER_CTX_free(cipherCtx);
+            cipherCtx = nullptr;
+        }
+    }
 
     void initFromMaster(const uint8_t masterKey[16], const uint8_t masterSalt[14]) {
         auto derive = [&](uint8_t label, uint8_t* dst, size_t dstLen) {
             uint8_t iv[16]{};
             std::memcpy(iv, masterSalt, 14);
             iv[7] ^= label;
-            std::vector<uint8_t> zeros(dstLen, 0);
-            SrtpDecryptor::aes128Ctr(masterKey, iv, zeros.data(), dst, dstLen);
+            uint8_t zeros[20]{};
+            SrtpDecryptor::aes128CtrOneShot(masterKey, iv, zeros, dst, dstLen);
         };
         derive(0x03u, encKey, 16);
         derive(0x04u, authKey, 20);
         derive(0x05u, salt, 14);
+        if (!cipherCtx) cipherCtx = EVP_CIPHER_CTX_new();
         srtcpIndex = 0;
-        ready = true;
+        ready = (cipherCtx != nullptr);
     }
 
     std::vector<uint8_t> protectRtcp(const std::vector<uint8_t>& rtcp) {
-        if (!ready || rtcp.size() < 8) return {};
+        if (!ready || !cipherCtx || rtcp.size() < 8) return {};
         std::vector<uint8_t> out = rtcp;
         const uint32_t ssrc = readBE32(out.data() + 4);
         const uint32_t idx = (srtcpIndex++) & 0x7FFFFFFFu;
 
-        // IV = (salt << 16) XOR (ssrc << 64) XOR (idx << 16)
         uint8_t iv[16]{};
         std::memcpy(iv, salt, 14);
         iv[4]  ^= static_cast<uint8_t>((ssrc >> 24) & 0xFF);
@@ -509,18 +528,37 @@ struct SrtcpSender {
         iv[13] ^= static_cast<uint8_t>(idx & 0xFF);
 
         if (out.size() > 8) {
-            SrtpDecryptor::aes128Ctr(encKey, iv, out.data() + 8, out.data() + 8, out.size() - 8);
+            int outLen = 0;
+            EVP_EncryptInit_ex(cipherCtx, EVP_aes_128_ctr(), nullptr, encKey, iv);
+            EVP_EncryptUpdate(cipherCtx, out.data() + 8, &outLen, out.data() + 8, static_cast<int>(out.size() - 8));
         }
 
-        // Append E-bit (1) | SRTCP index (31 bits)
         pushBE32(out, 0x80000000u | idx);
 
-        // Append 80-bit HMAC-SHA1 tag over [0 .. E|index]
         uint8_t hmacOut[20]{};
         unsigned int hmacLen = 20;
         HMAC(EVP_sha1(), authKey, 20, out.data(), out.size(), hmacOut, &hmacLen);
         out.insert(out.end(), hmacOut, hmacOut + 10);
         return out;
+    }
+
+    // RFC 3550 Receiver Report (PT=201) so Xbox congestion control receives accurate jitter/loss feedback
+    static std::vector<uint8_t> buildReceiverReport(uint32_t senderSsrc, uint32_t mediaSsrc,
+                                                    uint8_t fracLost, uint32_t cumLost,
+                                                    uint32_t extHighSeq, uint32_t jitter90k) {
+        std::vector<uint8_t> p;
+        p.reserve(32);
+        p.push_back(0x81u); // V=2, RC=1
+        p.push_back(201u);  // PT=201 (RR)
+        pushBE16(p, 7u);    // length = 7 words (32 bytes)
+        pushBE32(p, senderSsrc);
+        pushBE32(p, mediaSsrc);
+        pushBE32(p, (static_cast<uint32_t>(fracLost) << 24) | (cumLost & 0x00FFFFFFu));
+        pushBE32(p, extHighSeq);
+        pushBE32(p, jitter90k);
+        pushBE32(p, 0u); // LSR
+        pushBE32(p, 0u); // DLSR
+        return p;
     }
 
     static std::vector<uint8_t> buildPli(uint32_t senderSsrc, uint32_t mediaSsrc) {
@@ -1221,9 +1259,11 @@ bool VitaWebRtcSession::startRemotePlay(XboxAuth* auth, const std::string& serve
         std::lock_guard<std::mutex> lock(statsMutex_);
         stats_ = {};
     }
+    // Pin WebRTC UDP/SRTP/SCTP worker to User CPU Core 1 (priority 0x64) so it never competes
+    // with 60 Hz vita2d rendering (Core 0) or SceAvcdec hardware video decoding (Core 2)!
     workerThread_.start("XcitedWebRTC", [this, auth, serverId, config]() {
         runSession(auth, serverId, config);
-    }, 1024 * 1024);
+    }, 1024 * 1024, 0x64, SCE_KERNEL_CPU_MASK_USER_1);
     return true;
 }
 
@@ -1516,6 +1556,11 @@ void VitaWebRtcSession::runSession(XboxAuth* auth, std::string serverId, AppConf
         uint32_t remoteVideoSsrc = 0;
         bool hasLastVidSeq = false;
         uint16_t lastVidSeq = 0;
+        uint32_t vidSeqCycles = 0;
+        // Pending missing seqs -> arrival time (ms) so we wait 6ms before firing RTCP NACK
+        // (eliminates spurious NACK storms from normal 2.4 GHz Wi-Fi micro-reordering!)
+        std::map<uint16_t, double> pendingMissingSeqs;
+        double lastNackFlushMs = 0.0;
         uint32_t adaptiveKbps = targetBitrateKbps_.load();
         double lastRembMs = 0.0;
         double lastAdaptMs = steadyNowMs();
@@ -1777,9 +1822,50 @@ void VitaWebRtcSession::runSession(XboxAuth* auth, std::string serverId, AppConf
                     }
                 }
 
+                // Send compound RTCP RR + REMB so Xbox congestion control receives accurate loss/jitter + bitrate cap
+                const RtpMetrics rmNow = h264_.getMetrics();
+                const uint64_t totNow = rmNow.packetsReceived + rmNow.packetsLost;
+                const uint8_t fracLost = (totNow > 0)
+                                             ? static_cast<uint8_t>(std::min<uint64_t>(255, (rmNow.packetsLost * 256) / totNow))
+                                             : 0u;
+                const uint32_t extHighSeq = (vidSeqCycles << 16) | lastVidSeq;
+                sendSrtcp(SrtcpSender::buildReceiverReport(
+                    kVitaRtcpSenderSsrc, remoteVideoSsrc, fracLost,
+                    static_cast<uint32_t>(rmNow.packetsLost), extHighSeq,
+                    static_cast<uint32_t>(rmNow.jitterMs * 90.0)));
                 sendSrtcp(SrtcpSender::buildRemb(kVitaRtcpSenderSsrc, remoteVideoSsrc, adaptiveKbps * 1000u));
                 std::lock_guard<std::mutex> lock(statsMutex_);
                 stats_.rembMbps = adaptiveKbps / 1000u;
+            }
+
+            // D3. Flush confirmed missing video packets as RFC 4585 RTCP NACK (after 6 ms reorder grace)
+            if (handshakeDone && remoteVideoSsrc != 0 && config.video.enableRtcpNack &&
+                !pendingMissingSeqs.empty() && (now - lastNackFlushMs >= 6.0)) {
+                lastNackFlushMs = now;
+                std::vector<uint16_t> toNack;
+                for (auto it = pendingMissingSeqs.begin(); it != pendingMissingSeqs.end(); ) {
+                    const double ageMs = now - it->second;
+                    if (ageMs >= 6.0 && ageMs < 40.0) {
+                        toNack.push_back(it->first);
+                        it = pendingMissingSeqs.erase(it);
+                        if (toNack.size() >= 8) break;
+                    } else if (ageMs >= 40.0) {
+                        it = pendingMissingSeqs.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                if (!toNack.empty()) {
+                    const uint16_t pid = toNack[0];
+                    uint16_t blp = 0;
+                    for (size_t k = 1; k < toNack.size(); ++k) {
+                        const int16_t d = static_cast<int16_t>(toNack[k] - pid);
+                        if (d >= 1 && d <= 16) blp |= static_cast<uint16_t>(1u << (d - 1));
+                    }
+                    sendSrtcp(SrtcpSender::buildNack(kVitaRtcpSenderSsrc, remoteVideoSsrc, pid, blp));
+                    std::lock_guard<std::mutex> lock(statsMutex_);
+                    stats_.nacksSent++;
+                }
             }
 
             // E. 60 Hz Input loop over unordered SCTP input channel
@@ -1884,59 +1970,60 @@ void VitaWebRtcSession::runSession(XboxAuth* auth, std::string serverId, AppConf
                         flushDtlsOut();
                     }
                 } else if (b0 >= 128 && b0 <= 191 && n >= 22) {
-                    // SRTP / SRTCP packet
+                    // SRTP / SRTCP packet (zero-allocation in-place decryption in rxBuf!)
                     const uint8_t ptRaw = rxBuf[1];
                     if (ptRaw >= 200 && ptRaw <= 207) {
                         continue;
                     }
                     if (!remoteSrtp.ready) continue;
 
-                    std::vector<uint8_t> rtp(rxBuf.data(), rxBuf.data() + n);
-                    if (!remoteSrtp.unprotectRtp(rtp)) continue;
+                    const size_t rtpLen = remoteSrtp.unprotectRtpInPlace(rxBuf.data(), static_cast<size_t>(n));
+                    if (rtpLen < 12) continue;
 
+                    const uint8_t* rtp = rxBuf.data();
                     const uint8_t pt = rtp[1] & 0x7Fu;
                     if (pt == 96 || pt == 98 || pt == 100) {
-                        // Track Xbox video SSRC & send fast RFC 4585 RTCP NACK on small 1..8 packet Wi-Fi gaps!
-                        const uint16_t seq = readBE16(rtp.data() + 2);
-                        const uint32_t ssrc = readBE32(rtp.data() + 8);
+                        const uint16_t seq = readBE16(rtp + 2);
+                        const uint32_t ssrc = readBE32(rtp + 8);
                         if (remoteVideoSsrc == 0) remoteVideoSsrc = ssrc;
+
+                        // Clear seq if it arrived late (was just reordered on 2.4 GHz Wi-Fi)
+                        pendingMissingSeqs.erase(seq);
 
                         if (!hasLastVidSeq) {
                             hasLastVidSeq = true;
                             lastVidSeq = seq;
                         } else {
                             const int16_t diff = static_cast<int16_t>(seq - lastVidSeq);
-                            if (diff > 1 && diff <= 12 && config.video.enableRtcpNack) {
-                                const uint16_t firstMissing = static_cast<uint16_t>(lastVidSeq + 1);
-                                uint16_t blp = 0;
-                                for (int k = 1; k < diff - 1 && k <= 16; ++k) {
-                                    blp |= static_cast<uint16_t>(1u << (k - 1));
+                            if (diff > 1 && diff <= 12 && config.video.enableRtcpNack && pendingMissingSeqs.size() < 24) {
+                                for (int k = 1; k < diff; ++k) {
+                                    pendingMissingSeqs[static_cast<uint16_t>(lastVidSeq + k)] = now;
                                 }
-                                sendSrtcp(SrtcpSender::buildNack(kVitaRtcpSenderSsrc, ssrc, firstMissing, blp));
-                                std::lock_guard<std::mutex> lock(statsMutex_);
-                                stats_.nacksSent++;
                             }
-                            if (diff > 0) lastVidSeq = seq;
+                            if (diff > 0) {
+                                if (seq < lastVidSeq) vidSeqCycles++;
+                                lastVidSeq = seq;
+                            }
                         }
 
-                        // H.264 Video RTP -> async depacketizer -> dedicated hardware decode thread!
-                        h264_.pushRtpPacket(rtp.data(), rtp.size());
+                        // H.264 Video RTP -> async depacketizer -> Core 2 hardware decode thread!
+                        h264_.pushRtpPacket(rtp, rtpLen);
                     } else if (pt == 111) {
                         // Opus Audio RTP -> strip RTP header and feed VitaAudio
                         const bool hasPad = (rtp[0] & 0x20u) != 0;
                         const bool hasExt = (rtp[0] & 0x10u) != 0;
                         const uint8_t cc = rtp[0] & 0x0Fu;
                         size_t off = 12 + static_cast<size_t>(cc) * 4;
-                        if (hasExt && off + 4 <= rtp.size()) {
-                            off += 4 + static_cast<size_t>(readBE16(rtp.data() + off + 2)) * 4;
+                        if (hasExt && off + 4 <= rtpLen) {
+                            off += 4 + static_cast<size_t>(readBE16(rtp + off + 2)) * 4;
                         }
-                        size_t end = rtp.size();
+                        size_t end = rtpLen;
                         if (hasPad && end > off) {
                             const uint8_t pad = rtp[end - 1];
                             if (pad > 0 && pad <= end - off) end -= pad;
                         }
                         if (end > off && onAudioPacket_) {
-                            onAudioPacket_(rtp.data() + off, end - off);
+                            onAudioPacket_(rtp + off, end - off);
                         }
                     }
                 }

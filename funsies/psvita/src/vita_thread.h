@@ -19,13 +19,14 @@ public:
     VitaThread(const VitaThread&) = delete;
     VitaThread& operator=(const VitaThread&) = delete;
 
-    bool start(const char* name, std::function<void()> fn, int stackBytes = 1024 * 1024, int priority = 0x10000100) {
+    bool start(const char* name, std::function<void()> fn, int stackBytes = 1024 * 1024,
+               int priority = 0x10000100, int cpuAffinityMask = 0) {
         join();
         if (!fn) return false;
 
         auto* ctx = new Context{std::move(fn)};
         thid_ = sceKernelCreateThread(name ? name : "XcitedWorker", &VitaThread::trampoline,
-                                      priority, stackBytes, 0, 0, nullptr);
+                                      priority, stackBytes, 0, cpuAffinityMask, nullptr);
         if (thid_ < 0) {
             delete ctx;
             thid_ = -1;
