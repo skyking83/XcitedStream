@@ -9,6 +9,11 @@
 #include <psp2/sysmodule.h>
 
 #include <curl/curl.h>
+#include <openssl/bio.h>
+#include <openssl/err.h>
+#include <openssl/pem.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -58,7 +63,8 @@ bool initNetwork() {
 
     curl_global_init(CURL_GLOBAL_DEFAULT);
     g_netInitialized = true;
-    LOG_INFO("VitaNet", "PS Vita SceNet + libcurl initialized (IP=" + getLocalIpv4() + ")");
+    LOG_INFO("VitaNet", "PS Vita SceNet + libcurl initialized (IP=" + getLocalIpv4() +
+                            ", " + std::string(curl_version()) + ")");
     return true;
 }
 
@@ -129,18 +135,21 @@ int curlProgressCallback(void* clientp, curl_off_t dltotal, curl_off_t dlnow, cu
 }
 
 std::mutex g_caMutex;
-std::string g_caBundlePem;
+std::vector<X509*> g_parsedCaCerts;
 bool g_caBundleLoaded = false;
 
 void loadCaBundleOnce() {
     std::lock_guard<std::mutex> lock(g_caMutex);
     if (g_caBundleLoaded) return;
     g_caBundleLoaded = true;
+
     const char* paths[] = {
         "app0:cacert.pem",
         "app0:/cacert.pem",
         "ux0:data/XcitedStream/cacert.pem",
     };
+    std::string pem;
+    const char* loadedFrom = nullptr;
     for (const char* path : paths) {
         SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
         if (fd < 0) continue;
@@ -151,34 +160,67 @@ void loadCaBundleOnce() {
             const int rd = sceIoRead(fd, buf.data(), static_cast<SceSize>(sz));
             sceIoClose(fd);
             if (rd == static_cast<int>(sz)) {
-                g_caBundlePem = std::move(buf);
-                LOG_INFO("VitaNet", std::string("Loaded TLS CA bundle from ") + path +
-                                        " (" + std::to_string(g_caBundlePem.size()) + " bytes)");
-                return;
+                pem = std::move(buf);
+                loadedFrom = path;
+                break;
             }
         } else {
             sceIoClose(fd);
         }
     }
-    LOG_WARN("VitaNet", "Could not load cacert.pem from app0: or ux0:; falling back to unverified TLS");
+
+    if (pem.empty()) {
+        LOG_WARN("VitaNet", "Could not load cacert.pem from app0: or ux0:; falling back to unverified TLS");
+        return;
+    }
+
+    BIO* bio = BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
+    if (!bio) return;
+    while (!BIO_eof(bio)) {
+        X509* cert = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr);
+        if (!cert) {
+            const unsigned long err = ERR_peek_last_error();
+            ERR_clear_error();
+            if (err == 0 || ERR_GET_REASON(err) == PEM_R_NO_START_LINE) {
+                break;
+            }
+            continue;
+        }
+        g_parsedCaCerts.push_back(cert);
+    }
+    BIO_free(bio);
+    LOG_INFO("VitaNet", std::string("Parsed ") + std::to_string(g_parsedCaCerts.size()) +
+                            " root CA certs from " + (loadedFrom ? loadedFrom : "bundle"));
+}
+
+CURLcode vitaSslCtxCallback(CURL*, void* sslCtxPtr, void*) {
+    auto* sslCtx = static_cast<SSL_CTX*>(sslCtxPtr);
+    if (!sslCtx) return CURLE_OK;
+    X509_STORE* store = SSL_CTX_get_cert_store(sslCtx);
+    if (!store) return CURLE_OK;
+    for (X509* cert : g_parsedCaCerts) {
+        if (cert) {
+            X509_STORE_add_cert(store, cert);
+            ERR_clear_error();
+        }
+    }
+    return CURLE_OK;
 }
 
 void applyVitaTlsOptions(CURL* curl) {
     loadCaBundleOnce();
     curl_easy_setopt(curl, CURLOPT_CAINFO, nullptr);
     curl_easy_setopt(curl, CURLOPT_CAPATH, nullptr);
-    if (!g_caBundlePem.empty()) {
-        struct curl_blob blob{};
-        blob.data = const_cast<char*>(g_caBundlePem.data());
-        blob.len = g_caBundlePem.size();
-        blob.flags = CURL_BLOB_NOCOPY;
-        curl_easy_setopt(curl, CURLOPT_CAINFO_BLOB, &blob);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
-    } else {
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    if (!g_parsedCaCerts.empty()) {
+        const CURLcode cbRc = curl_easy_setopt(curl, CURLOPT_SSL_CTX_FUNCTION, vitaSslCtxCallback);
+        if (cbRc == CURLE_OK) {
+            curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+            curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+            return;
+        }
     }
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
 }
 
 } // namespace
@@ -266,9 +308,13 @@ HttpResponse HttpClient::request(
         }
     }
 
+    char errBuf[CURL_ERROR_SIZE]{};
+    curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errBuf);
+
     const CURLcode rc = curl_easy_perform(curl);
     if (rc != CURLE_OK) {
-        resp.error = std::string("CURL error (") + std::to_string(static_cast<int>(rc)) + "): " + curl_easy_strerror(rc);
+        std::string detail = (errBuf[0] != '\0') ? std::string(errBuf) : std::string(curl_easy_strerror(rc));
+        resp.error = std::string("CURL error (") + std::to_string(static_cast<int>(rc)) + "): " + detail;
     } else {
         long httpCode = 0;
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
