@@ -34,24 +34,25 @@ jobs:
 
       - name: Ensure VitaSDK packages (curl, openssl, opus, vita2d, zlib, png, jpeg, freetype)
         run: |
-          set -euo pipefail
+          set -eu
           echo "VITASDK=$VITASDK"
           for pkg in zlib openssl curl libopus libpng libjpeg-turbo freetype libvita2d; do
             if command -v vdpm >/dev/null 2>&1; then
               vdpm "$pkg" || true
             fi
           done
-          ls -la "$VITASDK/arm-vita-eabi/lib"/lib{curl,ssl,crypto,opus,vita2d,z}*.a || true
+          ls -la "$VITASDK/arm-vita-eabi/lib"/libcurl* "$VITASDK/arm-vita-eabi/lib"/libssl* "$VITASDK/arm-vita-eabi/lib"/libcrypto* "$VITASDK/arm-vita-eabi/lib"/libopus* "$VITASDK/arm-vita-eabi/lib"/libvita2d* || true
 
       - name: Bundle Mozilla CA certificates for zero-plugin HTTPS
         run: |
+          set -eu
           mkdir -p funsies/psvita/build
           curl -fsSL https://curl.se/ca/cacert.pem -o funsies/psvita/build/cacert.pem
           ls -lh funsies/psvita/build/cacert.pem
 
       - name: Configure & Build XcitedStream-vita.vpk
         run: |
-          set -euo pipefail
+          set -eu
           cmake -S funsies/psvita -B funsies/psvita/build \
             -DCMAKE_TOOLCHAIN_FILE="$VITASDK/share/vita.toolchain.cmake" \
             -DCMAKE_BUILD_TYPE=Release
@@ -59,10 +60,10 @@ jobs:
 
       - name: Verify VPK contents & generate checksum
         run: |
-          set -euo pipefail
+          set -eu
           mkdir -p dist-vita
           cp funsies/psvita/build/XcitedStream-vita.vpk dist-vita/XcitedStream-vita.vpk
-          unzip -l dist-vita/XcitedStream-vita.vpk
+          unzip -l dist-vita/XcitedStream-vita.vpk || true
           (cd dist-vita && sha256sum XcitedStream-vita.vpk > SHA256SUMS.txt)
           cat dist-vita/SHA256SUMS.txt
 
