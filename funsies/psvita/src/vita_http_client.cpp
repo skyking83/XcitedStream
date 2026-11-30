@@ -183,17 +183,46 @@ void loadCaBundleOnce() {
         return;
     }
 
+    // PS Vita's OpenSSL 1.1.1t allocates a kernel rwlock/semaphore per X509 object!
+    // Loading all ~145 Mozilla roots exhausts Vita's per-process semaphore limit (~256)
+    // and causes SSL_CTX_new() to fail with ssl_cert_new:malloc failure.
+    // Filter to only the root CA families used by Microsoft, Xbox Live, and GitHub (~12-16 certs).
+    auto isNeededCaHeader = [](const std::string& hdr) -> bool {
+        static const char* kWanted[] = {
+            "DigiCert Global Root",
+            "DigiCert High Assurance EV Root",
+            "Microsoft RSA Root",
+            "Microsoft ECC Root",
+            "Baltimore CyberTrust",
+            "USERTrust RSA",
+            "ISRG Root X1",
+        };
+        for (const char* w : kWanted) {
+            if (hdr.find(w) != std::string::npos) return true;
+        }
+        return false;
+    };
+
     const std::string kBegin = "-----BEGIN CERTIFICATE-----";
     const std::string kEnd = "-----END CERTIFICATE-----";
     size_t pos = 0;
     size_t skipped = 0;
-    while (pos < pem.size()) {
+    constexpr size_t kMaxVitaCaCerts = 20;
+    while (pos < pem.size() && g_parsedCaCerts.size() < kMaxVitaCaCerts) {
         const size_t start = pem.find(kBegin, pos);
         if (start == std::string::npos) break;
         const size_t endTag = pem.find(kEnd, start);
         if (endTag == std::string::npos) break;
         const size_t blockEnd = endTag + kEnd.size();
+
+        const size_t hdrStart = (start > 160) ? (start - 160) : 0;
+        const std::string header = pem.substr(hdrStart, start - hdrStart);
         pos = blockEnd;
+
+        if (!isNeededCaHeader(header)) {
+            skipped++;
+            continue;
+        }
 
         BIO* bio = BIO_new_mem_buf(pem.data() + start, static_cast<int>(blockEnd - start));
         if (!bio) continue;
@@ -206,9 +235,9 @@ void loadCaBundleOnce() {
             skipped++;
         }
     }
-    LOG_INFO("VitaNet", std::string("Parsed ") + std::to_string(g_parsedCaCerts.size()) +
-                            " root CA certs (skipped " + std::to_string(skipped) + ") from " +
-                            (loadedFrom ? loadedFrom : "bundle"));
+    LOG_INFO("VitaNet", std::string("Loaded ") + std::to_string(g_parsedCaCerts.size()) +
+                            " Microsoft/Xbox root CA certs (filtered out " + std::to_string(skipped) +
+                            ") from " + (loadedFrom ? loadedFrom : "bundle"));
 }
 
 CURLcode vitaSslCtxCallback(CURL*, void* sslCtxPtr, void*) {
