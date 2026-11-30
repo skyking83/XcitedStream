@@ -32,16 +32,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Ensure VitaSDK packages (curl, openssl, opus, vita2d, zlib, png, jpeg, freetype)
+      - name: Verify preinstalled VitaSDK libraries
         run: |
           set -eu
           echo "VITASDK=$VITASDK"
-          for pkg in zlib openssl curl libopus libpng libjpeg-turbo freetype libvita2d; do
-            if command -v vdpm >/dev/null 2>&1; then
-              vdpm "$pkg" || true
-            fi
-          done
-          ls -la "$VITASDK/arm-vita-eabi/lib"/libcurl* "$VITASDK/arm-vita-eabi/lib"/libssl* "$VITASDK/arm-vita-eabi/lib"/libcrypto* "$VITASDK/arm-vita-eabi/lib"/libopus* "$VITASDK/arm-vita-eabi/lib"/libvita2d* || true
+          ls -lh "$VITASDK/arm-vita-eabi/lib"/libcurl.a "$VITASDK/arm-vita-eabi/lib"/libzstd.a "$VITASDK/arm-vita-eabi/lib"/libssl.a "$VITASDK/arm-vita-eabi/lib"/libcrypto.a "$VITASDK/arm-vita-eabi/lib"/libopus.a "$VITASDK/arm-vita-eabi/lib"/libvita2d.a
 
       - name: Bundle Mozilla CA certificates for zero-plugin HTTPS
         run: |
