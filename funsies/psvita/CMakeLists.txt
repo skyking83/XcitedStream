@@ -131,8 +131,12 @@ add_custom_command(
   COMMAND "$ENV{VITASDK}/bin/vita-mksfoex" -s TITLE_ID=XCITUPD01 -s APP_VER=01.00 "XcitedUpdater" "${CMAKE_CURRENT_BINARY_DIR}/updater_param.sfo"
   COMMENT "Generating XCITUPD01 updater_param.sfo"
 )
-add_custom_target(XcitedUpdaterSfo DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/updater_param.sfo")
-add_dependencies(${PROJECT_NAME} updater_eboot.bin XcitedUpdaterSfo)
+add_custom_target(XcitedUpdaterAssets ALL
+  DEPENDS
+    "${CMAKE_CURRENT_BINARY_DIR}/updater_eboot.bin"
+    "${CMAKE_CURRENT_BINARY_DIR}/updater_param.sfo"
+)
+add_dependencies(${PROJECT_NAME} XcitedUpdaterAssets)
 
 # UNSAFE flag enables full hardware H.264 videodec, ScePromoterUtil & ux0:data vault access
 vita_create_self(eboot.bin ${PROJECT_NAME} UNSAFE)
