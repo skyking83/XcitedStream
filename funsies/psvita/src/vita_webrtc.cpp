@@ -1109,7 +1109,9 @@ bool VitaWebRtcSession::startRemotePlay(XboxAuth* auth, const std::string& serve
         std::lock_guard<std::mutex> lock(statsMutex_);
         stats_ = {};
     }
-    workerThread_ = std::thread(&VitaWebRtcSession::runSession, this, auth, serverId, config);
+    workerThread_.start("XcitedWebRTC", [this, auth, serverId, config]() {
+        runSession(auth, serverId, config);
+    }, 1024 * 1024);
     return true;
 }
 

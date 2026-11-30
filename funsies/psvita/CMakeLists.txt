@@ -63,10 +63,17 @@ target_compile_definitions(${PROJECT_NAME} PRIVATE
 
 target_compile_options(${PROJECT_NAME} PRIVATE
   -O2
+  -pthread
   -Wall
   -Wno-unused-parameter
   -Wno-sign-compare
   -Wno-psabi
+)
+
+# Force static libpthread.a to link pthread_create so libstdc++ __gthread_active_p() == 1
+# and std::mutex is genuinely active across native sceKernelCreateThread workers.
+target_link_options(${PROJECT_NAME} PRIVATE
+  -Wl,-u,pthread_create
 )
 
 target_link_libraries(${PROJECT_NAME} PRIVATE

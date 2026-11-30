@@ -53,7 +53,7 @@ bool VitaAudio::start() {
     }
 
     running_.store(true);
-    thread_ = std::thread(&VitaAudio::audioLoop, this);
+    thread_.start("XcitedAudio", [this]() { audioLoop(); }, 256 * 1024);
     LOG_INFO("VitaAudio", "Opus 48kHz stereo -> SceAudioOut started");
     return true;
 }

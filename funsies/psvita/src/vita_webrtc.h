@@ -5,12 +5,13 @@
 #include "protocol/gssv_client.h"
 #include "webrtc/h264_depacketizer.h"
 
+#include "vita_thread.h"
+
 #include <atomic>
 #include <cstdint>
 #include <functional>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace xcited::vita {
@@ -66,7 +67,7 @@ private:
     mutable std::mutex statsMutex_;
     StreamStats stats_{};
 
-    std::thread workerThread_;
+    VitaThread workerThread_;
 };
 
 } // namespace xcited::vita

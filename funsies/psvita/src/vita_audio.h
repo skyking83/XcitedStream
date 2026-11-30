@@ -1,9 +1,10 @@
 #pragma once
 
+#include "vita_thread.h"
+
 #include <atomic>
 #include <cstdint>
 #include <mutex>
-#include <thread>
 #include <vector>
 
 struct OpusDecoder;
@@ -32,7 +33,7 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<float> volume_{1.0f};
     std::atomic<bool> muted_{false};
-    std::thread thread_;
+    VitaThread thread_;
 
     std::mutex ringMutex_;
     std::vector<int16_t> ring_;

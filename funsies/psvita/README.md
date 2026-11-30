@@ -21,7 +21,7 @@ Requires a PS Vita (1000 OLED, 2000 Slim, or PSTV) running **HENkaku / Ensō** w
 
 ### Option 1: Instant 1-Scan QR Install *(No PC Required!)*
 
-1. Open **VitaShell** on your PS Vita.
+1. Open **VitaShell** on your PS Vita and press **`O`** until you are on the **root drive list screen** (`ux0:`, `ur0:`, etc.).
 2. Press **`L + R`** together to open VitaShell's built-in QR Code camera scanner.
 3. Point your Vita camera at the QR code below and press **`X`** to confirm download & install!
 

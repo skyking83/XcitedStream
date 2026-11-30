@@ -8,6 +8,7 @@
 #include "vita_decoder.h"
 #include "vita_input.h"
 #include "vita_net_init.h"
+#include "vita_thread.h"
 #include "vita_webrtc.h"
 
 #include <psp2/kernel/processmgr.h>
@@ -23,7 +24,6 @@
 #include <cstring>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
 // Increase PS Vita main thread stack & libc heap for OpenSSL DTLS + JSON + H.264 depacketizer
@@ -196,10 +196,10 @@ int main(int, char**) {
     VitaWebRtcSession session;
 
     std::atomic<bool> quit{false};
-    std::thread authThread;
-    std::thread consolesThread;
+    VitaThread authThread;
+    VitaThread consolesThread;
 
-    auto joinThread = [](std::thread& t) {
+    auto joinThread = [](VitaThread& t) {
         if (t.joinable()) t.join();
     };
 
@@ -210,8 +210,7 @@ int main(int, char**) {
             app.consolesBusy = true;
             app.consolesStatus = "Searching for Xbox consoles...";
         }
-        joinThread(consolesThread);
-        consolesThread = std::thread([&]() {
+        consolesThread.start("XcitedConsoles", [&]() {
             std::vector<ConsoleInfo> list;
             std::string err;
             VideoSettings vs = app.config.video;
@@ -257,8 +256,7 @@ int main(int, char**) {
             app.deviceCode = {};
             app.deviceQr = {};
         }
-        joinThread(authThread);
-        authThread = std::thread([&]() {
+        authThread.start("XcitedAuth", [&]() {
             DeviceCodeInfo info;
             std::string err;
             if (!auth.startDeviceCodeFlow(info, err)) {
@@ -324,7 +322,7 @@ int main(int, char**) {
     } else if (auth.hasSavedCredentials()) {
         app.authBusy = true;
         app.authStatus = "Restoring saved Xbox login...";
-        authThread = std::thread([&]() {
+        authThread.start("XcitedSilentAuth", [&]() {
             std::string err;
             const bool ok = auth.trySilentSignIn(err);
             {
