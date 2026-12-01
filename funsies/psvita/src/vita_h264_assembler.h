@@ -37,7 +37,7 @@ public:
     using FrameCallback = std::function<void(const uint8_t* annexB, size_t size, bool isKeyframe)>;
     using KeyframeRequestCallback = std::function<void()>;
 
-    static constexpr size_t kMaxFrameSlots = 4;
+    static constexpr size_t kMaxFrameSlots = 6;
     static constexpr size_t kMaxPacketsPerFrame = 256;
     static constexpr size_t kMaxRtpPayloadBytes = 1500;
 
@@ -54,7 +54,10 @@ public:
 
     void setLowLatencyMode(bool lowLatency, int maxBufferFrames) {
         lowLatency_ = lowLatency;
-        maxBufferFrames_ = std::clamp(maxBufferFrames, 1, static_cast<int>(kMaxFrameSlots - 1));
+        // Allow at least 4 overlapping in-flight frame slots so 802.11n Wi-Fi bursts
+        // (60-120 packets spanning 2-3 frames) NEVER prematurely kill an assembling frame!
+        // Complete contiguous frames STILL flush immediately with 0 ms delay.
+        maxBufferFrames_ = std::clamp(maxBufferFrames, 3, static_cast<int>(kMaxFrameSlots - 1));
     }
 
     void reset() {
@@ -120,12 +123,13 @@ public:
         return m;
     }
 
-    // Call periodically (~2 ms) even when no new packets arrive so stalled frames flush promptly.
+    // Call after draining a full UDP socket burst (and every ~2 ms idle) so intra-burst
+    // packet reordering NEVER triggers premature gap drops!
     void tick(double nowMs) {
         checkAndEmitReadyFrames(nowMs);
     }
 
-    void pushRtpPacket(const uint8_t* data, size_t size, double arrivalMs) {
+    void pushRtpPacket(const uint8_t* data, size_t size, double arrivalMs, bool deferFlush = false) {
         if (!data || size < 12) return;
         const uint8_t b0 = data[0];
         const uint8_t b1 = data[1];
@@ -209,10 +213,11 @@ public:
             }
         }
 
-        if (payloadEnd <= offset) return;
-        const size_t payloadLen = payloadEnd - offset;
+        const size_t payloadLen = (payloadEnd > offset) ? (payloadEnd - offset) : 0;
         if (payloadLen > kMaxRtpPayloadBytes) return;
 
+        // Even empty RTP padding/BWE-probe packets (payloadLen == 0) MUST have their seq
+        // recorded in the frame slot so they don't create false sequence gaps!
         FrameSlot* slot = findOrAllocSlot(rtpTs, arrivalMs);
         if (!slot) return;
 
@@ -220,7 +225,7 @@ public:
         for (size_t i = 0; i < slot->count; ++i) {
             if (slot->packets[i].seq == seq) {
                 if (marker) slot->markerReceived = true;
-                checkAndEmitReadyFrames(arrivalMs);
+                if (!deferFlush) checkAndEmitReadyFrames(arrivalMs);
                 return;
             }
         }
@@ -241,10 +246,14 @@ public:
             PacketSlot& ps = slot->packets[slot->count++];
             ps.seq = seq;
             ps.len = static_cast<uint16_t>(payloadLen);
-            std::memcpy(ps.data, data + offset, payloadLen);
+            if (payloadLen > 0) {
+                std::memcpy(ps.data, data + offset, payloadLen);
+            }
         }
 
-        checkAndEmitReadyFrames(arrivalMs);
+        if (!deferFlush) {
+            checkAndEmitReadyFrames(arrivalMs);
+        }
     }
 
 private:
@@ -321,8 +330,12 @@ private:
     }
 
     void checkAndEmitReadyFrames(double nowMs) {
-        constexpr double kNackGapWaitMs = 28.0;      // Gives 2ms/marker NACK plenty of room to recover over Wi-Fi!
-        constexpr double kMaxFrameWaitMs = 55.0;
+        // PS Vita's 2.4 GHz 802.11n Wi-Fi delivers packets in ~25-40 ms AMPDU bursts.
+        // Complete contiguous frames flush IMMEDIATELY (0 ms delay!).
+        // Incomplete frames get 55 ms so the next Wi-Fi burst + NACK retransmit arrives
+        // cleanly instead of triggering false gapDrops and 42 KB IDR storms!
+        constexpr double kNackGapWaitMs = 55.0;
+        constexpr double kMaxFrameWaitMs = 75.0;
 
         while (true) {
             FrameSlot* oldest = findOldestSlot();
@@ -480,6 +493,8 @@ private:
         slot.count = 0;
 
         if (annexBOut_.empty()) {
+            // Pure padding/probe frame (only len==0 packets, no VCL slice): ignore silently!
+            if (!internalGap) return;
             framesDropped_.fetch_add(1, std::memory_order_relaxed);
             gapDrops_.fetch_add(1, std::memory_order_relaxed);
             awaitingKeyframe_ = true;

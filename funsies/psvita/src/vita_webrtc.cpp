@@ -1624,10 +1624,10 @@ void VitaWebRtcSession::runSession(XboxAuth* auth, std::string serverId, AppConf
             size_t keep = 0;
             for (size_t i = 0; i < pendingNackCount; ++i) {
                 const double ageMs = nowMs - pendingNacks[i].addedMs;
-                if (ageMs >= 35.0) {
+                if (ageMs >= 50.0) {
                     continue; // Too old; drop
                 }
-                if ((forceImmediate || ageMs >= 2.0) && toNackCount < 16) {
+                if ((forceImmediate || ageMs >= 5.0) && toNackCount < 16) {
                     toNack[toNackCount++] = pendingNacks[i].seq;
                 } else {
                     pendingNacks[keep++] = pendingNacks[i];
@@ -1636,6 +1636,9 @@ void VitaWebRtcSession::runSession(XboxAuth* auth, std::string serverId, AppConf
             pendingNackCount = keep;
             if (toNackCount == 0) return;
 
+            std::sort(toNack, toNack + toNackCount, [](uint16_t a, uint16_t b) {
+                return static_cast<int16_t>(a - b) < 0;
+            });
             const uint16_t pid = toNack[0];
             uint16_t blp = 0;
             for (size_t k = 1; k < toNackCount; ++k) {
@@ -1966,10 +1969,13 @@ void VitaWebRtcSession::runSession(XboxAuth* auth, std::string serverId, AppConf
             // F. 30-second GSSV HTTP keepalive runs asynchronously on keepaliveThread (Core 0)
             //    so UDP packet drain on Core 1 never stalls for ~500 ms every 30 s.
 
-            // G. Drain all pending UDP packets (RFC 7983 demux) - high burst prevents Wi-Fi drops
+            // G. Drain ALL pending UDP packets in one uninterrupted 256-packet burst BEFORE
+            //    flushing H.264 frames or firing NACKs (prevents intra-burst reordering drops!)
             bool gotAnyPacket = false;
+            bool sawVideoInBurst = false;
+            bool sawMarkerInBurst = false;
             uint32_t burstCount = 0;
-            for (int burst = 0; burst < 128; ++burst) {
+            for (int burst = 0; burst < 256; ++burst) {
                 SceNetSockaddrIn from{};
                 unsigned int flen = sizeof(from);
                 const int n = sceNetRecvfrom(udpSock, rxBuf.data(), rxBuf.size(), 0,
@@ -2096,14 +2102,11 @@ void VitaWebRtcSession::runSession(XboxAuth* auth, std::string serverId, AppConf
                             }
                         }
 
-                        // Marker bit (end-of-frame): immediately fire NACK for any missing packets
-                        // in this frame so Xbox's LAN retransmission beats the 28 ms depacketizer window!
-                        if (marker && pendingNackCount > 0) {
-                            flushPendingNacks(now, true);
-                        }
+                        sawVideoInBurst = true;
+                        if (marker) sawMarkerInBurst = true;
 
-                        // Zero-alloc H.264 Video RTP -> Core 2 triple-buffered hardware decode!
-                        h264_.pushRtpPacket(rtp, rtpLen, now);
+                        // Defer frame flush until AFTER the entire 256-packet kernel UDP burst is drained!
+                        h264_.pushRtpPacket(rtp, rtpLen, now, true);
                     } else if (pt == 111) {
                         // Opus Audio RTP -> strip RTP header and feed VitaAudio
                         const bool hasPad = (rtp[0] & 0x20u) != 0;
@@ -2127,6 +2130,14 @@ void VitaWebRtcSession::runSession(XboxAuth* auth, std::string serverId, AppConf
 
             if (burstCount > maxUdpBurst_.load(std::memory_order_relaxed)) {
                 maxUdpBurst_.store(burstCount, std::memory_order_relaxed);
+            }
+            if (sawVideoInBurst) {
+                // Flush all complete/ready H.264 frames now that the entire Wi-Fi burst is ingested!
+                h264_.tick(now);
+                // Only fire immediate Marker-NACK if packets are STILL missing after the full burst
+                if (sawMarkerInBurst && pendingNackCount > 0) {
+                    flushPendingNacks(now, true);
+                }
             }
 
             // H. Update bitrate stat every 500ms
