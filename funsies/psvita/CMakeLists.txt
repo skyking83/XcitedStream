@@ -83,14 +83,15 @@ target_link_options(${PROJECT_NAME} PRIVATE
 target_link_libraries(${PROJECT_NAME} PRIVATE
   nlohmann_json::nlohmann_json
   vita2d
+  freetype
   curl
   zstd
   ssl
   crypto
   opus
   png
+  bz2
   jpeg
-  freetype
   z
   m
   pthread
