@@ -44,6 +44,7 @@ add_executable(${PROJECT_NAME}
   src/vita_webrtc.cpp
   src/vita_autotuner.cpp
   src/vita_updater.cpp
+  src/vita_telemetry.cpp
 
   # Shared XcitedStream core / Xbox Live / GSSV / RTP / Input / QR modules
   ${XCITED_ROOT}/src/core/logger.cpp

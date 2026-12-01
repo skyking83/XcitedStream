@@ -44,6 +44,20 @@ public:
     std::string statusText() const;
     StreamStats getStats() const;
 
+    struct LiveDiagnostics {
+        RtpMetrics rtp{};
+        double bitrateMbps = 0.0;
+        double loss1sPct = 0.0;
+        double maxUdpGapMs = 0.0;
+        uint32_t maxUdpBurst = 0;
+        uint32_t targetKbps = 0;
+        uint32_t rembMbps = 0;
+        uint64_t nacksSent = 0;
+        uint64_t idrRequests = 0;
+        std::string iceType;
+    };
+    LiveDiagnostics getDiagnostics(bool resetPeaks = false);
+
 private:
     void setState(SessionState st, const std::string& msg);
     void runSession(XboxAuth* auth, std::string serverId, AppConfig config);
@@ -68,6 +82,9 @@ private:
 
     mutable std::mutex statsMutex_;
     StreamStats stats_{};
+    std::atomic<double> loss1sPct_{0.0};
+    std::atomic<double> maxUdpGapMs_{0.0};
+    std::atomic<uint32_t> maxUdpBurst_{0};
 
     VitaThread workerThread_;
 };

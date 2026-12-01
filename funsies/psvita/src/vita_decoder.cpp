@@ -291,7 +291,11 @@ bool VitaHardwareDecoder::init(uint32_t maxWidth, uint32_t maxHeight) {
     gpuInFlightIndex_.store(-1, std::memory_order_release);
     queueDepth_.store(0, std::memory_order_relaxed);
     framesDecoded_.store(0, std::memory_order_relaxed);
+    framesPublished_.store(0, std::memory_order_relaxed);
     framesDroppedQueue_.store(0, std::memory_order_relaxed);
+    lastDecodeMs_.store(0.0, std::memory_order_relaxed);
+    avgDecodeMs_.store(0.0, std::memory_order_relaxed);
+    maxDecodeMs_.store(0.0, std::memory_order_relaxed);
     decodedWidth_.store(0, std::memory_order_relaxed);
     decodedHeight_.store(0, std::memory_order_relaxed);
     initialized_.store(true, std::memory_order_release);
@@ -509,7 +513,13 @@ bool VitaHardwareDecoder::decodeAccessUnitNow(const uint8_t* annexBData, size_t 
 
     if (arrayPic.numOfOutput > 0) {
         const auto t1 = std::chrono::steady_clock::now();
-        lastDecodeMs_.store(std::chrono::duration<double, std::milli>(t1 - t0).count(), std::memory_order_relaxed);
+        const double decMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        lastDecodeMs_.store(decMs, std::memory_order_relaxed);
+        const double prevAvg = avgDecodeMs_.load(std::memory_order_relaxed);
+        avgDecodeMs_.store((prevAvg > 0.0) ? (prevAvg * 0.85 + decMs * 0.15) : decMs, std::memory_order_relaxed);
+        if (decMs > maxDecodeMs_.load(std::memory_order_relaxed)) {
+            maxDecodeMs_.store(decMs, std::memory_order_relaxed);
+        }
 
         if (sps.valid && sps.width > 0 && sps.height > 0) {
             decodedWidth_.store(sps.width, std::memory_order_relaxed);
@@ -524,12 +534,13 @@ bool VitaHardwareDecoder::decodeAccessUnitNow(const uint8_t* annexBData, size_t 
             LOG_INFO("VitaDec", "FIRST HARDWARE-DECODED XBOX FRAME RENDERED (" +
                                     std::to_string(decodedWidth_.load()) + "x" +
                                     std::to_string(decodedHeight_.load()) +
-                                    ", dec=" + std::to_string(lastDecodeMs_.load()) + " ms)!");
+                                    ", dec=" + std::to_string(decMs) + " ms)!");
         }
 
         if (publishToDisplay || !hasFrame_.load(std::memory_order_relaxed)) {
             frontIndex_.store(backIdx, std::memory_order_release);
             hasFrame_.store(true, std::memory_order_release);
+            framesPublished_.fetch_add(1, std::memory_order_relaxed);
         }
         return true;
     }

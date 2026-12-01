@@ -51,6 +51,9 @@ bool VitaAudio::start() {
         writePos_ = 0;
         available_ = 0;
     }
+    bufferedMs_.store(0.0, std::memory_order_relaxed);
+    underruns_.store(0, std::memory_order_relaxed);
+    packetsDecoded_.store(0, std::memory_order_relaxed);
 
     running_.store(true);
     // Pin audio playback to Core 2 at high priority (0x60) so 20 ms grains never stutter!
@@ -112,6 +115,9 @@ void VitaAudio::pushOpusPacket(const uint8_t* data, size_t size) {
         writePos_ = (writePos_ + 1) % ring_.size();
         available_++;
     }
+    packetsDecoded_.fetch_add(1, std::memory_order_relaxed);
+    bufferedMs_.store(1000.0 * static_cast<double>(available_) / static_cast<double>(kSampleRate * kChannels),
+                      std::memory_order_relaxed);
 }
 
 void VitaAudio::audioLoop() {
@@ -132,10 +138,18 @@ void VitaAudio::audioLoop() {
                     readPos_ = (readPos_ + 1) % ring_.size();
                 }
                 available_ -= kGrainSamples;
+                bufferedMs_.store(1000.0 * static_cast<double>(available_) / static_cast<double>(kSampleRate * kChannels),
+                                  std::memory_order_relaxed);
             } else {
                 // Clean silence on underrun and re-arm 1-frame cushion to prevent crackling
                 std::memset(out.data(), 0, kGrainSamples * sizeof(int16_t));
-                if (available_ == 0) prebuffered = false;
+                if (prebuffered) {
+                    underruns_.fetch_add(1, std::memory_order_relaxed);
+                }
+                if (available_ == 0) {
+                    prebuffered = false;
+                    bufferedMs_.store(0.0, std::memory_order_relaxed);
+                }
             }
         }
 

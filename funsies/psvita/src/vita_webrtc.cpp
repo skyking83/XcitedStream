@@ -1236,6 +1236,26 @@ StreamStats VitaWebRtcSession::getStats() const {
     return st;
 }
 
+VitaWebRtcSession::LiveDiagnostics VitaWebRtcSession::getDiagnostics(bool resetPeaks) {
+    LiveDiagnostics d{};
+    {
+        std::lock_guard<std::mutex> lock(statsMutex_);
+        d.bitrateMbps = stats_.bitrateMbps;
+        d.rembMbps = stats_.rembMbps;
+        d.nacksSent = stats_.nacksSent;
+        d.idrRequests = stats_.keyframeRequests;
+        d.iceType = stats_.iceCandidateType;
+    }
+    d.rtp = h264_.getMetrics(resetPeaks);
+    d.loss1sPct = loss1sPct_.load(std::memory_order_relaxed);
+    d.targetKbps = targetBitrateKbps_.load(std::memory_order_relaxed);
+    d.maxUdpGapMs = resetPeaks ? maxUdpGapMs_.exchange(0.0, std::memory_order_relaxed)
+                               : maxUdpGapMs_.load(std::memory_order_relaxed);
+    d.maxUdpBurst = resetPeaks ? maxUdpBurst_.exchange(0, std::memory_order_relaxed)
+                               : maxUdpBurst_.load(std::memory_order_relaxed);
+    return d;
+}
+
 void VitaWebRtcSession::requestKeyframe(bool) {
     keyframeRequested_.store(true);
 }
@@ -1259,6 +1279,9 @@ bool VitaWebRtcSession::startRemotePlay(XboxAuth* auth, const std::string& serve
         std::lock_guard<std::mutex> lock(statsMutex_);
         stats_ = {};
     }
+    loss1sPct_.store(0.0, std::memory_order_relaxed);
+    maxUdpGapMs_.store(0.0, std::memory_order_relaxed);
+    maxUdpBurst_.store(0, std::memory_order_relaxed);
     // Pin WebRTC UDP/SRTP/SCTP worker to User CPU Core 1 (priority 0x64) so it never competes
     // with 60 Hz vita2d rendering (Core 0) or SceAvcdec hardware video decoding (Core 2)!
     workerThread_.start("XcitedWebRTC", [this, auth, serverId, config]() {
@@ -1791,6 +1814,7 @@ void VitaWebRtcSession::runSession(XboxAuth* auth, std::string serverId, AppConf
         double lastSctpInitMs = 0.0;
         double lastInputMs = 0.0;
         double lastBitrateMs = steadyNowMs();
+        double lastAnyUdpRxMs = 0.0;
         uint64_t lastBitrateBytes = 0;
         const double connectStartMs = steadyNowMs();
         int guideHoldTicks = 0;
@@ -1875,6 +1899,7 @@ void VitaWebRtcSession::runSession(XboxAuth* auth, std::string serverId, AppConf
 
                 const uint64_t dTot = dRecv + dLost;
                 const double lossPct = (dTot > 20) ? (100.0 * static_cast<double>(dLost) / static_cast<double>(dTot)) : 0.0;
+                loss1sPct_.store(lossPct, std::memory_order_relaxed);
                 if (lossPct > 2.5) {
                     cleanAdaptSecs = 0;
                     if (adaptiveKbps > 3000u) {
@@ -1943,13 +1968,22 @@ void VitaWebRtcSession::runSession(XboxAuth* auth, std::string serverId, AppConf
 
             // G. Drain all pending UDP packets (RFC 7983 demux) - high burst prevents Wi-Fi drops
             bool gotAnyPacket = false;
+            uint32_t burstCount = 0;
             for (int burst = 0; burst < 128; ++burst) {
                 SceNetSockaddrIn from{};
                 unsigned int flen = sizeof(from);
                 const int n = sceNetRecvfrom(udpSock, rxBuf.data(), rxBuf.size(), 0,
                                              reinterpret_cast<SceNetSockaddr*>(&from), &flen);
                 if (n <= 0) break;
+                if (!gotAnyPacket && handshakeDone && lastAnyUdpRxMs > 0.0) {
+                    const double udpGap = now - lastAnyUdpRxMs;
+                    if (udpGap > maxUdpGapMs_.load(std::memory_order_relaxed)) {
+                        maxUdpGapMs_.store(udpGap, std::memory_order_relaxed);
+                    }
+                }
                 gotAnyPacket = true;
+                burstCount++;
+                if (handshakeDone) lastAnyUdpRxMs = now;
 
                 const uint8_t b0 = rxBuf[0];
                 const uint32_t fromIp = from.sin_addr.s_addr;
@@ -2089,6 +2123,10 @@ void VitaWebRtcSession::runSession(XboxAuth* auth, std::string serverId, AppConf
                         }
                     }
                 }
+            }
+
+            if (burstCount > maxUdpBurst_.load(std::memory_order_relaxed)) {
+                maxUdpBurst_.store(burstCount, std::memory_order_relaxed);
             }
 
             // H. Update bitrate stat every 500ms

@@ -9,6 +9,7 @@
 #include "vita_decoder.h"
 #include "vita_input.h"
 #include "vita_net_init.h"
+#include "vita_telemetry.h"
 #include "vita_thread.h"
 #include "vita_updater.h"
 #include "vita_webrtc.h"
@@ -215,6 +216,8 @@ int main(int, char**) {
     VitaAudio audio;
     VitaWebRtcSession session;
     VitaSelfUpdater updater;
+    VitaTelemetryServer telemetry;
+    telemetry.start(9876);
 
     std::atomic<bool> quit{false};
     VitaThread authThread;
@@ -438,10 +441,17 @@ int main(int, char**) {
         app.showOverlay = false;
     };
 
-    // FPS counter for Perf HUD
+    // FPS counter for Perf HUD & 1 Hz live LAN telemetry sampler
+    const auto appBootTp = std::chrono::steady_clock::now();
     uint64_t lastHudFrames = 0;
     double hudFps = 0.0;
-    auto lastHudTick = std::chrono::steady_clock::now();
+    auto lastHudTick = appBootTp;
+
+    uint64_t lastTelemDecFrames = 0;
+    uint32_t renderFramesWindow = 0;
+    double renderMaxGapMs = 0.0;
+    auto lastRenderTp = appBootTp;
+    auto lastTelemTick = appBootTp;
 
     // Main 60 FPS UI & Streaming Render Loop
     while (!quit.load()) {
@@ -610,14 +620,76 @@ int main(int, char**) {
             }
         }
 
-        // Update Perf HUD FPS once every 500ms
+        // Update Perf HUD FPS (2 Hz) & live LAN telemetry snapshot (1 Hz)
         const auto nowTp = std::chrono::steady_clock::now();
+        const double frameGapMs = std::chrono::duration<double, std::milli>(nowTp - lastRenderTp).count();
+        lastRenderTp = nowTp;
+        renderFramesWindow++;
+        if (frameGapMs > renderMaxGapMs) renderMaxGapMs = frameGapMs;
+
         const double hudElapsed = std::chrono::duration<double>(nowTp - lastHudTick).count();
         if (hudElapsed >= 0.5) {
             const uint64_t f = decoder.framesDecoded();
             hudFps = static_cast<double>(f - lastHudFrames) / hudElapsed;
             lastHudFrames = f;
             lastHudTick = nowTp;
+        }
+
+        const double telemElapsed = std::chrono::duration<double>(nowTp - lastTelemTick).count();
+        if (telemElapsed >= 1.0) {
+            const uint64_t curDec = decoder.framesDecoded();
+            const VitaWebRtcSession::LiveDiagnostics diag = session.getDiagnostics(true);
+
+            VitaTelemetrySample sample{};
+            sample.uptimeSec = std::chrono::duration<double>(nowTp - appBootTp).count();
+            sample.inStream = app.inStreamView;
+            sample.consoleName = app.activeConsoleName;
+            sample.sessionState = session.statusText();
+            sample.wifiRssi = getWifiRssiPercent();
+
+            sample.width = decoder.decodedWidth();
+            sample.height = decoder.decodedHeight();
+            sample.decodeFps = static_cast<double>(curDec - lastTelemDecFrames) / telemElapsed;
+            sample.renderFps = static_cast<double>(renderFramesWindow) / telemElapsed;
+            sample.renderMaxGapMs = renderMaxGapMs;
+            sample.decLastMs = decoder.lastDecodeMs();
+            sample.decAvgMs = decoder.avgDecodeMs();
+            sample.decMaxMs = decoder.takeMaxDecodeMs();
+            sample.frameArrivalMaxGapMs = diag.rtp.maxFrameGapMs;
+            sample.queueDepth = decoder.queueDepth();
+            sample.queueDrops = decoder.framesDroppedQueue();
+            sample.framesDecoded = curDec;
+            sample.framesPublished = decoder.framesPublished();
+            sample.framesAssembled = diag.rtp.framesAssembled;
+            sample.framesDropped = diag.rtp.framesDropped;
+            sample.gapDrops = diag.rtp.gapDrops;
+            sample.awaitingIdrDrops = diag.rtp.awaitingIdrDrops;
+            sample.awaitingKeyframe = diag.rtp.awaitingKeyframe;
+
+            sample.bitrateMbps = diag.bitrateMbps;
+            sample.targetKbps = diag.targetKbps;
+            sample.rembMbps = diag.rembMbps;
+            sample.packetsRx = diag.rtp.packetsReceived;
+            sample.packetsLost = diag.rtp.packetsLost;
+            sample.loss1sPct = diag.loss1sPct;
+            sample.jitterMs = diag.rtp.jitterMs;
+            sample.nacksSent = diag.nacksSent;
+            sample.nacksRecovered = diag.rtp.nacksRecovered;
+            sample.idrRequests = diag.idrRequests;
+            sample.maxUdpGapMs = diag.maxUdpGapMs;
+            sample.maxUdpBurst = diag.maxUdpBurst;
+            sample.iceType = diag.iceType;
+
+            sample.audioBufMs = audio.bufferedMs();
+            sample.audioUnderruns = audio.underruns();
+            sample.audioPackets = audio.packetsDecoded();
+
+            telemetry.recordSample(sample);
+
+            lastTelemDecFrames = curDec;
+            renderFramesWindow = 0;
+            renderMaxGapMs = 0.0;
+            lastTelemTick = nowTp;
         }
 
         // =====================================================================
@@ -893,6 +965,7 @@ int main(int, char**) {
     }
 
     stopActiveStream();
+    telemetry.stop();
     joinThread(authThread);
     joinThread(consolesThread);
     joinThread(autoTuneThread);

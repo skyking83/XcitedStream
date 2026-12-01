@@ -25,6 +25,10 @@ public:
 
     void pushOpusPacket(const uint8_t* data, size_t size);
 
+    double bufferedMs() const { return bufferedMs_.load(std::memory_order_relaxed); }
+    uint64_t underruns() const { return underruns_.load(std::memory_order_relaxed); }
+    uint64_t packetsDecoded() const { return packetsDecoded_.load(std::memory_order_relaxed); }
+
 private:
     void audioLoop();
 
@@ -33,6 +37,9 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<float> volume_{1.0f};
     std::atomic<bool> muted_{false};
+    std::atomic<double> bufferedMs_{0.0};
+    std::atomic<uint64_t> underruns_{0};
+    std::atomic<uint64_t> packetsDecoded_{0};
     VitaThread thread_;
 
     std::mutex ringMutex_;

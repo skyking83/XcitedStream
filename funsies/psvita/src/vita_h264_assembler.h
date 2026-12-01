@@ -21,7 +21,12 @@ struct RtpMetrics {
     uint64_t bytesReceived = 0;
     uint64_t framesAssembled = 0;
     uint64_t framesDropped = 0;
+    uint64_t nacksRecovered = 0;
+    uint64_t gapDrops = 0;
+    uint64_t awaitingIdrDrops = 0;
+    bool awaitingKeyframe = false;
     double jitterMs = 0.0;
+    double maxFrameGapMs = 0.0;
 };
 
 // Zero-allocation, zero-mutex H.264 RTP depacketizer tailored specifically for PS Vita's
@@ -73,7 +78,30 @@ public:
         bytesReceived_.store(0, std::memory_order_relaxed);
         framesAssembled_.store(0, std::memory_order_relaxed);
         framesDropped_.store(0, std::memory_order_relaxed);
+        nacksRecovered_.store(0, std::memory_order_relaxed);
+        gapDrops_.store(0, std::memory_order_relaxed);
+        awaitingIdrDrops_.store(0, std::memory_order_relaxed);
+        awaitingKfAtomic_.store(true, std::memory_order_relaxed);
         jitterMs_.store(0.0, std::memory_order_relaxed);
+        maxFrameGapMs_.store(0.0, std::memory_order_relaxed);
+        lastEmittedFrameMs_ = 0.0;
+    }
+
+    RtpMetrics getMetrics(bool resetPeaks = false) {
+        RtpMetrics m{};
+        m.packetsReceived = packetsReceived_.load(std::memory_order_relaxed);
+        m.packetsLost = packetsLost_.load(std::memory_order_relaxed);
+        m.bytesReceived = bytesReceived_.load(std::memory_order_relaxed);
+        m.framesAssembled = framesAssembled_.load(std::memory_order_relaxed);
+        m.framesDropped = framesDropped_.load(std::memory_order_relaxed);
+        m.nacksRecovered = nacksRecovered_.load(std::memory_order_relaxed);
+        m.gapDrops = gapDrops_.load(std::memory_order_relaxed);
+        m.awaitingIdrDrops = awaitingIdrDrops_.load(std::memory_order_relaxed);
+        m.awaitingKeyframe = awaitingKfAtomic_.load(std::memory_order_relaxed);
+        m.jitterMs = jitterMs_.load(std::memory_order_relaxed);
+        m.maxFrameGapMs = resetPeaks ? maxFrameGapMs_.exchange(0.0, std::memory_order_relaxed)
+                                     : maxFrameGapMs_.load(std::memory_order_relaxed);
+        return m;
     }
 
     RtpMetrics getMetrics() const {
@@ -83,7 +111,12 @@ public:
         m.bytesReceived = bytesReceived_.load(std::memory_order_relaxed);
         m.framesAssembled = framesAssembled_.load(std::memory_order_relaxed);
         m.framesDropped = framesDropped_.load(std::memory_order_relaxed);
+        m.nacksRecovered = nacksRecovered_.load(std::memory_order_relaxed);
+        m.gapDrops = gapDrops_.load(std::memory_order_relaxed);
+        m.awaitingIdrDrops = awaitingIdrDrops_.load(std::memory_order_relaxed);
+        m.awaitingKeyframe = awaitingKfAtomic_.load(std::memory_order_relaxed);
         m.jitterMs = jitterMs_.load(std::memory_order_relaxed);
+        m.maxFrameGapMs = maxFrameGapMs_.load(std::memory_order_relaxed);
         return m;
     }
 
@@ -169,6 +202,7 @@ public:
                     }
                 }
                 if (!alreadyHave) {
+                    nacksRecovered_.fetch_add(1, std::memory_order_relaxed);
                     uint64_t cur = packetsLost_.load(std::memory_order_relaxed);
                     if (cur > 0) packetsLost_.store(cur - 1, std::memory_order_relaxed);
                 }
@@ -447,7 +481,9 @@ private:
 
         if (annexBOut_.empty()) {
             framesDropped_.fetch_add(1, std::memory_order_relaxed);
+            gapDrops_.fetch_add(1, std::memory_order_relaxed);
             awaitingKeyframe_ = true;
+            awaitingKfAtomic_.store(true, std::memory_order_relaxed);
             maybeRequestKeyframe(nowMs);
             return;
         }
@@ -455,13 +491,16 @@ private:
 
         if (internalGap) {
             framesDropped_.fetch_add(1, std::memory_order_relaxed);
+            gapDrops_.fetch_add(1, std::memory_order_relaxed);
             awaitingKeyframe_ = true;
+            awaitingKfAtomic_.store(true, std::memory_order_relaxed);
             maybeRequestKeyframe(nowMs);
             return;
         }
 
         if (isKeyframe) {
             awaitingKeyframe_ = false;
+            awaitingKfAtomic_.store(false, std::memory_order_relaxed);
             if ((!hasSps && !cachedSps_.empty()) || (!hasPps && !cachedPps_.empty())) {
                 static constexpr uint8_t kSc[4] = {0x00, 0x00, 0x00, 0x01};
                 prefixTmp_.clear();
@@ -479,9 +518,17 @@ private:
             }
         } else if (awaitingKeyframe_) {
             framesDropped_.fetch_add(1, std::memory_order_relaxed);
+            awaitingIdrDrops_.fetch_add(1, std::memory_order_relaxed);
             maybeRequestKeyframe(nowMs);
             return;
         }
+
+        if (lastEmittedFrameMs_ > 0.0) {
+            const double gap = nowMs - lastEmittedFrameMs_;
+            double prevMax = maxFrameGapMs_.load(std::memory_order_relaxed);
+            if (gap > prevMax) maxFrameGapMs_.store(gap, std::memory_order_relaxed);
+        }
+        lastEmittedFrameMs_ = nowMs;
 
         framesAssembled_.fetch_add(1, std::memory_order_relaxed);
         if (onFrame_) {
@@ -512,7 +559,13 @@ private:
     std::atomic<uint64_t> bytesReceived_{0};
     std::atomic<uint64_t> framesAssembled_{0};
     std::atomic<uint64_t> framesDropped_{0};
+    std::atomic<uint64_t> nacksRecovered_{0};
+    std::atomic<uint64_t> gapDrops_{0};
+    std::atomic<uint64_t> awaitingIdrDrops_{0};
+    std::atomic<bool> awaitingKfAtomic_{true};
     std::atomic<double> jitterMs_{0.0};
+    std::atomic<double> maxFrameGapMs_{0.0};
+    double lastEmittedFrameMs_ = 0.0;
 
     FrameCallback onFrame_;
     KeyframeRequestCallback onKeyframeRequest_;

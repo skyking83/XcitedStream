@@ -37,9 +37,12 @@ public:
     uint32_t decodedWidth() const { return decodedWidth_.load(std::memory_order_relaxed); }
     uint32_t decodedHeight() const { return decodedHeight_.load(std::memory_order_relaxed); }
     uint64_t framesDecoded() const { return framesDecoded_.load(std::memory_order_relaxed); }
+    uint64_t framesPublished() const { return framesPublished_.load(std::memory_order_relaxed); }
     uint64_t framesDroppedQueue() const { return framesDroppedQueue_.load(std::memory_order_relaxed); }
     uint32_t queueDepth() const { return queueDepth_.load(std::memory_order_relaxed); }
     double lastDecodeMs() const { return lastDecodeMs_.load(std::memory_order_relaxed); }
+    double avgDecodeMs() const { return avgDecodeMs_.load(std::memory_order_relaxed); }
+    double takeMaxDecodeMs() { return maxDecodeMs_.exchange(0.0, std::memory_order_relaxed); }
     bool isReady() const { return initialized_.load(std::memory_order_relaxed); }
 
 private:
@@ -91,8 +94,11 @@ private:
     std::atomic<uint32_t> decodedHeight_{0};
     std::atomic<uint32_t> queueDepth_{0};
     std::atomic<uint64_t> framesDecoded_{0};
+    std::atomic<uint64_t> framesPublished_{0};
     std::atomic<uint64_t> framesDroppedQueue_{0};
     std::atomic<double> lastDecodeMs_{0.0};
+    std::atomic<double> avgDecodeMs_{0.0};
+    std::atomic<double> maxDecodeMs_{0.0};
 };
 
 } // namespace xcited::vita
