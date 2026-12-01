@@ -324,10 +324,11 @@ private:
                 return &s;
             }
         }
-        // All slots full: flush oldest frame to make room cleanly
+        // All slots full: evict oldest frame without falsely flagging internally-complete frames as gaps!
         FrameSlot* oldest = findOldestSlot();
         if (oldest) {
-            flushSlot(*oldest, true, arrivalMs);
+            const bool oldestHasGap = !oldest->markerReceived || !isSlotInternallyComplete(*oldest);
+            flushSlot(*oldest, oldestHasGap, arrivalMs);
             oldest->inUse = true;
             oldest->count = 0;
             oldest->markerReceived = false;
@@ -370,37 +371,22 @@ private:
         return false;
     }
 
-    bool isSlotContiguous(const FrameSlot& slot) const {
+    // Checks whether the slot's own packets [minSeq..maxSeq] are complete (valid FU-A start + no internal holes)
+    bool isSlotInternallyComplete(const FrameSlot& slot) const {
         if (slot.count == 0) return false;
 
-        // 1. Check the leading packet (seq == minSeq): if it's an FU-A fragment (nalType 28)
-        //    WITHOUT the Start bit (0x80), the true first packet of the frame hasn't arrived yet!
+        // Leading packet (seq == minSeq): if FU-A (nalType 28) lacks Start bit (0x80), first packet is missing!
         for (size_t i = 0; i < slot.count; ++i) {
             if (slot.packets[i].seq == slot.minSeq) {
                 if (slot.packets[i].len >= 2 && (slot.packets[i].data[0] & 0x1Fu) == 28u) {
                     if ((slot.packets[i].data[1] & 0x80u) == 0u) {
-                        return false; // Wait for leading FU-A Start packet!
+                        return false;
                     }
                 }
                 break;
             }
         }
 
-        // 2. Check continuity from the previous emitted frame's maxSeq so we don't flush at
-        //    age=0ms when leading packets of this frame (seq < minSeq) are still in flight!
-        if (hasEmittedMaxSeq_) {
-            const uint16_t expectedStart = static_cast<uint16_t>(lastEmittedMaxSeq_ + 1);
-            const int16_t leadGap = static_cast<int16_t>(slot.minSeq - expectedStart);
-            if (leadGap > 0 && leadGap <= 16) {
-                for (uint16_t s = expectedStart; s != slot.minSeq; ++s) {
-                    if (!isKnownPaddingSeq(s)) {
-                        return false; // Wait for leading packet(s) before minSeq!
-                    }
-                }
-            }
-        }
-
-        // 3. Check internal contiguity across [minSeq..maxSeq] (allowing interleaved padding seqs)
         const size_t expected = static_cast<size_t>(static_cast<uint16_t>(slot.maxSeq - slot.minSeq)) + 1;
         if (slot.count == expected) return true;
         if (expected > slot.count + 16) return false;
@@ -411,6 +397,23 @@ private:
             }
             if (!present && !isKnownPaddingSeq(s)) return false;
             if (s == slot.maxSeq) break;
+        }
+        return true;
+    }
+
+    // Also checks continuity from lastEmittedMaxSeq_ so we wait briefly if leading packets are still in flight
+    bool isSlotContiguous(const FrameSlot& slot) const {
+        if (!isSlotInternallyComplete(slot)) return false;
+        if (hasEmittedMaxSeq_) {
+            const uint16_t expectedStart = static_cast<uint16_t>(lastEmittedMaxSeq_ + 1);
+            const int16_t leadGap = static_cast<int16_t>(slot.minSeq - expectedStart);
+            if (leadGap > 0 && leadGap <= 16) {
+                for (uint16_t s = expectedStart; s != slot.minSeq; ++s) {
+                    if (!isKnownPaddingSeq(s)) {
+                        return false; // Wait briefly for leading packet(s) before minSeq!
+                    }
+                }
+            }
         }
         return true;
     }
@@ -426,21 +429,25 @@ private:
             FrameSlot* oldest = findOldestSlot();
             if (!oldest) break;
 
-            const bool contiguous = isSlotContiguous(*oldest);
+            const bool internallyComplete = isSlotInternallyComplete(*oldest);
+            const bool contiguous = internallyComplete && isSlotContiguous(*oldest);
             const bool exceedsBuffer = activeSlotCount() > maxBufferFrames_;
             const double ageMs = nowMs - oldest->firstArrivalMs;
 
             bool shouldFlush = false;
-            bool hadGap = !contiguous;
+            bool hadGap = !internallyComplete;
 
             if (oldest->markerReceived && contiguous) {
                 // Clean frame: 0 ms jitter buffer delay!
                 shouldFlush = true;
+                hadGap = false;
             } else if (exceedsBuffer ||
                        (oldest->markerReceived && ageMs >= (lowLatency_ ? kNackGapWaitMs : kMaxFrameWaitMs)) ||
                        ageMs >= kMaxFrameWaitMs) {
                 shouldFlush = true;
-                hadGap = !contiguous || !oldest->markerReceived;
+                // Only mark hadGap if THIS slot itself is missing packets or marker — never cascade
+                // a previous frame's lost packet into falsely discarding a 100% complete frame!
+                hadGap = !internallyComplete || !oldest->markerReceived;
             }
 
             if (!shouldFlush) break;

@@ -102,11 +102,14 @@ struct AppState {
     ConsoleInfo activeConsole{};
 };
 
+std::atomic<bool> gPowerSuspended{false};
 std::atomic<bool> gPowerResumed{false};
 
 int vitaPowerCallback(int /*notifyId*/, int /*notifyCount*/, int powerInfo, void* /*common*/) {
-    if (powerInfo & (SCE_POWER_CB_APP_RESUME | SCE_POWER_CB_SYSTEM_RESUME |
-                     SCE_POWER_CB_APP_SUSPEND | SCE_POWER_CB_SYSTEM_SUSPEND)) {
+    if (powerInfo & (SCE_POWER_CB_APP_SUSPEND | SCE_POWER_CB_SYSTEM_SUSPEND)) {
+        gPowerSuspended.store(true, std::memory_order_release);
+    }
+    if (powerInfo & (SCE_POWER_CB_APP_RESUME | SCE_POWER_CB_SYSTEM_RESUME)) {
         gPowerResumed.store(true, std::memory_order_release);
     }
     return 0;
@@ -469,6 +472,8 @@ int main(int, char**) {
     auto lastHudTick = appBootTp;
 
     uint64_t lastTelemDecFrames = 0;
+    uint64_t lastTelemDrops = 0;
+    uint32_t hudDropsPerSec = 0;
     uint32_t renderFramesWindow = 0;
     double renderMaxGapMs = 0.0;
     auto lastRenderTp = appBootTp;
@@ -480,23 +485,29 @@ int main(int, char**) {
         input.poll(app.touchMode, app.config.input.leftStickDeadzone);
         const VitaButtonEdges& btn = input.pressed();
 
-        // Detect suspend/resume via ScePower callback OR >2.5s wall-clock jump!
+        // Clean suspend teardown (before standby) and single resume recovery (after wake)
         const auto loopNowTp = std::chrono::steady_clock::now();
         const double loopJumpMs = std::chrono::duration<double, std::milli>(loopNowTp - lastRenderTp).count();
-        if (gPowerResumed.exchange(false, std::memory_order_acq_rel) || loopJumpMs > 2500.0) {
-            LOG_INFO("VitaApp", "Resume from sleep detected (gap=" + std::to_string(static_cast<int>(loopJumpMs)) + "ms); recovering clocks & sockets");
-            boostVitaClocks();
+        const bool didSuspend = gPowerSuspended.exchange(false, std::memory_order_acq_rel);
+        const bool didResume = gPowerResumed.exchange(false, std::memory_order_acq_rel) || (loopJumpMs > 2500.0);
+        if (didSuspend || didResume) {
             if (app.inStreamView) {
                 stopActiveStream(true); // Instant non-blocking teardown (Wi-Fi sockets die across standby)
                 std::lock_guard<std::mutex> lock(app.dataMutex);
                 app.consolesStatus = "Resumed from sleep — press [X] to reconnect";
             }
-            telemetry.restart();
+            if (didResume) {
+                LOG_INFO("VitaApp", "Resume from sleep detected (gap=" + std::to_string(static_cast<int>(loopJumpMs)) + "ms); recovering clocks & telemetry");
+                boostVitaClocks();
+                telemetry.restart();
+            }
             lastRenderTp = std::chrono::steady_clock::now();
             lastHudTick = lastRenderTp;
             lastTelemTick = lastRenderTp;
             lastHudFrames = 0;
             lastTelemDecFrames = 0;
+            lastTelemDrops = 0;
+            hudDropsPerSec = 0;
             continue;
         }
 
@@ -733,6 +744,9 @@ int main(int, char**) {
 
             telemetry.recordSample(sample);
 
+            const uint64_t curDrops = diag.rtp.framesDropped;
+            hudDropsPerSec = (curDrops >= lastTelemDrops) ? static_cast<uint32_t>(curDrops - lastTelemDrops) : 0u;
+            lastTelemDrops = curDrops;
             lastTelemDecFrames = curDec;
             renderFramesWindow = 0;
             renderMaxGapMs = 0.0;
@@ -782,13 +796,14 @@ int main(int, char**) {
                 const StreamStats stats = session.getStats();
                 char hud[240];
                 std::snprintf(hud, sizeof(hud),
-                              "%ux%u | %.0f FPS | %.1f Mbps (R%uM) | Dec %.1fms | Q%u | NACK %llu | Drop %llu",
+                              "%ux%u | %.0f FPS | %.1f Mbps (R%uM) | Dec %.1fms | Q%u | NACK %llu | Drop %u/s (%llu)",
                               decoder.decodedWidth(), decoder.decodedHeight(),
                               hudFps, stats.bitrateMbps,
                               stats.rembMbps > 0 ? stats.rembMbps : (app.config.video.maxBitrateKbps / 1000u),
                               decoder.lastDecodeMs(),
                               decoder.queueDepth(),
                               static_cast<unsigned long long>(stats.nacksSent),
+                              hudDropsPerSec,
                               static_cast<unsigned long long>(stats.framesDropped));
                 const float pillW = static_cast<float>(vita2d_pgf_text_width(font, 0.74f, hud)) + 22.0f;
                 drawBorderedRect(14, 12, pillW, 28, kColHudBg, kColEmeraldGlow, 1.5f);
