@@ -71,6 +71,8 @@ public:
         hasLastArrival_ = false;
         lastArrivalMs_ = 0.0;
         lastRtpTs_ = 0;
+        hasEmittedTs_ = false;
+        lastEmittedRtpTs_ = 0;
         jitterSamples_ = 0.0;
 
         for (auto& s : *slots_) {
@@ -193,7 +195,9 @@ public:
                 if (delta > 1) {
                     if (delta > 1000) {
                         for (auto& s : *slots_) { s.inUse = false; s.count = 0; }
+                        hasEmittedTs_ = false;
                         awaitingKeyframe_ = true;
+                        awaitingKfAtomic_.store(true, std::memory_order_relaxed);
                     } else {
                         packetsLost_.fetch_add(static_cast<uint64_t>(delta - 1), std::memory_order_relaxed);
                     }
@@ -201,7 +205,13 @@ public:
                 lastSeq_ = seq;
             } else {
                 if (delta < -300) return;
-                // Late / NACK-recovered packet: credit back loss counter if not already stored
+                // Ignore stale/duplicate packets belonging to an ALREADY-FLUSHED RTP timestamp!
+                // Without this guard, a late/duplicate FU-A fragment allocates a zombie FrameSlot
+                // older than live frames, blocks findOldestSlot() for 85 ms, and triggers fake gapDrops + IDR storms!
+                if (hasEmittedTs_ && (rtpTs == lastEmittedRtpTs_ || tsBefore(rtpTs, lastEmittedRtpTs_))) {
+                    return;
+                }
+                // Late / NACK-recovered packet for an active in-flight frame: credit back loss counter
                 FrameSlot* existing = findSlot(rtpTs);
                 bool alreadyHave = false;
                 if (existing) {
@@ -215,6 +225,11 @@ public:
                     if (cur > 0) packetsLost_.store(cur - 1, std::memory_order_relaxed);
                 }
             }
+        }
+
+        // Also guard against out-of-order timestamps that weren't caught by seq delta < 0
+        if (hasEmittedTs_ && (rtpTs == lastEmittedRtpTs_ || tsBefore(rtpTs, lastEmittedRtpTs_))) {
+            return;
         }
 
         const size_t payloadLen = (payloadEnd > offset) ? (payloadEnd - offset) : 0;
@@ -449,6 +464,16 @@ private:
         const int activeBeforeFlush = activeSlotCount();
         const uint16_t slotMinSeq = slot.minSeq;
         const uint16_t slotMaxSeq = slot.maxSeq;
+        const uint32_t slotRtpTs = slot.rtpTimestamp;
+        const uint8_t firstNalType = (count > 0 && slot.packets[order[0]].len > 0)
+                                         ? (slot.packets[order[0]].data[0] & 0x1Fu)
+                                         : 0u;
+
+        // Advance high-water emitted timestamp so late duplicates of this frame can NEVER create zombie slots
+        if (!hasEmittedTs_ || tsBefore(lastEmittedRtpTs_, slotRtpTs)) {
+            lastEmittedRtpTs_ = slotRtpTs;
+            hasEmittedTs_ = true;
+        }
 
         for (size_t idx = 0; idx < count; ++idx) {
             const PacketSlot& ps = slot.packets[order[idx]];
@@ -549,6 +574,16 @@ private:
         if (annexBOut_.empty()) {
             // Pure padding/probe frame (only len==0 packets, no VCL slice): ignore silently!
             if (!internalGap) return;
+            if (gapLogCount_ < 12) {
+                gapLogCount_++;
+                LOG_INFO("VitaAsm", "gapDrop #" + std::to_string(gapLogCount_) +
+                                        " (empty) age=" + std::to_string(static_cast<int>(slotAgeMs)) + "ms" +
+                                        " m=" + std::to_string(slotMarker ? 1 : 0) +
+                                        " slots=" + std::to_string(activeBeforeFlush) +
+                                        " nal=" + std::to_string(firstNalType) +
+                                        " pkts=" + std::to_string(count) +
+                                        "/" + std::to_string(static_cast<uint16_t>(slotMaxSeq - slotMinSeq) + 1));
+            }
             framesDropped_.fetch_add(1, std::memory_order_relaxed);
             gapDrops_.fetch_add(1, std::memory_order_relaxed);
             awaitingKeyframe_ = true;
@@ -634,6 +669,8 @@ private:
     bool hasLastArrival_ = false;
     double lastArrivalMs_ = 0.0;
     uint32_t lastRtpTs_ = 0;
+    bool hasEmittedTs_ = false;
+    uint32_t lastEmittedRtpTs_ = 0;
     double jitterSamples_ = 0.0;
 
     std::atomic<uint64_t> packetsReceived_{0};
