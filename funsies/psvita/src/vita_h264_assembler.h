@@ -15,6 +15,15 @@
 
 namespace xcited::vita {
 
+struct RtpMetrics {
+    uint64_t packetsReceived = 0;
+    uint64_t packetsLost = 0;
+    uint64_t bytesReceived = 0;
+    uint64_t framesAssembled = 0;
+    uint64_t framesDropped = 0;
+    double jitterMs = 0.0;
+};
+
 // Zero-allocation, zero-mutex H.264 RTP depacketizer tailored specifically for PS Vita's
 // 2.4 GHz Wi-Fi and newlib single-locked heap. Eliminates ~1,200 malloc/free calls/sec on Core 1,
 // gives LAN RTCP NACK retransmissions a 28 ms recovery window, and retries IDR every 220 ms on loss.
