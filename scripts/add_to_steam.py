@@ -258,6 +258,7 @@ def build_shortcut_entry(
     install_dir: str,
     grid_dir: Optional[str],
     existing: Optional[Dict[str, Any]] = None,
+    app_name: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], int]:
     """Create or update the XcitedStream shortcut dictionary."""
     # Normalize trailing slashes while keeping POSIX separators clean
@@ -265,7 +266,8 @@ def build_shortcut_entry(
     sep = "/" if "/" in clean_install or os.name != "nt" else "\\"
     exe_path = f"{clean_install}{sep}XcitedStream.sh"
     exe_quoted = f'"{exe_path}"'
-    start_dir_quoted = f'"{clean_install}"'
+    # Match native SteamOS/Linux shortcuts.vdf convention (trailing separator on StartDir)
+    start_dir_quoted = f'"{clean_install}{sep}"'
 
     if grid_dir:
         clean_grid = grid_dir.rstrip("/\\")
@@ -273,17 +275,47 @@ def build_shortcut_entry(
     else:
         icon_path = f"{clean_install}{sep}resources{sep}steamgrid{sep}icon.png"
 
-    appid_u32, appid_i32 = compute_shortcut_appid(exe_quoted, APP_NAME)
+    # Respect an explicit --app-name override; otherwise preserve any user rename
+    # (e.g., "XcitedStream Deck") on updates to avoid breaking Remote Play disambiguation.
+    if app_name is not None and app_name.strip():
+        resolved_name = app_name.strip()
+    elif existing is not None and str(_get_ci(existing, "AppName", "")).strip():
+        resolved_name = str(_get_ci(existing, "AppName", "")).strip()
+    else:
+        resolved_name = APP_NAME
+
+    appid_u32, appid_i32 = compute_shortcut_appid(exe_quoted, resolved_name)
 
     last_play_time = 0
+    sortas = ""
+    tags: Dict[str, Any] = {"0": DEFAULT_TAG}
     if existing is not None:
         prev_lpt = _get_ci(existing, "LastPlayTime", 0)
         if isinstance(prev_lpt, int):
             last_play_time = prev_lpt
+        prev_sortas = _get_ci(existing, "sortas", "")
+        if isinstance(prev_sortas, str):
+            sortas = prev_sortas
+        prev_tags = _get_ci(existing, "tags", None)
+        if isinstance(prev_tags, dict) and prev_tags:
+            tags = prev_tags
+        # Preserve an existing Steam-assigned AppID if Exe and AppName haven't changed,
+        # preventing duplicate/colliding shortcut IDs in Steam's local cache & Remote Play.
+        prev_exe = str(_get_ci(existing, "Exe", "")).strip()
+        prev_name = str(_get_ci(existing, "AppName", "")).strip()
+        prev_id = _get_ci(existing, "appid", None)
+        if (
+            isinstance(prev_id, int)
+            and prev_id != 0
+            and prev_exe == exe_quoted
+            and prev_name == resolved_name
+        ):
+            appid_i32 = prev_id
+            appid_u32 = int32_to_u32(prev_id)
 
     entry: Dict[str, Any] = {
         "appid": appid_i32,
-        "AppName": APP_NAME,
+        "AppName": resolved_name,
         "Exe": exe_quoted,
         "StartDir": start_dir_quoted,
         "icon": icon_path,
@@ -298,16 +330,23 @@ def build_shortcut_entry(
         "DevkitOverrideAppID": 0,
         "LastPlayTime": last_play_time,
         "FlatpakAppID": "",
-        "tags": {"0": DEFAULT_TAG},
+        "sortas": sortas,
+        "tags": tags,
     }
     return entry, appid_u32
 
 
-def _is_xcitedstream_entry(entry: Any, target_appid_u32: Optional[int] = None) -> bool:
+def _is_xcitedstream_entry(
+    entry: Any,
+    target_appid_u32: Optional[int] = None,
+    app_name: Optional[str] = None,
+) -> bool:
     if not isinstance(entry, dict):
         return False
     name = str(_get_ci(entry, "AppName", "")).strip()
     if name.lower() == APP_NAME.lower():
+        return True
+    if app_name and name.lower() == app_name.strip().lower():
         return True
     exe = str(_get_ci(entry, "Exe", "")).strip().strip('"').replace("\\", "/")
     if exe.lower().endswith("/xcitedstream.sh") or exe.lower().endswith("/xcitedstream"):
@@ -341,12 +380,23 @@ def _backup_file(path: Path) -> Optional[Path]:
 
 def _atomic_write_bytes(path: Path, payload: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    existing_mode: Optional[int] = None
+    if os.name != "nt" and path.is_file():
+        try:
+            existing_mode = path.stat().st_mode & 0o777
+        except OSError:
+            existing_mode = None
     fd, tmp_name = tempfile.mkstemp(prefix=".shortcuts_", suffix=".tmp", dir=str(path.parent))
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(payload)
             f.flush()
             os.fsync(f.fileno())
+        if os.name != "nt":
+            try:
+                os.chmod(tmp_name, existing_mode if existing_mode is not None else 0o644)
+            except OSError:
+                pass
         os.replace(tmp_name, path)
     except Exception:
         try:
@@ -370,6 +420,7 @@ def register_for_user(
     user_dir: Path,
     install_dir: str,
     grid_src_dir: Optional[Path],
+    app_name: Optional[str] = None,
 ) -> Tuple[int, str, int]:
     """
     Add or update XcitedStream in a single Steam user profile.
@@ -401,13 +452,15 @@ def register_for_user(
 
     # Build target entry first to know target AppID
     provisional_entry, appid_u32 = build_shortcut_entry(
-        install_dir, str(grid_src_dir) if grid_src_dir else None
+        install_dir,
+        str(grid_src_dir) if grid_src_dir else None,
+        app_name=app_name,
     )
 
     existing_idx: Optional[int] = None
     old_appids: List[int] = []
     for idx, entry in enumerate(ordered_entries):
-        if _is_xcitedstream_entry(entry, appid_u32):
+        if _is_xcitedstream_entry(entry, appid_u32, app_name=app_name):
             if existing_idx is None:
                 existing_idx = idx
             raw_id = _get_ci(entry, "appid", None)
@@ -419,13 +472,14 @@ def register_for_user(
             install_dir,
             str(grid_src_dir) if grid_src_dir else None,
             existing=ordered_entries[existing_idx],
+            app_name=app_name,
         )
         # Keep only one XcitedStream entry (deduplicate if multiple somehow existed)
         new_entries: List[Dict[str, Any]] = []
         for idx, entry in enumerate(ordered_entries):
             if idx == existing_idx:
                 new_entries.append(updated_entry)
-            elif not _is_xcitedstream_entry(entry, appid_u32):
+            elif not _is_xcitedstream_entry(entry, appid_u32, app_name=app_name):
                 new_entries.append(entry)
         ordered_entries = new_entries
         action = "updated"
@@ -437,7 +491,7 @@ def register_for_user(
     vdf[root_key] = {str(i): entry for i, entry in enumerate(ordered_entries)}
     _atomic_write_bytes(vdf_path, serialize_binary_vdf(vdf))
 
-    # Clean up stale grid files if AppID changed due to install path relocation
+    # Clean up stale grid files if AppID changed due to install path relocation or rename
     if grid_dest.is_dir():
         for old_id in old_appids:
             if old_id != appid_u32:
@@ -455,7 +509,11 @@ def register_for_user(
     return appid_u32, action, copied
 
 
-def remove_for_user(user_dir: Path, install_dir: Optional[str]) -> Tuple[int, int]:
+def remove_for_user(
+    user_dir: Path,
+    install_dir: Optional[str],
+    app_name: Optional[str] = None,
+) -> Tuple[int, int]:
     """
     Remove XcitedStream shortcut and grid artwork from a single Steam user profile.
 
@@ -467,7 +525,7 @@ def remove_for_user(user_dir: Path, install_dir: Optional[str]) -> Tuple[int, in
 
     appids_to_clean = set()
     if install_dir:
-        _, computed_u32 = build_shortcut_entry(install_dir, None)
+        _, computed_u32 = build_shortcut_entry(install_dir, None, app_name=app_name)
         appids_to_clean.add(computed_u32)
 
     removed_shortcuts = 0
@@ -483,7 +541,7 @@ def remove_for_user(user_dir: Path, install_dir: Optional[str]) -> Tuple[int, in
         for _, entry in sorted(shortcuts.items(), key=_sort_key):
             if not isinstance(entry, dict):
                 continue
-            if _is_xcitedstream_entry(entry):
+            if _is_xcitedstream_entry(entry, app_name=app_name):
                 removed_shortcuts += 1
                 raw_id = _get_ci(entry, "appid", None)
                 if isinstance(raw_id, int):
@@ -575,12 +633,13 @@ def run_self_test() -> int:
         xs = after_add["shortcuts"]["1"]
         assert xs["AppName"] == APP_NAME
         assert xs["Exe"] == exe_quoted
-        assert xs["StartDir"] == f'"{install_dir}"'
+        assert xs["StartDir"] == f'"{install_dir}/"'
         assert xs["LaunchOptions"] == "--fullscreen"
         assert xs["AllowDesktopConfig"] == 1
         assert xs["AllowOverlay"] == 1
         assert xs["IsHidden"] == 0
         assert xs["OpenVR"] == 0
+        assert xs["sortas"] == ""
         assert xs["tags"] == {"0": DEFAULT_TAG}
         assert int32_to_u32(xs["appid"]) == expected_u32
 
@@ -596,6 +655,37 @@ def run_self_test() -> int:
         after_update = parse_binary_vdf(vdf_path.read_bytes())
         assert len(after_update["shortcuts"]) == 2, "Idempotency failed: duplicate entry created!"
 
+        # 5b. Custom --app-name override & preservation on subsequent update (avoids Remote Play collisions)
+        custom_name = "XcitedStream Deck"
+        custom_u32, custom_action, custom_copied = register_for_user(
+            found_users[0], install_dir, grid_src, app_name=custom_name
+        )
+        expected_custom_u32, _ = compute_shortcut_appid(exe_quoted, custom_name)
+        assert custom_u32 == expected_custom_u32
+        assert custom_action == "updated"
+        assert custom_copied == 5
+        after_rename = parse_binary_vdf(vdf_path.read_bytes())
+        assert after_rename["shortcuts"]["1"]["AppName"] == custom_name
+        # Old grid files should have been cleaned up and new ones installed
+        for _, dest_name in grid_artwork_mapping(expected_u32):
+            assert not (grid_dest / dest_name).exists(), f"Stale grid file remained: {dest_name}"
+        for _, dest_name in grid_artwork_mapping(expected_custom_u32):
+            assert (grid_dest / dest_name).is_file(), f"Missing renamed grid file: {dest_name}"
+        # Updating without --app-name should preserve the custom name & AppID
+        kept_u32, kept_action, _ = register_for_user(found_users[0], install_dir, grid_src)
+        assert kept_u32 == expected_custom_u32
+        assert kept_action == "updated"
+        assert parse_binary_vdf(vdf_path.read_bytes())["shortcuts"]["1"]["AppName"] == custom_name
+
+        # 5c. Deduplicate colliding duplicate shortcuts cleanly
+        dup_vdf = parse_binary_vdf(vdf_path.read_bytes())
+        dup_vdf["shortcuts"]["2"] = dict(dup_vdf["shortcuts"]["1"])
+        dup_vdf["shortcuts"]["2"]["AppName"] = APP_NAME
+        vdf_path.write_bytes(serialize_binary_vdf(dup_vdf))
+        dedup_u32, dedup_action, _ = register_for_user(found_users[0], install_dir, grid_src)
+        assert dedup_action == "updated"
+        assert len(parse_binary_vdf(vdf_path.read_bytes())["shortcuts"]) == 2
+
         # 6. Remove XcitedStream & verify cleanup
         rem_sc, rem_grid = remove_for_user(found_users[0], install_dir)
         assert rem_sc == 1, f"Expected 1 shortcut removed, got {rem_sc}"
@@ -603,7 +693,7 @@ def run_self_test() -> int:
         after_remove = parse_binary_vdf(vdf_path.read_bytes())
         assert len(after_remove["shortcuts"]) == 1
         assert after_remove["shortcuts"]["0"]["AppName"] == "Existing App"
-        for _, dest_name in grid_artwork_mapping(expected_u32):
+        for _, dest_name in grid_artwork_mapping(dedup_u32):
             assert not (grid_dest / dest_name).exists(), f"Grid file was not removed: {dest_name}"
 
         # 7. Fresh shortcuts.vdf creation when none exists
@@ -640,6 +730,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Override Steam root directory (useful for testing or custom Steam installs)",
     )
     parser.add_argument(
+        "--app-name",
+        default=None,
+        help="Override the Steam Library shortcut name (default: preserve existing name or 'XcitedStream')",
+    )
+    parser.add_argument(
         "--remove",
         action="store_true",
         help="Remove XcitedStream shortcut and grid artwork from all discovered Steam profiles",
@@ -673,7 +768,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         total_sc = 0
         total_grid = 0
         for udir in user_dirs:
-            sc, gr = remove_for_user(udir, install_dir)
+            sc, gr = remove_for_user(udir, install_dir, app_name=args.app_name)
             total_sc += sc
             total_grid += gr
             print(
@@ -699,7 +794,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         grid_src_opt = grid_src
 
     for udir in user_dirs:
-        appid_u32, action, copied = register_for_user(udir, install_dir, grid_src_opt)
+        appid_u32, action, copied = register_for_user(
+            udir, install_dir, grid_src_opt, app_name=args.app_name
+        )
         print(
             f"[XcitedStream] Profile {udir.name}: {action} Non-Steam shortcut "
             f"(AppID={appid_u32}), installed {copied}/5 grid artwork files."

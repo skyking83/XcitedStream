@@ -11,9 +11,10 @@
 #   --version <tag>             Install a specific release tag (default: latest)
 #   --local <tar.gz|dir>        Install from a local tarball or extracted directory
 #   --install-dir <dir>         Target directory (default: ~/Applications/XcitedStream)
+#   --app-name <name>           Custom Steam Library shortcut name (e.g. "XcitedStream Deck")
 #   --update                    Update an existing installation (preserves user data)
 #   --uninstall                 Remove XcitedStream, desktop entry, and Steam shortcut
-#   --no-restart-steam          Do not restart Steam after registering the shortcut
+#   --no-restart-steam          Do not stop/restart Steam around shortcut registration
 #   -h, --help                  Show this help message
 
 set -euo pipefail
@@ -22,9 +23,11 @@ set -euo pipefail
 REPO="${XCITED_REPO:-skyking83/XcitedStream}"
 VERSION="${XCITED_VERSION:-latest}"
 INSTALL_DIR="${XCITED_INSTALL_DIR:-$HOME/Applications/XcitedStream}"
+APP_NAME="${XCITED_APP_NAME:-}"
 LOCAL_SOURCE=""
 MODE="install"
 RESTART_STEAM=1
+STEAM_WAS_RUNNING=0
 ASSET_NAME="XcitedStream-linux-x86_64.tar.gz"
 DESKTOP_FILE="$HOME/.local/share/applications/XcitedStream.desktop"
 DESKTOP_SHORTCUT="$HOME/Desktop/XcitedStream.desktop"
@@ -64,9 +67,10 @@ Options:
   --version <tag>             Release tag to install, e.g. v1.0.0 (default: latest)
   --local <path>              Install from a local .tar.gz archive or unpacked directory
   --install-dir <dir>         Install location (default: ~/Applications/XcitedStream)
+  --app-name <name>           Custom Steam Library shortcut name (avoids Remote Play collisions)
   --update                    Update existing installation while preserving user data
   --uninstall                 Uninstall XcitedStream, desktop files, and Steam shortcut
-  --no-restart-steam          Skip automatic Steam restart after registration
+  --no-restart-steam          Skip automatic Steam stop/restart around registration
   -h, --help                  Show this help text
 EOF
 }
@@ -85,6 +89,9 @@ while [[ $# -gt 0 ]]; do
         --install-dir)
             [[ $# -ge 2 ]] || { err "--install-dir requires a path"; exit 1; }
             INSTALL_DIR="$2"; shift 2 ;;
+        --app-name)
+            [[ $# -ge 2 ]] || { err "--app-name requires a value"; exit 1; }
+            APP_NAME="$2"; shift 2 ;;
         --update)
             MODE="update"; shift ;;
         --uninstall)
@@ -113,35 +120,61 @@ is_gamemode() {
     return 1
 }
 
-maybe_restart_steam() {
+stop_steam_before_shortcut_edit() {
+    STEAM_WAS_RUNNING=0
+
+    if is_gamemode; then
+        warn "Steam Deck Game Mode detected — cannot stop Steam without exiting Game Mode."
+        warn "For cleanest shortcuts.vdf registration, run this installer from Desktop Mode."
+        return 0
+    fi
+
+    if ! command -v pgrep >/dev/null 2>&1 || ! pgrep -x steam >/dev/null 2>&1; then
+        return 0
+    fi
+
+    if [[ "$RESTART_STEAM" -eq 0 ]]; then
+        warn "Steam is currently running (--no-restart-steam set). Steam may overwrite shortcuts.vdf when it exits."
+        return 0
+    fi
+
+    if ! command -v steam >/dev/null 2>&1; then
+        warn "Steam is running, but 'steam' CLI is not in PATH. Close Steam before updating shortcuts.vdf."
+        return 0
+    fi
+
+    # Steam flushes its in-memory shortcuts.vdf on shutdown, so stop it BEFORE editing shortcuts.vdf
+    # to prevent clobbered/duplicate shortcuts and Remote Play collisions.
+    info "Stopping Steam cleanly before updating shortcuts.vdf..."
+    STEAM_WAS_RUNNING=1
+    steam -shutdown >/dev/null 2>&1 || true
+    local waited=0
+    while pgrep -x steam >/dev/null 2>&1 && [[ $waited -lt 20 ]]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    if pgrep -x steam >/dev/null 2>&1; then
+        warn "Steam is still shutting down after 20s — shortcuts.vdf may be overwritten when it exits."
+        STEAM_WAS_RUNNING=0
+        return 0
+    fi
+    # Allow Steam's final disk flush to settle before modifying shortcuts.vdf
+    sleep 1
+    ok "Steam stopped cleanly."
+}
+
+restart_steam_after_shortcut_edit() {
     if [[ "$RESTART_STEAM" -eq 0 ]]; then
         info "Skipping Steam restart (--no-restart-steam). Restart Steam to see XcitedStream in your Library."
         return 0
     fi
 
     if is_gamemode; then
-        warn "Steam Deck Game Mode detected — not interrupting active gamescope session."
-        info "Restart Steam (Power -> Restart Steam) or switch Desktop/Game Mode to load the new Library tile."
+        info "Restart Steam (Power -> Restart Steam) or switch Desktop/Game Mode to reload your Library."
         return 0
     fi
 
-    if ! command -v steam >/dev/null 2>&1; then
-        info "Steam CLI not found in PATH; please restart Steam manually to refresh your Library."
-        return 0
-    fi
-
-    if command -v pgrep >/dev/null 2>&1 && pgrep -x steam >/dev/null 2>&1; then
-        info "Restarting Steam cleanly so XcitedStream appears in your Library..."
-        steam -shutdown >/dev/null 2>&1 || true
-        local waited=0
-        while pgrep -x steam >/dev/null 2>&1 && [[ $waited -lt 15 ]]; do
-            sleep 1
-            waited=$((waited + 1))
-        done
-        if pgrep -x steam >/dev/null 2>&1; then
-            warn "Steam is still shutting down. Please relaunch Steam manually once it closes."
-            return 0
-        fi
+    if [[ "$STEAM_WAS_RUNNING" -eq 1 ]]; then
         nohup steam >/dev/null 2>&1 &
         disown || true
         ok "Steam relaunched in the background."
@@ -154,8 +187,14 @@ do_uninstall() {
     banner
     info "Uninstalling XcitedStream from: $INSTALL_DIR"
 
+    stop_steam_before_shortcut_edit
+
     if [[ -f "$INSTALL_DIR/scripts/add_to_steam.py" ]] && command -v python3 >/dev/null 2>&1; then
-        python3 "$INSTALL_DIR/scripts/add_to_steam.py" --install-dir "$INSTALL_DIR" --remove || \
+        local remove_args=("--install-dir" "$INSTALL_DIR" "--remove")
+        if [[ -n "$APP_NAME" ]]; then
+            remove_args+=("--app-name" "$APP_NAME")
+        fi
+        python3 "$INSTALL_DIR/scripts/add_to_steam.py" "${remove_args[@]}" || \
             warn "Steam shortcut removal reported a warning; continuing uninstall."
     else
         warn "Could not run add_to_steam.py --remove (script or python3 missing)."
@@ -180,7 +219,7 @@ do_uninstall() {
         info "Installation directory not found (already removed)."
     fi
 
-    maybe_restart_steam
+    restart_steam_after_shortcut_edit
     ok "XcitedStream uninstall complete."
 }
 
@@ -353,22 +392,25 @@ ok "Installed XcitedStream to $INSTALL_DIR"
 write_desktop_entry
 
 # Register in Steam Library with custom Steam Deck Grid artwork
+# Always stop Steam BEFORE modifying shortcuts.vdf so Steam cannot overwrite it on shutdown.
 if [[ -f "$INSTALL_DIR/scripts/add_to_steam.py" ]] && command -v python3 >/dev/null 2>&1; then
+    stop_steam_before_shortcut_edit
     info "Registering XcitedStream in Steam Library & installing Steam Deck Grid artwork..."
-    if python3 "$INSTALL_DIR/scripts/add_to_steam.py" \
-        --install-dir "$INSTALL_DIR" \
-        --grid-dir "$INSTALL_DIR/resources/steamgrid"; then
+    ADD_ARGS=("--install-dir" "$INSTALL_DIR" "--grid-dir" "$INSTALL_DIR/resources/steamgrid")
+    if [[ -n "$APP_NAME" ]]; then
+        ADD_ARGS+=("--app-name" "$APP_NAME")
+    fi
+    if python3 "$INSTALL_DIR/scripts/add_to_steam.py" "${ADD_ARGS[@]}"; then
         ok "Added XcitedStream to Steam Library with custom artwork!"
     else
         warn "Could not auto-register with Steam (is Steam installed and logged in?)."
         warn "You can re-run registration anytime via:"
         warn "  python3 \"$INSTALL_DIR/scripts/add_to_steam.py\" --install-dir \"$INSTALL_DIR\""
     fi
+    restart_steam_after_shortcut_edit
 else
     warn "python3 or add_to_steam.py not available; skipped automatic Steam Library registration."
 fi
-
-maybe_restart_steam
 
 printf "\n${C_GREEN}${C_BOLD}XcitedStream is ready!${C_RESET}\n"
 printf "  • Launch from ${C_BOLD}Steam Game Mode${C_RESET} -> Library -> Non-Steam -> ${C_GREEN}XcitedStream${C_RESET}\n"
