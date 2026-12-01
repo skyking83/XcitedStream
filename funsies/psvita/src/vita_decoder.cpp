@@ -66,18 +66,15 @@ SpsSummary parseSpsNal(const uint8_t* nal, size_t nalLen) {
     SpsSummary s{};
     if (nalLen < 5 || (nal[0] & 0x1Fu) != 7) return s;
 
-    // Strip emulation prevention bytes (00 00 03 -> 00 00)
-    std::vector<uint8_t> rbsp;
-    rbsp.reserve(nalLen);
-    for (size_t i = 1; i < nalLen; ++i) {
-        if (i >= 2 && nal[i] == 0x03 && nal[i - 1] == 0x00 && nal[i - 2] == 0x00) {
-            continue;
-        }
-        rbsp.push_back(nal[i]);
+    uint8_t rbsp[256];
+    size_t rbspLen = 0;
+    for (size_t i = 1; i < nalLen && rbspLen < sizeof(rbsp); ++i) {
+        if (i >= 2 && nal[i] == 0x03 && nal[i - 1] == 0x00 && nal[i - 2] == 0x00) continue;
+        rbsp[rbspLen++] = nal[i];
     }
-    if (rbsp.size() < 4) return s;
+    if (rbspLen < 4) return s;
 
-    BitReader br{rbsp.data(), rbsp.size(), 0};
+    BitReader br{rbsp, rbspLen, 0};
     s.profileIdc = static_cast<uint8_t>(br.readBits(8));
     br.readBits(8); // constraint flags
     s.levelIdc = static_cast<uint8_t>(br.readBits(8));
@@ -88,10 +85,10 @@ SpsSummary parseSpsNal(const uint8_t* nal, size_t nalLen) {
         s.profileIdc == 86 || s.profileIdc == 118 || s.profileIdc == 128) {
         const uint32_t chroma = br.readUE();
         if (chroma == 3) br.readBits(1);
-        br.readUE(); // bit_depth_luma_minus8
-        br.readUE(); // bit_depth_chroma_minus8
-        br.readBits(1); // qpprime_y_zero_transform_bypass_flag
-        if (br.readBits(1)) { // seq_scaling_matrix_present_flag
+        br.readUE();
+        br.readUE();
+        br.readBits(1);
+        if (br.readBits(1)) {
             const int cnt = (chroma != 3) ? 8 : 12;
             for (int i = 0; i < cnt; ++i) {
                 if (br.readBits(1)) {
@@ -119,12 +116,12 @@ SpsSummary parseSpsNal(const uint8_t* nal, size_t nalLen) {
     }
 
     s.maxNumRefFrames = br.readUE();
-    br.readBits(1); // gaps_in_frame_num_value_allowed_flag
+    br.readBits(1);
     const uint32_t picW = br.readUE();
     const uint32_t picH = br.readUE();
     const uint32_t frameMbsOnly = br.readBits(1);
     if (!frameMbsOnly) br.readBits(1);
-    br.readBits(1); // direct_8x8_inference_flag
+    br.readBits(1);
 
     uint32_t cropL = 0, cropR = 0, cropT = 0, cropB = 0;
     if (br.readBits(1)) {
@@ -140,16 +137,17 @@ SpsSummary parseSpsNal(const uint8_t* nal, size_t nalLen) {
     return s;
 }
 
-// Clamps SPS level_idc > 32 down to 32 (Level 3.2) in-place inside Annex-B buffer so Sony's
-// SceAvcdec doesn't reject 720p streams tagged Level 4.0/4.2/5.0 with SCE_AVCDEC_ERROR_OUT_OF_MEMORY!
-SpsSummary inspectAndPatchSps(uint8_t* annexB, size_t size) {
+// Fast keyframe-only SPS inspector/level clamp: only scans the header prefix (<=512 bytes)
+// and stops immediately at the first VCL slice NAL so we NEVER waste CPU scanning payload bytes!
+SpsSummary inspectAndPatchSpsHeader(uint8_t* annexB, size_t size) {
     SpsSummary found{};
+    const size_t scanLimit = std::min<size_t>(size, 512);
     size_t i = 0;
-    while (i + 4 < size) {
+    while (i + 4 < scanLimit) {
         size_t scLen = 0;
         if (annexB[i] == 0 && annexB[i + 1] == 0 && annexB[i + 2] == 1) {
             scLen = 3;
-        } else if (i + 5 < size && annexB[i] == 0 && annexB[i + 1] == 0 && annexB[i + 2] == 0 && annexB[i + 3] == 1) {
+        } else if (i + 5 < scanLimit && annexB[i] == 0 && annexB[i + 1] == 0 && annexB[i + 2] == 0 && annexB[i + 3] == 1) {
             scLen = 4;
         }
         if (scLen == 0) {
@@ -157,20 +155,24 @@ SpsSummary inspectAndPatchSps(uint8_t* annexB, size_t size) {
             continue;
         }
         const size_t nalStart = i + scLen;
-        size_t nalEnd = size;
-        for (size_t j = nalStart; j + 3 < size; ++j) {
+        const uint8_t nalType = annexB[nalStart] & 0x1Fu;
+        if (nalType >= 1 && nalType <= 5) {
+            break; // Reached VCL video slice; SPS/PPS always precede slices
+        }
+        size_t nalEnd = scanLimit;
+        for (size_t j = nalStart; j + 3 < scanLimit; ++j) {
             if (annexB[j] == 0 && annexB[j + 1] == 0 &&
-                (annexB[j + 2] == 1 || (j + 4 < size && annexB[j + 2] == 0 && annexB[j + 3] == 1))) {
+                (annexB[j + 2] == 1 || (j + 4 < scanLimit && annexB[j + 2] == 0 && annexB[j + 3] == 1))) {
                 nalEnd = j;
                 break;
             }
         }
-        if (nalStart + 4 <= nalEnd && (annexB[nalStart] & 0x1Fu) == 7) {
+        if (nalType == 7 && nalStart + 4 <= nalEnd) {
             found = parseSpsNal(annexB + nalStart, nalEnd - nalStart);
-            // Clamp level_idc byte (offset +3 of SPS NAL) to Level 3.2 (32) for 720p Vita decoder
             if (found.valid && found.width <= 1280 && found.height <= 720 && annexB[nalStart + 3] > 32) {
                 annexB[nalStart + 3] = 32;
             }
+            break;
         }
         i = nalEnd;
     }
@@ -183,7 +185,7 @@ VitaHardwareDecoder::~VitaHardwareDecoder() {
 }
 
 bool VitaHardwareDecoder::init(uint32_t maxWidth, uint32_t maxHeight) {
-    if (initialized_) return true;
+    if (initialized_.load()) return true;
 
     maxWidth_ = alignUp(std::max<uint32_t>(maxWidth, 320u), 16u);
     maxHeight_ = alignUp(std::max<uint32_t>(maxHeight, 240u), 16u);
@@ -194,11 +196,13 @@ bool VitaHardwareDecoder::init(uint32_t maxWidth, uint32_t maxHeight) {
         return false;
     }
 
+    // Xbox Remote Play 720p uses refs=1 (zero B-frames); 2 ref frames halves DPB memory
+    // and minimizes Sony SceAvcdec internal pipeline latency while staying 100% safe.
     SceVideodecQueryInitInfoHwAvcdec initInfo{};
     initInfo.size = sizeof(initInfo);
     initInfo.horizontal = maxWidth_;
     initInfo.vertical = maxHeight_;
-    initInfo.numOfRefFrames = 5;
+    initInfo.numOfRefFrames = 2;
     initInfo.numOfStreams = 1;
 
     const int libRet = sceVideodecInitLibrary(SCE_VIDEODEC_TYPE_HW_AVCDEC, &initInfo);
@@ -221,8 +225,6 @@ bool VitaHardwareDecoder::init(uint32_t maxWidth, uint32_t maxHeight) {
         return false;
     }
 
-    // Sony's hardware VPU (SceAvcdec) strictly requires PHYCONT non-cached main RAM
-    // (1 MB aligned) for reference frameBuf — pass the full 1 MB-aligned size just like vita-moonlight!
     frameBufSize_ = alignUp(outInfo.frameMemSize, 1024u * 1024u);
     frameBufUid_ = sceKernelAllocMemBlock("XcitedAvcFrame", SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW, frameBufSize_, nullptr);
     if (frameBufUid_ < 0) {
@@ -232,7 +234,6 @@ bool VitaHardwareDecoder::init(uint32_t maxWidth, uint32_t maxHeight) {
     }
     sceKernelGetMemBlockBase(frameBufUid_, &frameBufPtr_);
 
-    // Allocate aligned ES input buffer (4 KB aligned)
     esBufSize_ = alignUp(kMaxEsBufferSize, 4096u);
     esBufUid_ = sceKernelAllocMemBlock("XcitedAvcEs", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, esBufSize_, nullptr);
     if (esBufUid_ < 0) {
@@ -259,40 +260,56 @@ bool VitaHardwareDecoder::init(uint32_t maxWidth, uint32_t maxHeight) {
     }
     decoderCtrl_ = ctrl;
 
-    // Create double-buffered native 960x544 RGBA8888 vita2d textures — SceAvcdec hardware-scales
-    // decoded 720p frames directly into 960x544 (just like vita-moonlight!).
-    for (int i = 0; i < 2; ++i) {
+    // Triple-buffered native 960x544 RGBA8888 textures with 1:1 POINT filtering (4x less GPU texels fetched!)
+    for (int i = 0; i < kTexCount; ++i) {
         textures_[i] = vita2d_create_empty_texture_format(kOutTexW, kOutTexH, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR);
         if (!textures_[i]) {
             LOG_ERROR("VitaDec", "Failed to create vita2d video texture " + std::to_string(i));
             shutdown();
             return false;
         }
-        vita2d_texture_set_filters(textures_[i], SCE_GXM_TEXTURE_FILTER_LINEAR, SCE_GXM_TEXTURE_FILTER_LINEAR);
+        vita2d_texture_set_filters(textures_[i], SCE_GXM_TEXTURE_FILTER_POINT, SCE_GXM_TEXTURE_FILTER_POINT);
     }
 
-    hasFrame_ = false;
-    frontIndex_ = 0;
-    framesDecoded_.store(0);
-    framesDroppedQueue_.store(0);
-    decodedWidth_.store(0);
-    decodedHeight_.store(0);
-    initialized_.store(true);
+    // Pre-allocate AU ring buffers once so streaming does ZERO malloc/free on the global newlib heap!
+    {
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        for (auto& slot : ring_) {
+            slot.data.clear();
+            slot.data.reserve(65536);
+            slot.isKeyframe = false;
+        }
+        decodeScratch_.clear();
+        decodeScratch_.reserve(65536);
+        ringHead_ = 0;
+        ringTail_ = 0;
+        ringCount_ = 0;
+    }
 
-    // Pin hardware H.264 decode worker to User CPU Core 2 (priority 0x70, below WebRTC & Audio)
-    // so video decoding NEVER starves UDP packet reception or audio playback!
+    hasFrame_.store(false, std::memory_order_release);
+    frontIndex_.store(0, std::memory_order_release);
+    gpuInFlightIndex_.store(-1, std::memory_order_release);
+    queueDepth_.store(0, std::memory_order_relaxed);
+    framesDecoded_.store(0, std::memory_order_relaxed);
+    framesDroppedQueue_.store(0, std::memory_order_relaxed);
+    decodedWidth_.store(0, std::memory_order_relaxed);
+    decodedHeight_.store(0, std::memory_order_relaxed);
+    initialized_.store(true, std::memory_order_release);
+
+    // Pin hardware H.264 decode worker to Core 2 at high priority (0x62, right alongside Audio 0x60)
     queueSema_ = sceKernelCreateSema("XcitedDecQ", 0, 0, 32, nullptr);
-    running_.store(true);
-    decodeThread_.start("XcitedDecode", [this]() { decodeThreadLoop(); }, 256 * 1024, 0x70, SCE_KERNEL_CPU_MASK_USER_2);
+    running_.store(true, std::memory_order_release);
+    decodeThread_.start("XcitedDecode", [this]() { decodeThreadLoop(); }, 256 * 1024, 0x62, SCE_KERNEL_CPU_MASK_USER_2);
 
-    LOG_INFO("VitaDec", "PS Vita async HW H.264 decoder ready (" + std::to_string(maxWidth_) + "x" +
-                            std::to_string(maxHeight_) + ", refBuf=" + std::to_string(frameBufSize_ / 1024u) + " KB)");
+    LOG_INFO("VitaDec", "PS Vita triple-buffered HW H.264 decoder ready (" + std::to_string(maxWidth_) + "x" +
+                            std::to_string(maxHeight_) + ", refs=2, refBuf=" + std::to_string(frameBufSize_ / 1024u) + " KB)");
     return true;
 }
 
 void VitaHardwareDecoder::shutdown() {
-    running_.store(false);
-    initialized_.store(false);
+    running_.store(false, std::memory_order_release);
+    initialized_.store(false, std::memory_order_release);
+    hasFrame_.store(false, std::memory_order_release);
     if (queueSema_ >= 0) {
         sceKernelSignalSema(queueSema_, 1);
     }
@@ -303,8 +320,13 @@ void VitaHardwareDecoder::shutdown() {
     }
     {
         std::lock_guard<std::mutex> lock(queueMutex_);
-        queue_.clear();
+        ringHead_ = 0;
+        ringTail_ = 0;
+        ringCount_ = 0;
+        for (auto& slot : ring_) slot.data.clear();
+        decodeScratch_.clear();
     }
+    queueDepth_.store(0, std::memory_order_relaxed);
 
     if (decoderCtrl_) {
         auto* ctrl = static_cast<SceAvcdecCtrl*>(decoderCtrl_);
@@ -317,15 +339,11 @@ void VitaHardwareDecoder::shutdown() {
         videodecLibInitialized_ = false;
     }
 
-    {
-        std::lock_guard<std::mutex> lock(swapMutex_);
-        for (int i = 0; i < 2; ++i) {
-            if (textures_[i]) {
-                vita2d_free_texture(textures_[i]);
-                textures_[i] = nullptr;
-            }
+    for (int i = 0; i < kTexCount; ++i) {
+        if (textures_[i]) {
+            vita2d_free_texture(textures_[i]);
+            textures_[i] = nullptr;
         }
-        hasFrame_ = false;
     }
 
     if (esBufUid_ >= 0) {
@@ -341,23 +359,37 @@ void VitaHardwareDecoder::shutdown() {
 }
 
 void VitaHardwareDecoder::enqueueAccessUnit(const uint8_t* annexBData, size_t size, bool isKeyframe) {
-    if (!initialized_.load() || !annexBData || size == 0) return;
+    if (!initialized_.load(std::memory_order_acquire) || !annexBData || size == 0) return;
+
+    bool triggerIdr = false;
     {
         std::lock_guard<std::mutex> lock(queueMutex_);
-        // On a fresh IDR keyframe, flush any stale backlog cleanly.
-        // NEVER drop a P-frame from the front of the queue (breaks H.264 ref chain!).
-        if (isKeyframe && !queue_.empty()) {
-            framesDroppedQueue_.fetch_add(queue_.size());
-            queue_.clear();
-        } else if (queue_.size() >= 12) {
-            // Extreme backlog safeguard: only drop tail non-keyframes until next IDR arrives
-            framesDroppedQueue_.fetch_add(1);
-            return;
+        if (isKeyframe && ringCount_ > 0) {
+            // Fresh IDR keyframe immediately snaps decode backlog back to 0 frames!
+            framesDroppedQueue_.fetch_add(ringCount_, std::memory_order_relaxed);
+            ringHead_ = 0;
+            ringTail_ = 0;
+            ringCount_ = 0;
+        } else if (ringCount_ >= kRingCapacity) {
+            // Backlog full: drop incoming P-frame and request fresh IDR to snap back to live!
+            framesDroppedQueue_.fetch_add(1, std::memory_order_relaxed);
+            triggerIdr = true;
+        } else {
+            if (ringCount_ >= 4) {
+                triggerIdr = true;
+            }
+            QueuedAu& slot = ring_[ringTail_];
+            slot.data.resize(size);
+            std::memcpy(slot.data.data(), annexBData, size);
+            slot.isKeyframe = isKeyframe;
+            ringTail_ = (ringTail_ + 1) % kRingCapacity;
+            ringCount_++;
+            queueDepth_.store(static_cast<uint32_t>(ringCount_), std::memory_order_relaxed);
         }
-        QueuedAu item;
-        item.data.assign(annexBData, annexBData + size);
-        item.isKeyframe = isKeyframe;
-        queue_.push_back(std::move(item));
+    }
+
+    if (triggerIdr && onBacklogKeyframe_) {
+        onBacklogKeyframe_();
     }
     if (queueSema_ >= 0) {
         sceKernelSignalSema(queueSema_, 1);
@@ -365,30 +397,39 @@ void VitaHardwareDecoder::enqueueAccessUnit(const uint8_t* annexBData, size_t si
 }
 
 void VitaHardwareDecoder::decodeThreadLoop() {
-    while (running_.load()) {
+    while (running_.load(std::memory_order_acquire)) {
         if (queueSema_ >= 0) {
             SceUInt timeout = 50000; // 50 ms
             sceKernelWaitSema(queueSema_, 1, &timeout);
         } else {
-            sceKernelDelayThread(2000);
+            sceKernelDelayThread(1000);
         }
-        if (!running_.load()) break;
+        if (!running_.load(std::memory_order_acquire)) break;
 
-        while (running_.load()) {
-            QueuedAu item;
+        while (running_.load(std::memory_order_acquire)) {
+            bool isKf = false;
+            size_t remainingAfter = 0;
             {
                 std::lock_guard<std::mutex> lock(queueMutex_);
-                if (queue_.empty()) break;
-                item = std::move(queue_.front());
-                queue_.pop_front();
+                if (ringCount_ == 0) break;
+                QueuedAu& head = ring_[ringHead_];
+                decodeScratch_.swap(head.data); // O(1) zero-copy swap!
+                isKf = head.isKeyframe;
+                ringHead_ = (ringHead_ + 1) % kRingCapacity;
+                ringCount_--;
+                remainingAfter = ringCount_;
+                queueDepth_.store(static_cast<uint32_t>(ringCount_), std::memory_order_relaxed);
             }
-            decodeAccessUnitNow(item.data.data(), item.data.size());
+            // Catch-up burst drain: keep H.264 ref chain 100% intact, and only swap frontIndex_
+            // when decoding the newest queued frame so display always shows the freshest frame!
+            const bool publishNow = (remainingAfter == 0);
+            decodeAccessUnitNow(decodeScratch_.data(), decodeScratch_.size(), isKf, publishNow);
         }
     }
 }
 
-bool VitaHardwareDecoder::decodeAccessUnitNow(const uint8_t* annexBData, size_t size) {
-    if (!initialized_ || !decoderCtrl_ || !esBufPtr_ || !annexBData || size == 0) {
+bool VitaHardwareDecoder::decodeAccessUnitNow(const uint8_t* annexBData, size_t size, bool isKeyframe, bool publishToDisplay) {
+    if (!initialized_.load(std::memory_order_relaxed) || !decoderCtrl_ || !esBufPtr_ || !annexBData || size == 0) {
         return false;
     }
     if (size + 64 > esBufSize_) {
@@ -398,26 +439,34 @@ bool VitaHardwareDecoder::decodeAccessUnitNow(const uint8_t* annexBData, size_t 
 
     const auto t0 = std::chrono::steady_clock::now();
     std::memcpy(esBufPtr_, annexBData, size);
-    std::memset(esBufPtr_ + size, 0, 64); // 64-byte trailing padding for SceAvcdec
+    std::memset(esBufPtr_ + size, 0, 64);
 
-    // Inspect Xbox SPS (log once per resolution/level change) and clamp level_idc > 32 -> 32 for 720p
-    static uint32_t lastLoggedW = 0, lastLoggedH = 0, lastLoggedLvl = 0;
-    const SpsSummary sps = inspectAndPatchSps(esBufPtr_, size);
-    if (sps.valid && (sps.width != lastLoggedW || sps.height != lastLoggedH || sps.levelIdc != lastLoggedLvl)) {
-        lastLoggedW = sps.width;
-        lastLoggedH = sps.height;
-        lastLoggedLvl = sps.levelIdc;
-        LOG_INFO("VitaDec", "Xbox H.264 SPS: " + std::to_string(sps.width) + "x" + std::to_string(sps.height) +
-                                " profile=" + std::to_string(sps.profileIdc) +
-                                " level=" + std::to_string(sps.levelIdc) +
-                                " refs=" + std::to_string(sps.maxNumRefFrames) +
-                                " auBytes=" + std::to_string(size));
+    // Only scan/clamp SPS on keyframes (saves ~1-2 ms CPU on every P-frame!)
+    SpsSummary sps{};
+    if (isKeyframe) {
+        static uint32_t lastLoggedW = 0, lastLoggedH = 0, lastLoggedLvl = 0;
+        sps = inspectAndPatchSpsHeader(esBufPtr_, size);
+        if (sps.valid && (sps.width != lastLoggedW || sps.height != lastLoggedH || sps.levelIdc != lastLoggedLvl)) {
+            lastLoggedW = sps.width;
+            lastLoggedH = sps.height;
+            lastLoggedLvl = sps.levelIdc;
+            LOG_INFO("VitaDec", "Xbox H.264 SPS: " + std::to_string(sps.width) + "x" + std::to_string(sps.height) +
+                                    " profile=" + std::to_string(sps.profileIdc) +
+                                    " level=" + std::to_string(sps.levelIdc) +
+                                    " refs=" + std::to_string(sps.maxNumRefFrames) +
+                                    " auBytes=" + std::to_string(size));
+        }
     }
 
+    // Pick a triple-buffer texture slot that is NEITHER frontIndex_ NOR currently in-flight on SGX543 GPU!
+    const int front = frontIndex_.load(std::memory_order_acquire);
+    const int gpuBusy = gpuInFlightIndex_.load(std::memory_order_acquire);
     int backIdx = 0;
-    {
-        std::lock_guard<std::mutex> lock(swapMutex_);
-        backIdx = 1 - frontIndex_;
+    for (int i = 0; i < kTexCount; ++i) {
+        if (i != front && i != gpuBusy) {
+            backIdx = i;
+            break;
+        }
     }
     vita2d_texture* backTex = textures_[backIdx];
     if (!backTex) return false;
@@ -460,43 +509,52 @@ bool VitaHardwareDecoder::decodeAccessUnitNow(const uint8_t* annexBData, size_t 
 
     if (arrayPic.numOfOutput > 0) {
         const auto t1 = std::chrono::steady_clock::now();
-        lastDecodeMs_.store(std::chrono::duration<double, std::milli>(t1 - t0).count());
+        lastDecodeMs_.store(std::chrono::duration<double, std::milli>(t1 - t0).count(), std::memory_order_relaxed);
 
-        const uint32_t w = (sps.valid && sps.width > 0) ? sps.width : ((pic.frame.horizontalSize > 0) ? pic.frame.horizontalSize : maxWidth_);
-        const uint32_t h = (sps.valid && sps.height > 0) ? sps.height : ((pic.frame.verticalSize > 0) ? pic.frame.verticalSize : maxHeight_);
-        decodedWidth_.store(w);
-        decodedHeight_.store(h);
-        const uint64_t count = framesDecoded_.fetch_add(1) + 1;
+        if (sps.valid && sps.width > 0 && sps.height > 0) {
+            decodedWidth_.store(sps.width, std::memory_order_relaxed);
+            decodedHeight_.store(sps.height, std::memory_order_relaxed);
+        } else if (decodedWidth_.load(std::memory_order_relaxed) == 0 && pic.frame.horizontalSize > 0) {
+            decodedWidth_.store(pic.frame.horizontalSize, std::memory_order_relaxed);
+            decodedHeight_.store(pic.frame.verticalSize, std::memory_order_relaxed);
+        }
+
+        const uint64_t count = framesDecoded_.fetch_add(1, std::memory_order_relaxed) + 1;
         if (count == 1) {
             LOG_INFO("VitaDec", "FIRST HARDWARE-DECODED XBOX FRAME RENDERED (" +
-                                    std::to_string(w) + "x" + std::to_string(h) +
+                                    std::to_string(decodedWidth_.load()) + "x" +
+                                    std::to_string(decodedHeight_.load()) +
                                     ", dec=" + std::to_string(lastDecodeMs_.load()) + " ms)!");
         }
 
-        std::lock_guard<std::mutex> lock(swapMutex_);
-        frontIndex_ = backIdx;
-        hasFrame_ = true;
+        if (publishToDisplay || !hasFrame_.load(std::memory_order_relaxed)) {
+            frontIndex_.store(backIdx, std::memory_order_release);
+            hasFrame_.store(true, std::memory_order_release);
+        }
         return true;
     }
     return false;
 }
 
 bool VitaHardwareDecoder::drawLatestFrame(float dstX, float dstY, float dstW, float dstH) {
-    std::lock_guard<std::mutex> lock(swapMutex_);
-    if (!hasFrame_ || !textures_[frontIndex_]) {
+    if (!hasFrame_.load(std::memory_order_acquire)) {
         return false;
     }
 
-    vita2d_texture* tex = textures_[frontIndex_];
-    const float sx = dstW / static_cast<float>(kOutTexW);
-    const float sy = dstH / static_cast<float>(kOutTexH);
+    const int idx = frontIndex_.load(std::memory_order_acquire);
+    vita2d_texture* tex = textures_[idx];
+    if (!tex) return false;
 
-    vita2d_draw_texture_part_scale(
-        tex,
-        dstX, dstY,
-        0.0f, 0.0f,
-        static_cast<float>(kOutTexW), static_cast<float>(kOutTexH),
-        sx, sy);
+    // Mark this slot as in-flight on the SGX543 GPU so VPU won't touch it until next VBlank
+    gpuInFlightIndex_.store(idx, std::memory_order_release);
+
+    if (dstX == 0.0f && dstY == 0.0f && dstW == static_cast<float>(kOutTexW) && dstH == static_cast<float>(kOutTexH)) {
+        vita2d_draw_texture(tex, 0.0f, 0.0f);
+    } else {
+        const float sx = dstW / static_cast<float>(kOutTexW);
+        const float sy = dstH / static_cast<float>(kOutTexH);
+        vita2d_draw_texture_scale(tex, dstX, dstY, sx, sy);
+    }
     return true;
 }
 

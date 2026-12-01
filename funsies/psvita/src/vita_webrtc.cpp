@@ -1390,6 +1390,11 @@ void VitaWebRtcSession::runSession(XboxAuth* auth, std::string serverId, AppConf
         sceNetSetsockopt(udpSock, SCE_NET_SOL_SOCKET, SCE_NET_SO_NBIO, &nonBlock, sizeof(nonBlock));
         int rcvBuf = 1024 * 1024;
         sceNetSetsockopt(udpSock, SCE_NET_SOL_SOCKET, SCE_NET_SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
+        int sndBuf = 256 * 1024;
+        sceNetSetsockopt(udpSock, SCE_NET_SOL_SOCKET, SCE_NET_SO_SNDBUF, &sndBuf, sizeof(sndBuf));
+        // DSCP EF (0xB8) maps to WMM Voice/Video high-priority queue on Wi-Fi routers
+        int ipTos = 0xB8;
+        sceNetSetsockopt(udpSock, SCE_NET_IPPROTO_IP, SCE_NET_IP_TOS, &ipTos, sizeof(ipTos));
 
         SceNetSockaddrIn bindAddr{};
         bindAddr.sin_len = sizeof(bindAddr);
@@ -1566,13 +1571,17 @@ void VitaWebRtcSession::runSession(XboxAuth* auth, std::string serverId, AppConf
         bool hasLastVidSeq = false;
         uint16_t lastVidSeq = 0;
         uint32_t vidSeqCycles = 0;
-        // Pending missing seqs -> arrival time (ms) so we wait 6ms before firing RTCP NACK
-        // (eliminates spurious NACK storms from normal 2.4 GHz Wi-Fi micro-reordering!)
-        std::map<uint16_t, double> pendingMissingSeqs;
+        // Zero-allocation fixed array for pending missing video seqs (2 ms grace + instant flush on RTP Marker!)
+        struct PendingNack {
+            uint16_t seq = 0;
+            double addedMs = 0.0;
+        };
+        PendingNack pendingNacks[32]{};
+        size_t pendingNackCount = 0;
         double lastNackFlushMs = 0.0;
+        double lastH264TickMs = 0.0;
         uint32_t adaptiveKbps = targetBitrateKbps_.load();
         double lastRembMs = 0.0;
-        double lastAdaptMs = steadyNowMs();
         uint64_t lastAdaptLost = 0;
         uint64_t lastAdaptRecv = 0;
         int cleanAdaptSecs = 0;
@@ -1583,13 +1592,45 @@ void VitaWebRtcSession::runSession(XboxAuth* auth, std::string serverId, AppConf
             if (!enc.empty()) sendUdp(activePeer, enc.data(), enc.size());
         };
 
-        // Wire up H.264 depacketizer (honors Auto-Tuned jitter buffer depth)
+        auto flushPendingNacks = [&](double nowMs, bool forceImmediate) {
+            if (!handshakeDone || remoteVideoSsrc == 0 || !config.video.enableRtcpNack || pendingNackCount == 0) {
+                return;
+            }
+            uint16_t toNack[16];
+            size_t toNackCount = 0;
+            size_t keep = 0;
+            for (size_t i = 0; i < pendingNackCount; ++i) {
+                const double ageMs = nowMs - pendingNacks[i].addedMs;
+                if (ageMs >= 35.0) {
+                    continue; // Too old; drop
+                }
+                if ((forceImmediate || ageMs >= 2.0) && toNackCount < 16) {
+                    toNack[toNackCount++] = pendingNacks[i].seq;
+                } else {
+                    pendingNacks[keep++] = pendingNacks[i];
+                }
+            }
+            pendingNackCount = keep;
+            if (toNackCount == 0) return;
+
+            const uint16_t pid = toNack[0];
+            uint16_t blp = 0;
+            for (size_t k = 1; k < toNackCount; ++k) {
+                const int16_t d = static_cast<int16_t>(toNack[k] - pid);
+                if (d >= 1 && d <= 16) blp |= static_cast<uint16_t>(1u << (d - 1));
+            }
+            sendSrtcp(SrtcpSender::buildNack(kVitaRtcpSenderSsrc, remoteVideoSsrc, pid, blp));
+            std::lock_guard<std::mutex> lock(statsMutex_);
+            stats_.nacksSent++;
+        };
+
+        // Wire up zero-alloc Vita H.264 assembler (honors Auto-Tuned jitter buffer depth)
         h264_.reset();
         h264_.setLowLatencyMode(config.video.forceLowLatencyJitter,
                                 std::clamp(config.video.jitterBufferMaxFrames, 1, 3));
-        h264_.setFrameCallback([this](AssembledVideoFrame&& f) {
-            if (onVideoFrame_ && !f.annexBData.empty()) {
-                onVideoFrame_(f.annexBData.data(), f.annexBData.size(), f.isKeyframe);
+        h264_.setFrameCallback([this](const uint8_t* annexB, size_t size, bool isKeyframe) {
+            if (onVideoFrame_ && annexB && size > 0) {
+                onVideoFrame_(annexB, size, isKeyframe);
             }
         });
         h264_.setKeyframeRequestCallback([this]() {
@@ -1820,43 +1861,38 @@ void VitaWebRtcSession::runSession(XboxAuth* auth, std::string serverId, AppConf
                 stats_.keyframeRequests++;
             }
 
-            // D2. Periodic RTCP REMB bitrate guidance + Adaptive 2.4 GHz Wi-Fi Bitrate Guard (1 Hz)
+            // D2. Periodic RTCP RR (true 1-second delta loss!) + REMB bitrate guidance (1 Hz)
             if (handshakeDone && remoteVideoSsrc != 0 && (now - lastRembMs >= 1000.0)) {
                 lastRembMs = now;
                 const uint32_t userMaxKbps = targetBitrateKbps_.load();
                 if (adaptiveKbps > userMaxKbps) adaptiveKbps = userMaxKbps;
 
-                if (now - lastAdaptMs >= 1000.0) {
-                    lastAdaptMs = now;
-                    const RtpMetrics rm = h264_.getMetrics();
-                    const uint64_t dRecv = (rm.packetsReceived >= lastAdaptRecv) ? (rm.packetsReceived - lastAdaptRecv) : 0;
-                    const uint64_t dLost = (rm.packetsLost >= lastAdaptLost) ? (rm.packetsLost - lastAdaptLost) : 0;
-                    lastAdaptRecv = rm.packetsReceived;
-                    lastAdaptLost = rm.packetsLost;
+                const RtpMetrics rmNow = h264_.getMetrics();
+                const uint64_t dRecv = (rmNow.packetsReceived >= lastAdaptRecv) ? (rmNow.packetsReceived - lastAdaptRecv) : 0;
+                const uint64_t dLost = (rmNow.packetsLost >= lastAdaptLost) ? (rmNow.packetsLost - lastAdaptLost) : 0;
+                lastAdaptRecv = rmNow.packetsReceived;
+                lastAdaptLost = rmNow.packetsLost;
 
-                    const uint64_t dTot = dRecv + dLost;
-                    const double lossPct = (dTot > 20) ? (100.0 * static_cast<double>(dLost) / static_cast<double>(dTot)) : 0.0;
-                    if (lossPct > 2.0) {
+                const uint64_t dTot = dRecv + dLost;
+                const double lossPct = (dTot > 20) ? (100.0 * static_cast<double>(dLost) / static_cast<double>(dTot)) : 0.0;
+                if (lossPct > 2.5) {
+                    cleanAdaptSecs = 0;
+                    if (adaptiveKbps > 3000u) {
+                        adaptiveKbps = std::max<uint32_t>(3000u, adaptiveKbps - 1000u);
+                        LOG_INFO("VitaAdapt", "Wi-Fi loss " + std::to_string(static_cast<int>(lossPct)) +
+                                                  "% -> easing REMB to " + std::to_string(adaptiveKbps / 1000u) + " Mbps");
+                    }
+                } else if (dRecv > 20) {
+                    cleanAdaptSecs++;
+                    if (cleanAdaptSecs >= 4 && adaptiveKbps < userMaxKbps) {
+                        adaptiveKbps = std::min<uint32_t>(userMaxKbps, adaptiveKbps + 500u);
                         cleanAdaptSecs = 0;
-                        if (adaptiveKbps > 3000u) {
-                            adaptiveKbps = std::max<uint32_t>(3000u, adaptiveKbps - 1000u);
-                            LOG_INFO("VitaAdapt", "Wi-Fi loss " + std::to_string(static_cast<int>(lossPct)) +
-                                                      "% -> easing REMB to " + std::to_string(adaptiveKbps / 1000u) + " Mbps");
-                        }
-                    } else if (dRecv > 20) {
-                        cleanAdaptSecs++;
-                        if (cleanAdaptSecs >= 5 && adaptiveKbps < userMaxKbps) {
-                            adaptiveKbps = std::min<uint32_t>(userMaxKbps, adaptiveKbps + 500u);
-                            cleanAdaptSecs = 0;
-                        }
                     }
                 }
 
-                // Send compound RTCP RR + REMB so Xbox congestion control receives accurate loss/jitter + bitrate cap
-                const RtpMetrics rmNow = h264_.getMetrics();
-                const uint64_t totNow = rmNow.packetsReceived + rmNow.packetsLost;
-                const uint8_t fracLost = (totNow > 0)
-                                             ? static_cast<uint8_t>(std::min<uint64_t>(255, (rmNow.packetsLost * 256) / totNow))
+                // RFC 3550 fraction lost MUST be the 1-second interval delta (not cumulative lifetime loss!)
+                const uint8_t fracLost = (dTot > 0)
+                                             ? static_cast<uint8_t>(std::min<uint64_t>(255, (dLost * 256) / dTot))
                                              : 0u;
                 const uint32_t extHighSeq = (vidSeqCycles << 16) | lastVidSeq;
                 sendSrtcp(SrtcpSender::buildReceiverReport(
@@ -1868,34 +1904,14 @@ void VitaWebRtcSession::runSession(XboxAuth* auth, std::string serverId, AppConf
                 stats_.rembMbps = adaptiveKbps / 1000u;
             }
 
-            // D3. Flush confirmed missing video packets as RFC 4585 RTCP NACK (after 6 ms reorder grace)
-            if (handshakeDone && remoteVideoSsrc != 0 && config.video.enableRtcpNack &&
-                !pendingMissingSeqs.empty() && (now - lastNackFlushMs >= 6.0)) {
+            // D3. Flush confirmed missing video packets as RFC 4585 RTCP NACK (2 ms grace window)
+            if (now - lastNackFlushMs >= 2.0) {
                 lastNackFlushMs = now;
-                std::vector<uint16_t> toNack;
-                for (auto it = pendingMissingSeqs.begin(); it != pendingMissingSeqs.end(); ) {
-                    const double ageMs = now - it->second;
-                    if (ageMs >= 6.0 && ageMs < 40.0) {
-                        toNack.push_back(it->first);
-                        it = pendingMissingSeqs.erase(it);
-                        if (toNack.size() >= 8) break;
-                    } else if (ageMs >= 40.0) {
-                        it = pendingMissingSeqs.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
-                if (!toNack.empty()) {
-                    const uint16_t pid = toNack[0];
-                    uint16_t blp = 0;
-                    for (size_t k = 1; k < toNack.size(); ++k) {
-                        const int16_t d = static_cast<int16_t>(toNack[k] - pid);
-                        if (d >= 1 && d <= 16) blp |= static_cast<uint16_t>(1u << (d - 1));
-                    }
-                    sendSrtcp(SrtcpSender::buildNack(kVitaRtcpSenderSsrc, remoteVideoSsrc, pid, blp));
-                    std::lock_guard<std::mutex> lock(statsMutex_);
-                    stats_.nacksSent++;
-                }
+                flushPendingNacks(now, false);
+            }
+            if (now - lastH264TickMs >= 2.0) {
+                lastH264TickMs = now;
+                h264_.tick(now);
             }
 
             // E. 60 Hz Input loop over unordered SCTP input channel
@@ -2012,19 +2028,32 @@ void VitaWebRtcSession::runSession(XboxAuth* auth, std::string serverId, AppConf
                     if (pt == 96 || pt == 98 || pt == 100) {
                         const uint16_t seq = readBE16(rtp + 2);
                         const uint32_t ssrc = readBE32(rtp + 8);
+                        const bool marker = (rtp[1] & 0x80u) != 0;
                         if (remoteVideoSsrc == 0) remoteVideoSsrc = ssrc;
 
-                        // Clear seq if it arrived late (was just reordered on 2.4 GHz Wi-Fi)
-                        pendingMissingSeqs.erase(seq);
+                        // Clear seq if it arrived late (reordered or NACK-retransmitted)
+                        for (size_t i = 0; i < pendingNackCount; ++i) {
+                            if (pendingNacks[i].seq == seq) {
+                                pendingNacks[i] = pendingNacks[--pendingNackCount];
+                                break;
+                            }
+                        }
 
                         if (!hasLastVidSeq) {
                             hasLastVidSeq = true;
                             lastVidSeq = seq;
                         } else {
                             const int16_t diff = static_cast<int16_t>(seq - lastVidSeq);
-                            if (diff > 1 && diff <= 12 && config.video.enableRtcpNack && pendingMissingSeqs.size() < 24) {
-                                for (int k = 1; k < diff; ++k) {
-                                    pendingMissingSeqs[static_cast<uint16_t>(lastVidSeq + k)] = now;
+                            if (diff > 1 && diff <= 12 && config.video.enableRtcpNack) {
+                                for (int k = 1; k < diff && pendingNackCount < 32; ++k) {
+                                    const uint16_t missSeq = static_cast<uint16_t>(lastVidSeq + k);
+                                    bool exists = false;
+                                    for (size_t j = 0; j < pendingNackCount; ++j) {
+                                        if (pendingNacks[j].seq == missSeq) { exists = true; break; }
+                                    }
+                                    if (!exists) {
+                                        pendingNacks[pendingNackCount++] = {missSeq, now};
+                                    }
                                 }
                             }
                             if (diff > 0) {
@@ -2033,8 +2062,14 @@ void VitaWebRtcSession::runSession(XboxAuth* auth, std::string serverId, AppConf
                             }
                         }
 
-                        // H.264 Video RTP -> async depacketizer -> Core 2 hardware decode thread!
-                        h264_.pushRtpPacket(rtp, rtpLen);
+                        // Marker bit (end-of-frame): immediately fire NACK for any missing packets
+                        // in this frame so Xbox's LAN retransmission beats the 28 ms depacketizer window!
+                        if (marker && pendingNackCount > 0) {
+                            flushPendingNacks(now, true);
+                        }
+
+                        // Zero-alloc H.264 Video RTP -> Core 2 triple-buffered hardware decode!
+                        h264_.pushRtpPacket(rtp, rtpLen, now);
                     } else if (pt == 111) {
                         // Opus Audio RTP -> strip RTP header and feed VitaAudio
                         const bool hasPad = (rtp[0] & 0x20u) != 0;

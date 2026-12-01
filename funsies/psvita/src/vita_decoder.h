@@ -2,9 +2,10 @@
 
 #include "vita_thread.h"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
-#include <deque>
+#include <functional>
 #include <mutex>
 #include <vector>
 
@@ -12,9 +13,9 @@ struct vita2d_texture;
 
 namespace xcited::vita {
 
-// Hardware H.264 (AVC) decoder using Sony SceVideodec / SceAvcdec on a dedicated async thread.
-// Decodes directly into double-buffered 960x544 vita2d_texture (RGBA8888) so the WebRTC UDP
-// receiver NEVER stalls waiting on hardware video decode!
+// Hardware H.264 (AVC) decoder using Sony SceVideodec / SceAvcdec on a dedicated Core 2 thread.
+// Uses triple-buffered native 960x544 vita2d textures (zero GPU/VPU bus clash!), lock-free atomic
+// front-buffer handoff, and a zero-allocation pre-allocated AU ring buffer with catch-up burst drain.
 class VitaHardwareDecoder {
 public:
     VitaHardwareDecoder() = default;
@@ -23,27 +24,35 @@ public:
     bool init(uint32_t maxWidth = 1280, uint32_t maxHeight = 720);
     void shutdown();
 
-    // Non-blocking (<0.05 ms): queues one Annex-B H.264 access unit for the dedicated decode thread.
+    // Optional callback fired when decode backlog grows too deep so Xbox sends a fresh IDR.
+    void setBacklogKeyframeCallback(std::function<void()> cb) { onBacklogKeyframe_ = std::move(cb); }
+
+    // Non-blocking, zero-allocation: queues one Annex-B H.264 access unit for Core 2 decode.
     void enqueueAccessUnit(const uint8_t* annexBData, size_t size, bool isKeyframe);
 
-    // Draws the latest decoded frame on the vita2d main render thread (fullscreen 960x544).
+    // Lock-free draw of the latest decoded frame on the Core 0 vita2d render thread.
     bool drawLatestFrame(float dstX, float dstY, float dstW, float dstH);
+    bool hasFrame() const { return hasFrame_.load(std::memory_order_acquire); }
 
-    uint32_t decodedWidth() const { return decodedWidth_.load(); }
-    uint32_t decodedHeight() const { return decodedHeight_.load(); }
-    uint64_t framesDecoded() const { return framesDecoded_.load(); }
-    uint64_t framesDroppedQueue() const { return framesDroppedQueue_.load(); }
-    double lastDecodeMs() const { return lastDecodeMs_.load(); }
-    bool isReady() const { return initialized_.load(); }
+    uint32_t decodedWidth() const { return decodedWidth_.load(std::memory_order_relaxed); }
+    uint32_t decodedHeight() const { return decodedHeight_.load(std::memory_order_relaxed); }
+    uint64_t framesDecoded() const { return framesDecoded_.load(std::memory_order_relaxed); }
+    uint64_t framesDroppedQueue() const { return framesDroppedQueue_.load(std::memory_order_relaxed); }
+    uint32_t queueDepth() const { return queueDepth_.load(std::memory_order_relaxed); }
+    double lastDecodeMs() const { return lastDecodeMs_.load(std::memory_order_relaxed); }
+    bool isReady() const { return initialized_.load(std::memory_order_relaxed); }
 
 private:
+    static constexpr size_t kRingCapacity = 6;
+    static constexpr int kTexCount = 3;
+
     struct QueuedAu {
         std::vector<uint8_t> data;
         bool isKeyframe = false;
     };
 
     void decodeThreadLoop();
-    bool decodeAccessUnitNow(const uint8_t* annexBData, size_t size);
+    bool decodeAccessUnitNow(const uint8_t* annexBData, size_t size, bool isKeyframe, bool publishToDisplay);
 
     std::atomic<bool> initialized_{false};
     std::atomic<bool> running_{false};
@@ -61,18 +70,26 @@ private:
 
     void* decoderCtrl_ = nullptr; // opaque SceAvcdecCtrl*
 
-    vita2d_texture* textures_[2] = {nullptr, nullptr};
-    std::mutex swapMutex_;
-    int frontIndex_ = 0;
-    bool hasFrame_ = false;
+    // Triple-buffered 960x544 textures: VPU decodes into slot != front && != gpuInFlight
+    vita2d_texture* textures_[kTexCount] = {nullptr, nullptr, nullptr};
+    std::atomic<int> frontIndex_{0};
+    std::atomic<int> gpuInFlightIndex_{-1};
+    std::atomic<bool> hasFrame_{false};
 
+    // Pre-allocated zero-malloc AU ring buffer
     std::mutex queueMutex_;
-    std::deque<QueuedAu> queue_;
+    std::array<QueuedAu, kRingCapacity> ring_{};
+    size_t ringHead_ = 0;
+    size_t ringTail_ = 0;
+    size_t ringCount_ = 0;
+    std::vector<uint8_t> decodeScratch_;
     SceUID queueSema_ = -1;
     VitaThread decodeThread_;
+    std::function<void()> onBacklogKeyframe_;
 
     std::atomic<uint32_t> decodedWidth_{0};
     std::atomic<uint32_t> decodedHeight_{0};
+    std::atomic<uint32_t> queueDepth_{0};
     std::atomic<uint64_t> framesDecoded_{0};
     std::atomic<uint64_t> framesDroppedQueue_{0};
     std::atomic<double> lastDecodeMs_{0.0};

@@ -51,7 +51,6 @@ add_executable(${PROJECT_NAME}
   ${XCITED_ROOT}/src/protocol/gssv_client.cpp
   ${XCITED_ROOT}/src/protocol/sdp_utils.cpp
   ${XCITED_ROOT}/src/protocol/input_packet.cpp
-  ${XCITED_ROOT}/src/webrtc/h264_depacketizer.cpp
   ${XCITED_ROOT}/src/ui/qr_code.cpp
 )
 

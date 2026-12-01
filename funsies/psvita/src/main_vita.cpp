@@ -401,6 +401,9 @@ int main(int, char**) {
     session.setVideoFrameCallback([&](const uint8_t* annexB, size_t size, bool isKeyframe) {
         decoder.enqueueAccessUnit(annexB, size, isKeyframe);
     });
+    decoder.setBacklogKeyframeCallback([&]() {
+        session.requestKeyframe(true);
+    });
     session.setAudioPacketCallback([&](const uint8_t* opus, size_t size) {
         audio.pushOpusPacket(opus, size);
     });
@@ -621,7 +624,10 @@ int main(int, char**) {
         // Render Frame (vita2d 960x544 @ 60 Hz)
         // =====================================================================
         vita2d_start_drawing();
-        vita2d_clear_screen();
+        // Skip clearing 2.09 MB framebuffer when fullscreen opaque Xbox video covers 100% of screen!
+        if (!app.inStreamView || !decoder.hasFrame()) {
+            vita2d_clear_screen();
+        }
 
         if (app.inStreamView) {
             const bool drewVideo = decoder.drawLatestFrame(0.0f, 0.0f, kScreenW, kScreenH);
@@ -649,15 +655,16 @@ int main(int, char**) {
             // Compact emerald Perf HUD pill
             if (app.config.showPerfHud && drewVideo) {
                 const StreamStats stats = session.getStats();
-                char hud[220];
+                char hud[240];
                 std::snprintf(hud, sizeof(hud),
-                              "%ux%u | %.0f FPS | %.1f Mbps (REMB %uM) | Dec %.1fms | NACK %llu | %s",
+                              "%ux%u | %.0f FPS | %.1f Mbps (R%uM) | Dec %.1fms | Q%u | NACK %llu | Drop %llu",
                               decoder.decodedWidth(), decoder.decodedHeight(),
                               hudFps, stats.bitrateMbps,
                               stats.rembMbps > 0 ? stats.rembMbps : (app.config.video.maxBitrateKbps / 1000u),
                               decoder.lastDecodeMs(),
+                              decoder.queueDepth(),
                               static_cast<unsigned long long>(stats.nacksSent),
-                              stats.iceCandidateType.empty() ? "ICE" : stats.iceCandidateType.c_str());
+                              static_cast<unsigned long long>(stats.framesDropped));
                 const float pillW = static_cast<float>(vita2d_pgf_text_width(font, 0.74f, hud)) + 22.0f;
                 drawBorderedRect(14, 12, pillW, 28, kColHudBg, kColEmeraldGlow, 1.5f);
                 vita2d_pgf_draw_text(font, 25, 31, kColText, 0.74f, hud);

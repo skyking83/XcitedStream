@@ -3,8 +3,8 @@
 #include "auth/xbox_auth.h"
 #include "core/types.h"
 #include "protocol/gssv_client.h"
-#include "webrtc/h264_depacketizer.h"
 
+#include "vita_h264_assembler.h"
 #include "vita_thread.h"
 
 #include <atomic>
@@ -55,7 +55,7 @@ private:
 
     GssvClient gssv_;
     SessionHandle sessionHandle_{};
-    H264RtpDepacketizer h264_;
+    VitaH264Assembler h264_;
 
     std::atomic<SessionState> state_{SessionState::Disconnected};
     std::atomic<bool> stopRequested_{false};
