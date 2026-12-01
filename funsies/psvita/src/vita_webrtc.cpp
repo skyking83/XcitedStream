@@ -1603,10 +1603,11 @@ void VitaWebRtcSession::runSession(XboxAuth* auth, std::string serverId, AppConf
         size_t pendingNackCount = 0;
         double lastNackFlushMs = 0.0;
         double lastH264TickMs = 0.0;
-        uint32_t adaptiveKbps = targetBitrateKbps_.load();
+        uint32_t adaptiveKbps = std::min<uint32_t>(targetBitrateKbps_.load(), 6000u);
         double lastRembMs = 0.0;
         uint64_t lastAdaptLost = 0;
         uint64_t lastAdaptRecv = 0;
+        uint64_t lastAdaptGapDrops = 0;
         int cleanAdaptSecs = 0;
 
         auto sendSrtcp = [&](const std::vector<uint8_t>& rtcpPkt) {
@@ -1624,10 +1625,12 @@ void VitaWebRtcSession::runSession(XboxAuth* auth, std::string serverId, AppConf
             size_t keep = 0;
             for (size_t i = 0; i < pendingNackCount; ++i) {
                 const double ageMs = nowMs - pendingNacks[i].addedMs;
-                if (ageMs >= 50.0) {
+                if (ageMs >= 58.0) {
                     continue; // Too old; drop
                 }
-                if ((forceImmediate || ageMs >= 5.0) && toNackCount < 16) {
+                // Wait 12 ms so 802.11n Layer-2 Wi-Fi retries resolve naturally without
+                // uplink NACK collisions; genuinely lost packets still recover by ~20 ms!
+                if ((forceImmediate || ageMs >= 12.0) && toNackCount < 16) {
                     toNack[toNackCount++] = pendingNacks[i].seq;
                 } else {
                     pendingNacks[keep++] = pendingNacks[i];
@@ -1897,23 +1900,26 @@ void VitaWebRtcSession::runSession(XboxAuth* auth, std::string serverId, AppConf
                 const RtpMetrics rmNow = h264_.getMetrics();
                 const uint64_t dRecv = (rmNow.packetsReceived >= lastAdaptRecv) ? (rmNow.packetsReceived - lastAdaptRecv) : 0;
                 const uint64_t dLost = (rmNow.packetsLost >= lastAdaptLost) ? (rmNow.packetsLost - lastAdaptLost) : 0;
+                const uint64_t dGapDrops = (rmNow.gapDrops >= lastAdaptGapDrops) ? (rmNow.gapDrops - lastAdaptGapDrops) : 0;
                 lastAdaptRecv = rmNow.packetsReceived;
                 lastAdaptLost = rmNow.packetsLost;
+                lastAdaptGapDrops = rmNow.gapDrops;
 
                 const uint64_t dTot = dRecv + dLost;
                 const double lossPct = (dTot > 20) ? (100.0 * static_cast<double>(dLost) / static_cast<double>(dTot)) : 0.0;
                 loss1sPct_.store(lossPct, std::memory_order_relaxed);
-                if (lossPct > 2.5) {
+                if (lossPct > 2.0 || dGapDrops >= 2) {
                     cleanAdaptSecs = 0;
-                    if (adaptiveKbps > 3000u) {
-                        adaptiveKbps = std::max<uint32_t>(3000u, adaptiveKbps - 1000u);
-                        LOG_INFO("VitaAdapt", "Wi-Fi loss " + std::to_string(static_cast<int>(lossPct)) +
-                                                  "% -> easing REMB to " + std::to_string(adaptiveKbps / 1000u) + " Mbps");
+                    if (adaptiveKbps > 3500u) {
+                        adaptiveKbps = std::max<uint32_t>(3500u, adaptiveKbps - 500u);
+                        LOG_INFO("VitaAdapt", "Congestion (loss=" + std::to_string(static_cast<int>(lossPct)) +
+                                                  "%, gapDrops=" + std::to_string(dGapDrops) +
+                                                  ") -> easing REMB to " + std::to_string(adaptiveKbps) + " kbps");
                     }
-                } else if (dRecv > 20) {
+                } else if (dRecv > 20 && dGapDrops == 0 && lossPct < 0.5) {
                     cleanAdaptSecs++;
-                    if (cleanAdaptSecs >= 4 && adaptiveKbps < userMaxKbps) {
-                        adaptiveKbps = std::min<uint32_t>(userMaxKbps, adaptiveKbps + 500u);
+                    if (cleanAdaptSecs >= 8 && adaptiveKbps < userMaxKbps) {
+                        adaptiveKbps = std::min<uint32_t>(userMaxKbps, adaptiveKbps + 250u);
                         cleanAdaptSecs = 0;
                     }
                 }
@@ -2134,9 +2140,10 @@ void VitaWebRtcSession::runSession(XboxAuth* auth, std::string serverId, AppConf
             if (sawVideoInBurst) {
                 // Flush all complete/ready H.264 frames now that the entire Wi-Fi burst is ingested!
                 h264_.tick(now);
-                // Only fire immediate Marker-NACK if packets are STILL missing after the full burst
+                // Let 12 ms NACK holdoff handle genuine misses so 802.11n Layer-2 retries
+                // don't cause duplicate bursts on half-duplex 2.4 GHz Wi-Fi.
                 if (sawMarkerInBurst && pendingNackCount > 0) {
-                    flushPendingNacks(now, true);
+                    flushPendingNacks(now, false);
                 }
             }
 

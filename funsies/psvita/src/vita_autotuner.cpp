@@ -114,21 +114,23 @@ VitaAutoTuneResult runVitaAutoTune(VitaPersistedSettings& settings) {
     }
 
     // 3. Pick optimal Vita 2.4 GHz Wi-Fi bitrate + jitter buffer tier
+    // PS Vita's 2.4 GHz 802.11n radio hits MAC retry cliffs above ~5.5-6 Mbps;
+    // 5-6 Mbps gives razor-sharp 960x544 clarity with locked 60 FPS!
     if (res.wifiRssiPct >= 85 && (res.pingMs <= 0.0 || res.pingMs < 55.0)) {
-        res.recommendedBitrateKbps = 8000;
+        res.recommendedBitrateKbps = 6000;
         res.recommendedJitterFrames = 1;
     } else if (res.wifiRssiPct >= 65) {
-        res.recommendedBitrateKbps = 6000;
+        res.recommendedBitrateKbps = 5000;
         res.recommendedJitterFrames = 2;
     } else if (res.wifiRssiPct >= 45) {
         res.recommendedBitrateKbps = 4000;
         res.recommendedJitterFrames = 2;
     } else if (res.wifiRssiPct >= 0) {
-        res.recommendedBitrateKbps = 3000;
+        res.recommendedBitrateKbps = 3500;
         res.recommendedJitterFrames = 3;
     } else {
         // Fallback when RSSI unavailable
-        res.recommendedBitrateKbps = 6000;
+        res.recommendedBitrateKbps = 5000;
         res.recommendedJitterFrames = 2;
     }
 

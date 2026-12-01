@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/logger.h"
 #include "core/types.h"
 
 #include <algorithm>
@@ -37,7 +38,7 @@ public:
     using FrameCallback = std::function<void(const uint8_t* annexB, size_t size, bool isKeyframe)>;
     using KeyframeRequestCallback = std::function<void()>;
 
-    static constexpr size_t kMaxFrameSlots = 6;
+    static constexpr size_t kMaxFrameSlots = 8;
     static constexpr size_t kMaxPacketsPerFrame = 256;
     static constexpr size_t kMaxRtpPayloadBytes = 1500;
 
@@ -54,10 +55,10 @@ public:
 
     void setLowLatencyMode(bool lowLatency, int maxBufferFrames) {
         lowLatency_ = lowLatency;
-        // Allow at least 4 overlapping in-flight frame slots so 802.11n Wi-Fi bursts
-        // (60-120 packets spanning 2-3 frames) NEVER prematurely kill an assembling frame!
+        // Allow at least 5 overlapping in-flight frame slots (~83 ms) so 2.4 GHz 802.11n
+        // Layer-2 A-MPDU retries NEVER prematurely kill an assembling frame!
         // Complete contiguous frames STILL flush immediately with 0 ms delay.
-        maxBufferFrames_ = std::clamp(maxBufferFrames, 3, static_cast<int>(kMaxFrameSlots - 1));
+        maxBufferFrames_ = std::clamp(maxBufferFrames + 3, 5, static_cast<int>(kMaxFrameSlots - 1));
     }
 
     void reset() {
@@ -76,6 +77,9 @@ public:
             s.inUse = false;
             s.count = 0;
         }
+        paddingSeqCount_ = 0;
+        paddingSeqHead_ = 0;
+        gapLogCount_ = 0;
         packetsReceived_.store(0, std::memory_order_relaxed);
         packetsLost_.store(0, std::memory_order_relaxed);
         bytesReceived_.store(0, std::memory_order_relaxed);
@@ -216,8 +220,14 @@ public:
         const size_t payloadLen = (payloadEnd > offset) ? (payloadEnd - offset) : 0;
         if (payloadLen > kMaxRtpPayloadBytes) return;
 
-        // Even empty RTP padding/BWE-probe packets (payloadLen == 0) MUST have their seq
-        // recorded in the frame slot so they don't create false sequence gaps!
+        // Track empty RTP padding/BWE-probe packet seqs globally so even if Xbox tags them
+        // with a different RTP timestamp, they NEVER create false sequence gaps inside video frames!
+        if (payloadLen == 0) {
+            recordPaddingSeq(seq);
+            if (!deferFlush) checkAndEmitReadyFrames(arrivalMs);
+            return;
+        }
+
         FrameSlot* slot = findOrAllocSlot(rtpTs, arrivalMs);
         if (!slot) return;
 
@@ -329,20 +339,48 @@ private:
         return n;
     }
 
+    void recordPaddingSeq(uint16_t seq) {
+        paddingSeqs_[paddingSeqHead_] = seq;
+        paddingSeqHead_ = (paddingSeqHead_ + 1) % paddingSeqs_.size();
+        if (paddingSeqCount_ < paddingSeqs_.size()) paddingSeqCount_++;
+    }
+
+    bool isKnownPaddingSeq(uint16_t seq) const {
+        for (size_t i = 0; i < paddingSeqCount_; ++i) {
+            if (paddingSeqs_[i] == seq) return true;
+        }
+        return false;
+    }
+
+    bool isSlotContiguous(const FrameSlot& slot) const {
+        if (slot.count == 0) return false;
+        const size_t expected = static_cast<size_t>(static_cast<uint16_t>(slot.maxSeq - slot.minSeq)) + 1;
+        if (slot.count == expected) return true;
+        if (expected > slot.count + 16) return false;
+        // Check if every missing seq in [minSeq..maxSeq] was an interleaved RTP padding/probe packet
+        for (uint16_t s = slot.minSeq; ; ++s) {
+            bool present = false;
+            for (size_t i = 0; i < slot.count; ++i) {
+                if (slot.packets[i].seq == s) { present = true; break; }
+            }
+            if (!present && !isKnownPaddingSeq(s)) return false;
+            if (s == slot.maxSeq) break;
+        }
+        return true;
+    }
+
     void checkAndEmitReadyFrames(double nowMs) {
-        // PS Vita's 2.4 GHz 802.11n Wi-Fi delivers packets in ~25-40 ms AMPDU bursts.
         // Complete contiguous frames flush IMMEDIATELY (0 ms delay!).
-        // Incomplete frames get 55 ms so the next Wi-Fi burst + NACK retransmit arrives
-        // cleanly instead of triggering false gapDrops and 42 KB IDR storms!
-        constexpr double kNackGapWaitMs = 55.0;
-        constexpr double kMaxFrameWaitMs = 75.0;
+        // Incomplete frames get 65 ms so 2.4 GHz 802.11n Layer-2 retries + NACK retransmits
+        // arrive cleanly without triggering false gapDrops and 42 KB IDR storms.
+        constexpr double kNackGapWaitMs = 65.0;
+        constexpr double kMaxFrameWaitMs = 85.0;
 
         while (true) {
             FrameSlot* oldest = findOldestSlot();
             if (!oldest) break;
 
-            const size_t expected = static_cast<size_t>(static_cast<uint16_t>(oldest->maxSeq - oldest->minSeq)) + 1;
-            const bool contiguous = (oldest->count == expected);
+            const bool contiguous = isSlotContiguous(*oldest);
             const bool exceedsBuffer = activeSlotCount() > maxBufferFrames_;
             const double ageMs = nowMs - oldest->firstArrivalMs;
 
@@ -373,7 +411,7 @@ private:
     }
 
     void maybeRequestKeyframe(double nowMs) {
-        constexpr double kMinIdrRetryMs = 220.0;
+        constexpr double kMinIdrRetryMs = 150.0;
         if (onKeyframeRequest_ && (lastKeyframeReqMs_ == 0.0 || (nowMs - lastKeyframeReqMs_) >= kMinIdrRetryMs)) {
             lastKeyframeReqMs_ = nowMs;
             onKeyframeRequest_();
@@ -406,13 +444,29 @@ private:
         bool havePrevSeq = false;
         uint16_t prevSeq = 0;
 
+        const double slotAgeMs = nowMs - slot.firstArrivalMs;
+        const bool slotMarker = slot.markerReceived;
+        const int activeBeforeFlush = activeSlotCount();
+        const uint16_t slotMinSeq = slot.minSeq;
+        const uint16_t slotMaxSeq = slot.maxSeq;
+
         for (size_t idx = 0; idx < count; ++idx) {
             const PacketSlot& ps = slot.packets[order[idx]];
             if (havePrevSeq && static_cast<uint16_t>(prevSeq + 1) != ps.seq) {
-                internalGap = true;
-                if (fuaActive) {
-                    fuaActive = false;
-                    fuaBuf_.clear();
+                // Only flag an internal gap if a missing seq was NOT an interleaved padding/probe packet
+                bool realMissing = false;
+                for (uint16_t s = static_cast<uint16_t>(prevSeq + 1); s != ps.seq; ++s) {
+                    if (!isKnownPaddingSeq(s)) {
+                        realMissing = true;
+                        break;
+                    }
+                }
+                if (realMissing) {
+                    internalGap = true;
+                    if (fuaActive) {
+                        fuaActive = false;
+                        fuaBuf_.clear();
+                    }
                 }
             }
             prevSeq = ps.seq;
@@ -505,6 +559,15 @@ private:
         if (!hasVclSlice && (hasSps || hasPps)) return;
 
         if (internalGap) {
+            if (gapLogCount_ < 12) {
+                gapLogCount_++;
+                LOG_INFO("VitaAsm", "gapDrop #" + std::to_string(gapLogCount_) +
+                                        " age=" + std::to_string(static_cast<int>(slotAgeMs)) + "ms" +
+                                        " m=" + std::to_string(slotMarker ? 1 : 0) +
+                                        " slots=" + std::to_string(activeBeforeFlush) +
+                                        " pkts=" + std::to_string(count) +
+                                        "/" + std::to_string(static_cast<uint16_t>(slotMaxSeq - slotMinSeq) + 1));
+            }
             framesDropped_.fetch_add(1, std::memory_order_relaxed);
             gapDrops_.fetch_add(1, std::memory_order_relaxed);
             awaitingKeyframe_ = true;
@@ -559,7 +622,11 @@ private:
     std::vector<uint8_t> cachedPps_;
 
     bool lowLatency_ = true;
-    int maxBufferFrames_ = 2;
+    int maxBufferFrames_ = 5;
+    std::array<uint16_t, 64> paddingSeqs_{};
+    size_t paddingSeqCount_ = 0;
+    size_t paddingSeqHead_ = 0;
+    int gapLogCount_ = 0;
     bool hasSeq_ = false;
     uint16_t lastSeq_ = 0;
     bool awaitingKeyframe_ = true;
