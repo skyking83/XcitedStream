@@ -162,7 +162,9 @@ void VitaAudio::audioLoop() {
         }
 
         if (port_ >= 0) {
-            sceAudioOutOutput(port_, out.data());
+            if (sceAudioOutOutput(port_, out.data()) < 0) {
+                sceKernelDelayThread(10000);
+            }
         } else {
             sceKernelDelayThread(10000);
         }

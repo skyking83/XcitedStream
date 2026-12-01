@@ -1290,15 +1290,17 @@ bool VitaWebRtcSession::startRemotePlay(XboxAuth* auth, const std::string& serve
     return true;
 }
 
-void VitaWebRtcSession::stop() {
+void VitaWebRtcSession::stop(bool skipRemoteStop) {
     stopRequested_.store(true);
     if (workerThread_.joinable()) {
         workerThread_.join();
     }
     if (!sessionHandle_.sessionId.empty()) {
-        VideoSettings vs{};
-        vs.resolution = ResolutionTier::Res720p;
-        gssv_.stopSession(sessionHandle_, vs);
+        if (!skipRemoteStop && isNetworkConnected()) {
+            VideoSettings vs{};
+            vs.resolution = ResolutionTier::Res720p;
+            gssv_.stopSession(sessionHandle_, vs);
+        }
         sessionHandle_ = {};
     }
     if (state_.load() != SessionState::Error) {
@@ -1833,6 +1835,12 @@ void VitaWebRtcSession::runSession(XboxAuth* auth, std::string serverId, AppConf
             // Timeout if ICE+DTLS fails to connect within 25 seconds
             if (!handshakeDone && (now - connectStartMs) > 25000.0) {
                 setState(SessionState::Error, "Timed out establishing ICE/DTLS stream with Xbox.");
+                break;
+            }
+            // Watchdog: if streaming and no UDP packets arrive for >8s (e.g. Wi-Fi drop / console sleep)
+            if (handshakeDone && lastAnyUdpRxMs > 0.0 && (now - lastAnyUdpRxMs) > 8000.0) {
+                LOG_WARN("VitaWebRTC", "UDP stream timed out (>8s without packets); disconnecting cleanly");
+                setState(SessionState::Disconnected, "Connection lost (no packets from Xbox)");
                 break;
             }
 

@@ -99,7 +99,25 @@ struct AppState {
     // Stream state
     bool inStreamView = false;
     std::string activeConsoleName;
+    ConsoleInfo activeConsole{};
 };
+
+std::atomic<bool> gPowerResumed{false};
+
+int vitaPowerCallback(int /*notifyId*/, int /*notifyCount*/, int powerInfo, void* /*common*/) {
+    if (powerInfo & (SCE_POWER_CB_APP_RESUME | SCE_POWER_CB_SYSTEM_RESUME |
+                     SCE_POWER_CB_APP_SUSPEND | SCE_POWER_CB_SYSTEM_SUSPEND)) {
+        gPowerResumed.store(true, std::memory_order_release);
+    }
+    return 0;
+}
+
+void boostVitaClocks() {
+    scePowerSetArmClockFrequency(444);
+    scePowerSetBusClockFrequency(222);
+    scePowerSetGpuClockFrequency(222);
+    scePowerSetGpuXbarClockFrequency(166);
+}
 
 void drawBorderedRect(float x, float y, float w, float h, unsigned int fill, unsigned int border, float t = 2.0f) {
     vita2d_draw_rectangle(x, y, w, h, fill);
@@ -178,10 +196,12 @@ void drawBottomBar(vita2d_pgf* font, const char* hints) {
 
 int main(int, char**) {
     // Boost PS Vita clocks to 444 MHz CPU / 222 MHz GPU for buttery-smooth 720p60 decoding & UI
-    scePowerSetArmClockFrequency(444);
-    scePowerSetBusClockFrequency(222);
-    scePowerSetGpuClockFrequency(222);
-    scePowerSetGpuXbarClockFrequency(166);
+    boostVitaClocks();
+
+    const SceUID powerCbId = sceKernelCreateCallback("XcitedPowerCb", 0, vitaPowerCallback, nullptr);
+    if (powerCbId >= 0) {
+        scePowerRegisterCallback(powerCbId);
+    }
 
     ensureDataDir();
     Logger::instance().init("ux0:data/XcitedStream/xcited_vita.log");
@@ -426,6 +446,7 @@ int main(int, char**) {
         audio.start();
 
         app.activeConsoleName = c.deviceName;
+        app.activeConsole = c;
         app.inStreamView = true;
         app.showOverlay = false;
         app.selectedOverlayIdx = 0;
@@ -433,8 +454,8 @@ int main(int, char**) {
         session.startRemotePlay(&auth, c.serverId, app.config);
     };
 
-    auto stopActiveStream = [&]() {
-        session.stop();
+    auto stopActiveStream = [&](bool skipRemoteStop = false) {
+        session.stop(skipRemoteStop);
         audio.stop();
         decoder.shutdown();
         app.inStreamView = false;
@@ -455,8 +476,29 @@ int main(int, char**) {
 
     // Main 60 FPS UI & Streaming Render Loop
     while (!quit.load()) {
+        sceKernelCheckCallback();
         input.poll(app.touchMode, app.config.input.leftStickDeadzone);
         const VitaButtonEdges& btn = input.pressed();
+
+        // Detect suspend/resume via ScePower callback OR >2.5s wall-clock jump!
+        const auto loopNowTp = std::chrono::steady_clock::now();
+        const double loopJumpMs = std::chrono::duration<double, std::milli>(loopNowTp - lastRenderTp).count();
+        if (gPowerResumed.exchange(false, std::memory_order_acq_rel) || loopJumpMs > 2500.0) {
+            LOG_INFO("VitaApp", "Resume from sleep detected (gap=" + std::to_string(static_cast<int>(loopJumpMs)) + "ms); recovering clocks & sockets");
+            boostVitaClocks();
+            if (app.inStreamView) {
+                stopActiveStream(true); // Instant non-blocking teardown (Wi-Fi sockets die across standby)
+                std::lock_guard<std::mutex> lock(app.dataMutex);
+                app.consolesStatus = "Resumed from sleep — press [X] to reconnect";
+            }
+            telemetry.restart();
+            lastRenderTp = std::chrono::steady_clock::now();
+            lastHudTick = lastRenderTp;
+            lastTelemTick = lastRenderTp;
+            lastHudFrames = 0;
+            lastTelemDecFrames = 0;
+            continue;
+        }
 
         // Update latest gamepad state for the 60 Hz WebRTC input loop
         {
@@ -485,8 +527,12 @@ int main(int, char**) {
             }
 
             if (st == SessionState::Error || st == SessionState::Disconnected) {
-                if (btn.circle || btn.cross) {
-                    stopActiveStream();
+                if (btn.cross && !app.activeConsole.serverId.empty()) {
+                    const ConsoleInfo reconnectTarget = app.activeConsole;
+                    stopActiveStream(true);
+                    startStreamToConsole(reconnectTarget);
+                } else if (btn.circle) {
+                    stopActiveStream(true);
                 }
             } else if (!app.showOverlay && decoder.framesDecoded() == 0 && btn.circle) {
                 // Allow backing out cleanly with [O] if still connecting / waiting for first video frame
@@ -706,21 +752,27 @@ int main(int, char**) {
             const bool drewVideo = decoder.drawLatestFrame(0.0f, 0.0f, kScreenW, kScreenH);
             const SessionState st = session.state();
 
-            if (!drewVideo) {
-                // Connecting / Error card
-                drawBorderedRect(180, 165, 600, 210, kColSurface,
+            if (!drewVideo || st == SessionState::Error || st == SessionState::Disconnected) {
+                if (drewVideo) {
+                    vita2d_draw_rectangle(0, 0, kScreenW, kScreenH, kColOverlayBg);
+                }
+                // Connecting / Disconnected / Error card (always visible even over a frozen last frame!)
+                drawBorderedRect(160, 165, 640, 210, kColSurface,
                                  (st == SessionState::Error) ? kColErr : kColEmeraldGlow, 2.0f);
-                vita2d_pgf_draw_textf(font, 210, 215, kColWhite, 1.15f,
-                                      "Connecting to %s", app.activeConsoleName.c_str());
+                const char* title = (st == SessionState::Error) ? "Stream Error"
+                                  : (st == SessionState::Disconnected) ? "Stream Disconnected"
+                                  : "Connecting to Xbox";
+                vita2d_pgf_draw_textf(font, 190, 215, kColWhite, 1.15f,
+                                      "%s — %s", title, app.activeConsoleName.c_str());
                 const std::string statusMsg = session.statusText();
-                vita2d_pgf_draw_text(font, 210, 260,
+                vita2d_pgf_draw_text(font, 190, 260,
                                      (st == SessionState::Error) ? kColErr : kColEmeraldGlow,
                                      0.92f, statusMsg.c_str());
                 if (st == SessionState::Error || st == SessionState::Disconnected) {
-                    vita2d_pgf_draw_text(font, 210, 325, kColTextMuted, 0.88f,
-                                         "Press [O] or [X] to return to Consoles");
+                    vita2d_pgf_draw_text(font, 190, 325, kColText, 0.88f,
+                                         "[X] Reconnect   |   [O] Return to Consoles");
                 } else {
-                    vita2d_pgf_draw_text(font, 210, 325, kColTextMuted, 0.85f,
+                    vita2d_pgf_draw_text(font, 190, 325, kColTextMuted, 0.85f,
                                          "[O] Cancel   |   SELECT + START: Menu   |   SELECT + L: Xbox Guide");
                 }
             }
@@ -967,6 +1019,10 @@ int main(int, char**) {
 
     stopActiveStream();
     telemetry.stop();
+    if (powerCbId >= 0) {
+        scePowerUnregisterCallback(powerCbId);
+        sceKernelDeleteCallback(powerCbId);
+    }
     joinThread(authThread);
     joinThread(consolesThread);
     joinThread(autoTuneThread);

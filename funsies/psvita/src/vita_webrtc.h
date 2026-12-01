@@ -34,7 +34,7 @@ public:
     void setGamepadProvider(GamepadProvider cb) { gamepadProvider_ = std::move(cb); }
 
     bool startRemotePlay(XboxAuth* auth, const std::string& serverId, const AppConfig& config);
-    void stop();
+    void stop(bool skipRemoteStop = false);
 
     void requestKeyframe(bool ifr = true);
     void sendGuideButtonPulse();

@@ -383,17 +383,13 @@ void cleanupTemporaryUpdaterBubbleIfNeeded() {
     SceIoStat st{};
     if (sceIoGetstat(kCleanupFlagPath, &st) < 0) return;
 
+    // Clean temp staging dirs only — DO NOT call scePromoterUtilityDeletePkg() on startup,
+    // because SceShell refreshes LiveArea on DeletePkg and minimizes XcitedStream back to the launcher!
+    // Keeping the tiny 150 KB XCITUPD01 helper also makes future OTA updates 2x faster.
     sceIoRemove(kCleanupFlagPath);
     removeRecursive(kUpdaterPkgDir);
-    sceKernelDelayThread(400 * 1000);
-
-    const int rc = runWithPromoterUtil([]() -> int {
-        return scePromoterUtilityDeletePkg(kUpdaterTitleId);
-    });
-    char msg[96];
-    std::snprintf(msg, sizeof(msg), "Cleaned up temporary %s bubble (rc=0x%08X)",
-                  kUpdaterTitleId, static_cast<unsigned int>(rc));
-    LOG_INFO("VitaUpdate", msg);
+    removeRecursive(kUpdatePkgDir);
+    LOG_INFO("VitaUpdate", "OTA update finalized cleanly (skipped LiveArea-bouncing DeletePkg)");
 }
 
 // Extracts an entire VPK (ZIP archive, stored or deflate) into destDir safely
@@ -606,9 +602,13 @@ void VitaSelfUpdater::runCheck() {
             }
         }
 
+        const std::string cacheBust = remoteSha.empty() ? "" : ("?cb=" + remoteSha);
+        if (!vpkUrl.empty() && !cacheBust.empty()) vpkUrl += cacheBust;
+        if (!shaUrl.empty() && !cacheBust.empty()) shaUrl += cacheBust;
+
         std::string expectedSha;
         if (!shaUrl.empty()) {
-            const auto shaResp = http.get(shaUrl, {}, 10000, true);
+            const auto shaResp = http.get(shaUrl, {{"Cache-Control", "no-cache"}}, 10000, true);
             if (shaResp.ok()) {
                 const size_t sp = shaResp.body.find(' ');
                 if (sp != std::string::npos && sp == 64) {
@@ -651,7 +651,7 @@ void VitaSelfUpdater::runInstall() {
 
     HttpClient http;
     const auto dl = http.downloadToFile(
-        url, kTempVpkPath, {},
+        url, kTempVpkPath, {{"Cache-Control", "no-cache"}},
         [this](uint64_t got, uint64_t total) -> bool {
             std::lock_guard<std::mutex> lock(mutex_);
             if (total > 0) {
@@ -707,21 +707,31 @@ void VitaSelfUpdater::runInstall() {
         std::lock_guard<std::mutex> lock(mutex_);
         status_.message = "Preparing Vita package installer (XCITUPD01)...";
     }
-    removeRecursive(kUpdaterPkgDir);
-    sceIoMkdir(kUpdaterPkgDir, 0777);
+    // Check if XCITUPD01 helper is already installed so future OTA updates skip re-promoting it!
+    int helperExists = 0;
+    const int existRc = runWithPromoterUtil([&]() -> int {
+        return scePromoterUtilityCheckExist(kUpdaterTitleId, &helperExists);
+    });
 
-    const bool stagedHelper =
-        copyFile("app0:updater/eboot.bin", (std::string(kUpdaterPkgDir) + "/eboot.bin").c_str()) &&
-        copyFile("app0:updater/param.sfo", (std::string(kUpdaterPkgDir) + "/sce_sys/param.sfo").c_str()) &&
-        makeHeadBin(kUpdaterPkgDir);
-    // Optional icon copy so the brief updater splash looks polished
-    copyFile("app0:sce_sys/icon0.png", (std::string(kUpdaterPkgDir) + "/sce_sys/icon0.png").c_str());
+    bool stagedHelper = (existRc == 0);
+    int promoteRc = (existRc == 0) ? 0 : -1;
+    if (existRc != 0) {
+        removeRecursive(kUpdaterPkgDir);
+        sceIoMkdir(kUpdaterPkgDir, 0777);
 
-    int promoteRc = -1;
-    if (stagedHelper) {
-        promoteRc = runWithPromoterUtil([]() -> int {
-            return scePromoterUtilityPromotePkgWithRif(kUpdaterPkgDir, 1);
-        });
+        stagedHelper =
+            copyFile("app0:updater/eboot.bin", (std::string(kUpdaterPkgDir) + "/eboot.bin").c_str()) &&
+            copyFile("app0:updater/param.sfo", (std::string(kUpdaterPkgDir) + "/sce_sys/param.sfo").c_str()) &&
+            makeHeadBin(kUpdaterPkgDir);
+        copyFile("app0:sce_sys/icon0.png", (std::string(kUpdaterPkgDir) + "/sce_sys/icon0.png").c_str());
+
+        if (stagedHelper) {
+            promoteRc = runWithPromoterUtil([]() -> int {
+                return scePromoterUtilityPromotePkgWithRif(kUpdaterPkgDir, 1);
+            });
+        }
+    } else {
+        LOG_INFO("VitaUpdate", "XCITUPD01 helper already installed; skipping re-promote");
     }
 
     if (!stagedHelper || promoteRc < 0) {

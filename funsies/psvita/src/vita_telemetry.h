@@ -69,6 +69,7 @@ public:
 
     bool start(uint16_t port = 9876);
     void stop();
+    bool restart() { stop(); return start(port_); }
 
     // Push a 1 Hz telemetry sample from the main loop (O(1), minimal lock time)
     void recordSample(const VitaTelemetrySample& sample);
