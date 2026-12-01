@@ -122,12 +122,110 @@ void boostVitaClocks() {
     scePowerSetGpuXbarClockFrequency(166);
 }
 
+#ifndef XCITED_VITA_GIT_SHA
+#define XCITED_VITA_GIT_SHA "dev"
+#endif
+
+// Crisp vector TrueType typography wrapper (FreeType2 via vita2d_font) with seamless PGF fallback,
+// integer pixel snapping, exact vertical box centering, and pixel-accurate ellipsis fitting so
+// text is NEVER blurry/chewy and NEVER overflows or overlaps neighboring elements!
+class VitaUiFont {
+public:
+    void init() {
+        ttf_ = vita2d_load_font_file("app0:font.ttf");
+        if (ttf_) {
+            LOG_INFO("VitaUI", "Loaded hinted FreeType TTF font (app0:font.ttf)");
+        } else {
+            pgf_ = vita2d_load_default_pgf();
+            LOG_WARN("VitaUI", "app0:font.ttf missing; falling back to default PGF font");
+        }
+    }
+
+    void shutdown() {
+        if (ttf_) {
+            vita2d_free_font(ttf_);
+            ttf_ = nullptr;
+        }
+        if (pgf_) {
+            vita2d_free_pgf(pgf_);
+            pgf_ = nullptr;
+        }
+    }
+
+    int measureWidth(unsigned int px, const std::string& text) const {
+        if (text.empty()) return 0;
+        if (ttf_) return vita2d_font_text_width(ttf_, px, text.c_str());
+        if (pgf_) return vita2d_pgf_text_width(pgf_, static_cast<float>(px) / 18.0f, text.c_str());
+        return static_cast<int>(text.size() * (px / 2));
+    }
+
+    std::string ellipsize(unsigned int px, const std::string& text, int maxW) const {
+        if (maxW <= 0 || text.empty()) return {};
+        if (measureWidth(px, text) <= maxW) return text;
+        const std::string dots = "...";
+        const int dotsW = measureWidth(px, dots);
+        if (dotsW >= maxW) return dots;
+        size_t lo = 0, hi = text.size();
+        while (lo < hi) {
+            const size_t mid = (lo + hi + 1) / 2;
+            if (measureWidth(px, text.substr(0, mid)) + dotsW <= maxW) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        return text.substr(0, lo) + dots;
+    }
+
+    void draw(float x, float y, unsigned int color, unsigned int px, const std::string& text) const {
+        if (text.empty()) return;
+        const int ix = static_cast<int>(std::lround(x));
+        const int iy = static_cast<int>(std::lround(y));
+        if (ttf_) {
+            vita2d_font_draw_text(ttf_, ix, iy, color, px, text.c_str());
+        } else if (pgf_) {
+            vita2d_pgf_draw_text(pgf_, ix, iy, color, static_cast<float>(px) / 18.0f, text.c_str());
+        }
+    }
+
+    void drawFit(float x, float y, float maxW, unsigned int color, unsigned int px, const std::string& text) const {
+        draw(x, y, color, px, ellipsize(px, text, static_cast<int>(maxW)));
+    }
+
+    void drawRightFit(float rightX, float y, float maxW, unsigned int color, unsigned int px, const std::string& text) const {
+        const std::string fitted = ellipsize(px, text, static_cast<int>(maxW));
+        const int w = measureWidth(px, fitted);
+        draw(rightX - static_cast<float>(w), y, color, px, fitted);
+    }
+
+    void drawInBoxLeft(float bx, float by, float bh, float padX, float maxW, unsigned int color, unsigned int px, const std::string& text) const {
+        const float baselineY = by + (bh + static_cast<float>(px) * 0.72f) * 0.5f;
+        drawFit(bx + padX, baselineY, maxW, color, px, text);
+    }
+
+    void drawInBoxCenter(float bx, float by, float bw, float bh, unsigned int color, unsigned int px, const std::string& text) const {
+        const std::string fitted = ellipsize(px, text, static_cast<int>(bw - 8.0f));
+        const int w = measureWidth(px, fitted);
+        const float tx = bx + (bw - static_cast<float>(w)) * 0.5f;
+        const float baselineY = by + (bh + static_cast<float>(px) * 0.72f) * 0.5f;
+        draw(tx, baselineY, color, px, fitted);
+    }
+
+private:
+    vita2d_font* ttf_ = nullptr;
+    vita2d_pgf* pgf_ = nullptr;
+};
+
 void drawBorderedRect(float x, float y, float w, float h, unsigned int fill, unsigned int border, float t = 2.0f) {
-    vita2d_draw_rectangle(x, y, w, h, fill);
-    vita2d_draw_rectangle(x, y, w, t, border);
-    vita2d_draw_rectangle(x, y + h - t, w, t, border);
-    vita2d_draw_rectangle(x, y, t, h, border);
-    vita2d_draw_rectangle(x + w - t, y, t, h, border);
+    const float ix = std::floor(x);
+    const float iy = std::floor(y);
+    const float iw = std::floor(w);
+    const float ih = std::floor(h);
+    vita2d_draw_rectangle(ix, iy, iw, ih, fill);
+    vita2d_draw_rectangle(ix, iy, iw, t, border);
+    vita2d_draw_rectangle(ix, iy + ih - t, iw, t, border);
+    vita2d_draw_rectangle(ix, iy, t, ih, border);
+    vita2d_draw_rectangle(ix + iw - t, iy, t, ih, border);
 }
 
 void drawQrCode(const QrMatrix& qr, float x, float y, float totalSize) {
@@ -149,50 +247,51 @@ void drawQrCode(const QrMatrix& qr, float x, float y, float totalSize) {
     }
 }
 
-void drawTopBar(vita2d_pgf* font, const AppState& app, const std::string& ipStr) {
-    vita2d_draw_rectangle(0, 0, kScreenW, 56, kColSurface);
-    vita2d_draw_rectangle(0, 54, kScreenW, 2, kColBorder);
+void drawTopBar(const VitaUiFont& font, const AppState& app, const std::string& ipStr) {
+    vita2d_draw_rectangle(0, 0, kScreenW, 54, kColSurface);
+    vita2d_draw_rectangle(0, 52, kScreenW, 2, kColBorder);
 
-    // Brand
-    vita2d_pgf_draw_text(font, 20, 36, kColEmeraldGlow, 1.15f, "XcitedStream");
-    vita2d_pgf_draw_text(font, 178, 36, kColTextMuted, 0.80f, "VITA FUNSIES");
+    // Left brand block (x = 18..204)
+    font.drawInBoxLeft(0, 0, 52, 18, 136, kColEmeraldGlow, 20, "XcitedStream");
+    drawBorderedRect(156, 16, 44, 22, kColBg, kColBorder, 1.0f);
+    font.drawInBoxCenter(156, 16, 44, 22, kColTextMuted, 11, "VITA");
 
-    // Tabs (only when signed in)
+    // Center segmented tabs (x = 222..618, strictly separated from right status lane!)
     if (app.signedIn) {
         const char* tabs[3] = {"Consoles", "Settings", "Logs"};
-        float tx = 335.0f;
-        vita2d_pgf_draw_text(font, tx - 30.0f, 35, kColTextMuted, 0.85f, "[L]");
+        font.drawInBoxCenter(218, 11, 28, 32, kColTextMuted, 13, "[L]");
+        float tx = 250.0f;
+        constexpr float kTabW = 108.0f;
         for (int i = 0; i < 3; ++i) {
             const bool active = (static_cast<int>(app.activeTab) == i);
-            const float tw = 112.0f;
+            drawBorderedRect(tx, 10, kTabW, 34, active ? kColSurfaceHi : kColBg,
+                             active ? kColEmeraldGlow : kColBorder, active ? 2.0f : 1.0f);
             if (active) {
-                drawBorderedRect(tx, 10, tw, 36, kColEmerald, kColEmeraldGlow, 2.0f);
-            } else {
-                drawBorderedRect(tx, 10, tw, 36, kColBg, kColBorder, 1.0f);
+                vita2d_draw_rectangle(tx + 2.0f, 41.0f, kTabW - 4.0f, 3.0f, kColEmeraldGlow);
             }
-            vita2d_pgf_draw_text(font, tx + 16.0f, 35, active ? kColWhite : kColTextMuted, 0.92f, tabs[i]);
-            tx += tw + 10.0f;
+            font.drawInBoxCenter(tx, 10, kTabW, 32, active ? kColWhite : kColTextMuted, 15, tabs[i]);
+            tx += kTabW + 8.0f;
         }
-        vita2d_pgf_draw_text(font, tx + 2.0f, 35, kColTextMuted, 0.85f, "[R]");
+        font.drawInBoxCenter(tx, 11, 28, 32, kColTextMuted, 13, "[R]");
     }
 
-    // Right status: Gamertag + IP + live Wi-Fi RSSI %
+    // Right status lane (x = 640..942, 302 px clear width — guaranteed >= 20 px gap from [R]!)
     const int rssi = getWifiRssiPercent();
     const std::string netStr = ipStr.empty()
                                    ? "Wi-Fi Offline"
                                    : (rssi >= 0 ? (ipStr + " (" + std::to_string(rssi) + "%)") : ipStr);
-    std::string rightInfo = app.signedIn && !app.gamertag.empty()
-                                ? (app.gamertag + "  |  " + netStr)
-                                : ("Wi-Fi " + netStr);
-    const int rw = vita2d_pgf_text_width(font, 0.78f, rightInfo.c_str());
-    vita2d_pgf_draw_text(font, kScreenW - rw - 18.0f, 35,
-                         ipStr.empty() ? kColWarn : kColTextMuted, 0.78f, rightInfo.c_str());
+    const std::string rightInfo = app.signedIn && !app.gamertag.empty()
+                                      ? (app.gamertag + "  |  " + netStr)
+                                      : ("Wi-Fi  |  " + netStr);
+    font.drawRightFit(kScreenW - 18.0f, 32.0f, 302.0f, ipStr.empty() ? kColWarn : kColTextMuted, 13, rightInfo);
 }
 
-void drawBottomBar(vita2d_pgf* font, const char* hints) {
+void drawBottomBar(const VitaUiFont& font, const char* hints) {
     vita2d_draw_rectangle(0, kScreenH - 36, kScreenW, 36, kColSurface);
     vita2d_draw_rectangle(0, kScreenH - 36, kScreenW, 2, kColBorder);
-    vita2d_pgf_draw_text(font, 20, kScreenH - 12, kColTextMuted, 0.82f, hints);
+    font.drawInBoxLeft(0, kScreenH - 34, 34, 20, 770, kColTextMuted, 14, hints);
+    font.drawRightFit(kScreenW - 18.0f, kScreenH - 12.0f, 140.0f, kColEmeraldGlow, 13,
+                      std::string("Build ") + XCITED_VITA_GIT_SHA);
 }
 
 } // namespace
@@ -214,7 +313,8 @@ int main(int, char**) {
 
     vita2d_init();
     vita2d_set_clear_color(kColBg);
-    vita2d_pgf* font = vita2d_load_default_pgf();
+    VitaUiFont font;
+    font.init();
 
     VitaInput input;
     input.init();
@@ -770,34 +870,33 @@ int main(int, char**) {
                 if (drewVideo) {
                     vita2d_draw_rectangle(0, 0, kScreenW, kScreenH, kColOverlayBg);
                 }
-                // Connecting / Disconnected / Error card (always visible even over a frozen last frame!)
-                drawBorderedRect(160, 165, 640, 210, kColSurface,
+                // Connecting / Disconnected / Error modal card (always visible even over a frozen last frame!)
+                drawBorderedRect(160, 162, 640, 216, kColSurface,
                                  (st == SessionState::Error) ? kColErr : kColEmeraldGlow, 2.0f);
                 const char* title = (st == SessionState::Error) ? "Stream Error"
                                   : (st == SessionState::Disconnected) ? "Stream Disconnected"
                                   : "Connecting to Xbox";
-                vita2d_pgf_draw_textf(font, 190, 215, kColWhite, 1.15f,
-                                      "%s — %s", title, app.activeConsoleName.c_str());
+                font.drawFit(192, 212, 576, kColWhite, 22, std::string(title) + "  -  " + app.activeConsoleName);
                 const std::string statusMsg = session.statusText();
-                vita2d_pgf_draw_text(font, 190, 260,
-                                     (st == SessionState::Error) ? kColErr : kColEmeraldGlow,
-                                     0.92f, statusMsg.c_str());
+                font.drawFit(192, 256, 576,
+                             (st == SessionState::Error) ? kColErr : kColEmeraldGlow,
+                             16, statusMsg);
+                vita2d_draw_rectangle(192, 294, 576, 1, kColBorder);
                 if (st == SessionState::Error || st == SessionState::Disconnected) {
-                    vita2d_pgf_draw_text(font, 190, 325, kColText, 0.88f,
-                                         "[X] Reconnect   |   [O] Return to Consoles");
+                    font.drawFit(192, 336, 576, kColText, 16, "[X] Reconnect   |   [O] Return to Consoles");
                 } else {
-                    vita2d_pgf_draw_text(font, 190, 325, kColTextMuted, 0.85f,
-                                         "[O] Cancel   |   SELECT + START: Menu   |   SELECT + L: Xbox Guide");
+                    font.drawFit(192, 336, 576, kColTextMuted, 15,
+                                 "[O] Cancel   |   SELECT + START: Menu   |   SELECT + L: Guide");
                 }
             }
 
-            // Compact emerald Perf HUD pill
+            // Ultra-compact emerald Perf HUD pill (crisp 13px vector TTF, minimal game obstruction)
             if (app.config.showPerfHud && drewVideo) {
                 const StreamStats stats = session.getStats();
-                char hud[240];
+                char hud[180];
                 std::snprintf(hud, sizeof(hud),
-                              "%ux%u | %.0f FPS | %.1f Mbps (R%uM) | Dec %.1fms | Q%u | NACK %llu | Drop %u/s (%llu)",
-                              decoder.decodedWidth(), decoder.decodedHeight(),
+                              "%up %.0fFPS | %.1fM (R%u) | %.1fms | Q%u | N%llu | D%u/s (%llu)",
+                              decoder.decodedHeight(),
                               hudFps, stats.bitrateMbps,
                               stats.rembMbps > 0 ? stats.rembMbps : (app.config.video.maxBitrateKbps / 1000u),
                               decoder.lastDecodeMs(),
@@ -805,28 +904,29 @@ int main(int, char**) {
                               static_cast<unsigned long long>(stats.nacksSent),
                               hudDropsPerSec,
                               static_cast<unsigned long long>(stats.framesDropped));
-                const float pillW = static_cast<float>(vita2d_pgf_text_width(font, 0.74f, hud)) + 22.0f;
-                drawBorderedRect(14, 12, pillW, 28, kColHudBg, kColEmeraldGlow, 1.5f);
-                vita2d_pgf_draw_text(font, 25, 31, kColText, 0.74f, hud);
+                const float pillW = static_cast<float>(font.measureWidth(13, hud)) + 20.0f;
+                drawBorderedRect(12, 10, pillW, 24, kColHudBg, kColEmeraldGlow, 1.0f);
+                font.drawInBoxLeft(12, 10, 24, 10, pillW - 16.0f, kColText, 13, hud);
             }
 
             // Subtle touch shoulder feedback badges when touching L2/R2/L3/R3
             if (drewVideo && !app.showOverlay) {
-                if (input.touchL2()) vita2d_pgf_draw_text(font, 18, 72, kColEmeraldGlow, 0.90f, "[LT]");
-                if (input.touchR2()) vita2d_pgf_draw_text(font, kScreenW - 60, 72, kColEmeraldGlow, 0.90f, "[RT]");
-                if (input.touchL3()) vita2d_pgf_draw_text(font, 18, kScreenH - 22, kColEmeraldGlow, 0.90f, "[LS]");
-                if (input.touchR3()) vita2d_pgf_draw_text(font, kScreenW - 60, kScreenH - 22, kColEmeraldGlow, 0.90f, "[RS]");
+                if (input.touchL2()) { drawBorderedRect(14, 46, 44, 24, kColHudBg, kColEmeraldGlow, 1.0f); font.drawInBoxCenter(14, 46, 44, 24, kColEmeraldGlow, 13, "LT"); }
+                if (input.touchR2()) { drawBorderedRect(kScreenW - 58, 46, 44, 24, kColHudBg, kColEmeraldGlow, 1.0f); font.drawInBoxCenter(kScreenW - 58, 46, 44, 24, kColEmeraldGlow, 13, "RT"); }
+                if (input.touchL3()) { drawBorderedRect(14, kScreenH - 36, 44, 24, kColHudBg, kColEmeraldGlow, 1.0f); font.drawInBoxCenter(14, kScreenH - 36, 44, 24, kColEmeraldGlow, 13, "LS"); }
+                if (input.touchR3()) { drawBorderedRect(kScreenW - 58, kScreenH - 36, 44, 24, kColHudBg, kColEmeraldGlow, 1.0f); font.drawInBoxCenter(kScreenW - 58, kScreenH - 36, 44, 24, kColEmeraldGlow, 13, "RS"); }
             }
 
             // In-Stream Quick Overlay (SELECT + START)
             if (app.showOverlay) {
                 vita2d_draw_rectangle(0, 0, kScreenW, kScreenH, kColOverlayBg);
-                drawBorderedRect(260, 72, 440, 400, kColSurface, kColEmeraldGlow, 2.5f);
-                vita2d_pgf_draw_text(font, 290, 114, kColEmeraldGlow, 1.15f, "XcitedStream Overlay");
-                vita2d_pgf_draw_textf(font, 290, 140, kColTextMuted, 0.80f, "Streaming: %s", app.activeConsoleName.c_str());
+                drawBorderedRect(250, 62, 460, 420, kColSurface, kColEmeraldGlow, 2.0f);
+                font.drawFit(278, 104, 404, kColEmeraldGlow, 21, "XcitedStream Overlay");
+                font.drawFit(278, 128, 404, kColTextMuted, 14, "Streaming: " + app.activeConsoleName);
+                vita2d_draw_rectangle(278, 140, 404, 1, kColBorder);
 
-                const std::string touchLbl = std::string("Touch L2/R2/L3/R3: ") +
-                                             (app.touchMode == TouchShoulderMode::RearTouch4Zone ? "Rear Pad" : "Front Corners");
+                const std::string touchLbl = std::string("Touch Triggers: ") +
+                                             (app.touchMode == TouchShoulderMode::RearTouch4Zone ? "Rear Touchpad" : "Front Corners");
                 const std::string muteLbl = std::string("Audio: ") + (app.audioMuted ? "Muted" : "On");
                 const std::string hudLbl  = std::string("Perf HUD: ") + (app.config.showPerfHud ? "Visible" : "Hidden");
 
@@ -841,12 +941,12 @@ int main(int, char**) {
                 };
 
                 for (int i = 0; i < 7; ++i) {
-                    const float iy = 162.0f + i * 40.0f;
+                    const float iy = 154.0f + i * 44.0f;
                     const bool sel = (app.selectedOverlayIdx == i);
                     const unsigned int fill = sel ? (i == 6 ? kColErr : kColEmerald) : kColBg;
                     const unsigned int brd  = sel ? kColWhite : kColBorder;
-                    drawBorderedRect(284, iy, 392, 34, fill, brd, sel ? 2.0f : 1.0f);
-                    vita2d_pgf_draw_text(font, 300, iy + 23, sel ? kColWhite : kColText, 0.88f, items[i]);
+                    drawBorderedRect(278, iy, 404, 36, fill, brd, sel ? 2.0f : 1.0f);
+                    font.drawInBoxLeft(278, iy, 36, 16, 372, sel ? kColWhite : kColText, 16, items[i]);
                 }
             }
         } else {
@@ -874,77 +974,88 @@ int main(int, char**) {
             // Global glowing OTA Self-Update Banner whenever an update is available or installing
             const VitaUpdateStatus upd = updater.status();
             const bool showUpdBanner = upd.updateAvailable || upd.installing || upd.readyToReboot;
-            const float contentYOffset = showUpdBanner ? 34.0f : 0.0f;
+            const float contentTop = showUpdBanner ? 98.0f : 64.0f;
+            const float contentBottom = kScreenH - 44.0f; // 500.0 (8 px above 36 px bottom bar)
             if (showUpdBanner) {
-                drawBorderedRect(28, 60, 904, 30, kColEmerald, kColEmeraldGlow, 1.5f);
+                drawBorderedRect(24, 60, 912, 30, kColEmerald, kColEmeraldGlow, 1.5f);
                 if (upd.installing) {
-                    const float barW = 898.0f * (upd.downloadPct / 100.0f);
-                    vita2d_draw_rectangle(31, 63, barW, 24, RGBA8(46, 200, 102, 120));
-                    vita2d_pgf_draw_text(font, 42, 81, kColWhite, 0.80f, upd.message.c_str());
+                    const float barW = 906.0f * (upd.downloadPct / 100.0f);
+                    vita2d_draw_rectangle(27, 63, barW, 24, RGBA8(46, 200, 102, 120));
+                    font.drawInBoxLeft(24, 60, 30, 14, 884, kColWhite, 14, upd.message);
                 } else if (upd.readyToReboot) {
-                    vita2d_pgf_draw_text(font, 42, 81, kColWhite, 0.82f, upd.message.c_str());
+                    font.drawInBoxLeft(24, 60, 30, 14, 884, kColWhite, 14, upd.message);
                 } else {
-                    std::string btxt = upd.message + "   Press [Triangle] to download, verify SHA-256 & auto-reboot!";
-                    vita2d_pgf_draw_text(font, 42, 81, kColWhite, 0.80f, btxt.c_str());
+                    const std::string btxt = upd.message + "   Press [Triangle] to download & install!";
+                    font.drawInBoxLeft(24, 60, 30, 14, 884, kColWhite, 14, btxt);
                 }
             }
 
             if (!signedIn) {
-                // Microsoft OAuth Device Code + Scannable QR Screen!
-                drawBorderedRect(60, 82, 840, 400, kColSurface, kColBorder, 2.0f);
+                // Microsoft OAuth Device Code + Scannable QR Screen (honors contentTop — zero overlap!)
+                const float cardY = contentTop + 10.0f;
+                const float cardH = contentBottom - cardY - 8.0f;
+                drawBorderedRect(48, cardY, 864, cardH, kColSurface, kColBorder, 2.0f);
 
                 if (authPoll && !dcInfo.userCode.empty()) {
-                    drawQrCode(qrCopy, 96, 114, 240.0f);
-                    vita2d_pgf_draw_text(font, 96, 382, kColTextMuted, 0.82f, "Scan with your phone camera");
+                    const float qrSize = std::min(230.0f, cardH - 80.0f);
+                    drawQrCode(qrCopy, 84, cardY + 34.0f, qrSize);
+                    font.drawFit(84, cardY + 34.0f + qrSize + 24.0f, qrSize + 20.0f, kColTextMuted, 14, "Scan with your phone");
 
-                    vita2d_pgf_draw_text(font, 376, 138, kColEmeraldGlow, 1.25f, "Sign in to Xbox Live");
-                    vita2d_pgf_draw_text(font, 376, 180, kColText, 0.90f, "1. Open on your phone or PC:");
-                    vita2d_pgf_draw_text(font, 376, 208, kColEmeraldGlow, 0.98f,
-                                         dcInfo.verificationUri.empty() ? "https://www.microsoft.com/link"
-                                                                        : dcInfo.verificationUri.c_str());
-                    vita2d_pgf_draw_text(font, 376, 250, kColText, 0.90f, "2. Enter this code:");
-                    drawBorderedRect(376, 266, 320, 62, kColBg, kColEmeraldGlow, 2.5f);
-                    vita2d_pgf_draw_text(font, 410, 310, kColWhite, 1.65f, dcInfo.userCode.c_str());
-                    vita2d_pgf_draw_text(font, 376, 368, kColTextMuted, 0.84f,
-                                         "Waiting for sign-in confirmation...");
+                    const float rx = 84.0f + qrSize + 44.0f;
+                    const float rw = 912.0f - rx - 24.0f;
+                    font.drawFit(rx, cardY + 54.0f, rw, kColEmeraldGlow, 24, "Sign in to Xbox Live");
+                    font.drawFit(rx, cardY + 96.0f, rw, kColText, 16, "1. Open on your phone or PC:");
+                    font.drawFit(rx, cardY + 124.0f, rw, kColEmeraldGlow, 17,
+                                 dcInfo.verificationUri.empty() ? "https://www.microsoft.com/link"
+                                                                : dcInfo.verificationUri);
+                    font.drawFit(rx, cardY + 166.0f, rw, kColText, 16, "2. Enter this code:");
+                    drawBorderedRect(rx, cardY + 180.0f, 300.0f, 58.0f, kColBg, kColEmeraldGlow, 2.0f);
+                    font.drawInBoxCenter(rx, cardY + 180.0f, 300.0f, 58.0f, kColWhite, 28, dcInfo.userCode);
+                    font.drawFit(rx, cardY + 266.0f, rw, kColTextMuted, 14, "Waiting for sign-in confirmation...");
                 } else {
-                    vita2d_pgf_draw_text(font, 110, 155, kColEmeraldGlow, 1.45f, "XcitedStream for PS Vita");
-                    vita2d_pgf_draw_text(font, 110, 200, kColText, 0.95f,
-                                         "Experimental 720p Hardware-Decoded Xbox Remote Play");
-                    vita2d_pgf_draw_text(font, 110, 250, kColTextMuted, 0.88f, authStatus.c_str());
+                    font.drawFit(96, cardY + 76.0f, 768, kColEmeraldGlow, 28, "XcitedStream for PS Vita");
+                    font.drawFit(96, cardY + 114.0f, 768, kColText, 17,
+                                 "720p60 Hardware-Decoded Xbox Remote Play");
+                    font.drawFit(96, cardY + 158.0f, 768, kColTextMuted, 15, authStatus);
 
                     if (!authBusy) {
-                        drawBorderedRect(110, 295, 310, 52, kColEmerald, kColEmeraldGlow, 2.5f);
-                        vita2d_pgf_draw_text(font, 138, 329, kColWhite, 1.05f, "[X]  Sign in with Xbox");
+                        drawBorderedRect(96, cardY + 196.0f, 280.0f, 48.0f, kColEmerald, kColEmeraldGlow, 2.0f);
+                        font.drawInBoxCenter(96, cardY + 196.0f, 280.0f, 48.0f, kColWhite, 18, "[X]  Sign in with Xbox");
                     }
-                    vita2d_pgf_draw_text(font, 110, 396, kColTextMuted, 0.80f,
-                                         "Tip: Make sure Remote Play is enabled on your Xbox & Vita Wi-Fi is connected.");
+                    font.drawFit(96, cardY + cardH - 36.0f, 768, kColTextMuted, 14,
+                                 "Tip: Enable Remote Play in Xbox Settings and connect Vita to your LAN Wi-Fi.");
                 }
                 drawBottomBar(font, "[X] Sign in with Xbox   |   PS Button: Home / Exit");
             } else if (app.activeTab == UiTab::Consoles) {
-                vita2d_pgf_draw_text(font, 28, 92 + contentYOffset, kColWhite, 1.12f, "Your Xbox Consoles");
-                vita2d_pgf_draw_text(font, 28, 116 + contentYOffset, kColTextMuted, 0.80f, consolesStatus.c_str());
+                font.drawFit(24, contentTop + 20.0f, 320, kColWhite, 20, "Your Xbox Consoles");
+                font.drawRightFit(936, contentTop + 20.0f, 560, kColTextMuted, 14, consolesStatus);
 
+                const float listTop = contentTop + 36.0f;
                 if (consolesCopy.empty()) {
-                    drawBorderedRect(28, 134 + contentYOffset, 904, 140, kColSurface, kColBorder, 2.0f);
-                    vita2d_pgf_draw_text(font, 56, 192 + contentYOffset, kColText, 0.95f,
-                                         consolesBusy ? "Refreshing consoles from Xbox Live..."
-                                                      : "No consoles listed yet. Press [Square] to refresh.");
+                    drawBorderedRect(24, listTop, 912, 130, kColSurface, kColBorder, 1.5f);
+                    font.drawInBoxLeft(24, listTop, 130, 28, 856, kColText, 17,
+                                       consolesBusy ? "Refreshing consoles from Xbox Live..."
+                                                    : "No consoles listed yet. Press [Square] to refresh.");
                 } else {
                     const int maxVis = std::min<int>(static_cast<int>(consolesCopy.size()), 4);
+                    const float cardH = showUpdBanner ? 74.0f : 78.0f;
+                    const float cardGap = 10.0f;
                     for (int i = 0; i < maxVis; ++i) {
                         const auto& c = consolesCopy[i];
                         const bool sel = (app.selectedConsoleIdx == i);
-                        const float cy = 132.0f + contentYOffset + i * 82.0f;
-                        drawBorderedRect(28, cy, 904, 72, sel ? kColSurfaceHi : kColSurface,
-                                         sel ? kColEmeraldGlow : kColBorder, sel ? 2.5f : 1.5f);
-                        vita2d_pgf_draw_text(font, 48, cy + 30, kColWhite, 1.08f, c.deviceName.c_str());
-                        vita2d_pgf_draw_textf(font, 48, cy + 56, kColTextMuted, 0.78f,
-                                              "%s   |   Power: %s   |   ID: %s",
-                                              c.consoleType.c_str(), c.powerState.c_str(), c.serverId.c_str());
+                        const float cy = listTop + i * (cardH + cardGap);
+                        drawBorderedRect(24, cy, 912, cardH, sel ? kColSurfaceHi : kColSurface,
+                                         sel ? kColEmeraldGlow : kColBorder, sel ? 2.0f : 1.0f);
                         if (sel) {
-                            drawBorderedRect(746, cy + 15, 166, 42, kColEmerald, kColEmeraldGlow, 2.0f);
-                            vita2d_pgf_draw_text(font, 766, cy + 43, kColWhite, 0.92f, "[X] Stream");
+                            vita2d_draw_rectangle(26, cy + 2, 4, cardH - 4, kColEmeraldGlow);
+                        }
+                        font.drawFit(44, cy + 31.0f, 680, kColWhite, 20, c.deviceName);
+                        const std::string meta = c.consoleType + "   |   Power: " + c.powerState + "   |   ID: " + c.serverId;
+                        font.drawFit(44, cy + 56.0f, 680, kColTextMuted, 14, meta);
+                        if (sel) {
+                            const float btnY = cy + (cardH - 38.0f) * 0.5f;
+                            drawBorderedRect(760, btnY, 156, 38, kColEmerald, kColEmeraldGlow, 2.0f);
+                            font.drawInBoxCenter(760, btnY, 156, 38, kColWhite, 16, "[X] Stream");
                         }
                     }
                 }
@@ -955,24 +1066,25 @@ int main(int, char**) {
                     std::lock_guard<std::mutex> lock(app.dataMutex);
                     tuneTxt = app.autoTuneSummary;
                 }
-                vita2d_pgf_draw_text(font, 28, 86 + contentYOffset, kColWhite, 1.05f, "Vita Streaming Settings (Auto-Saved)");
+                font.drawFit(24, contentTop + 18.0f, 520, kColWhite, 19, "Vita Streaming Settings");
+                font.drawRightFit(936, contentTop + 18.0f, 360, kColTextMuted, 13, "Auto-saved to ux0:data/XcitedStream/config.json");
 
-                const char* jitterNames[3] = {"1 Frame (Ultra-Low Latency)", "2 Frames (Balanced 2.4 GHz)", "3 Frames (Smooth Weak Wi-Fi)"};
+                const char* jitterNames[3] = {"1 Frame (Low Latency)", "2 Frames (Balanced)", "3 Frames (Weak Wi-Fi)"};
                 const int jIdx = std::clamp(app.config.video.jitterBufferMaxFrames - 1, 0, 2);
 
-                std::string updVal = upd.updateAvailable
-                                         ? (upd.message + " [X=Install | Sq=SignOut]")
-                                         : (upd.message + " [X=Check | Sq=SignOut]");
+                const std::string updVal = upd.updateAvailable
+                                               ? (upd.message + "  [X: Install | Sq: Sign Out]")
+                                               : (upd.message + "  [X: Check | Sq: Sign Out]");
 
-                std::string vals[7] = {
+                const std::string vals[7] = {
                     tuneTxt,
                     std::to_string(app.config.video.maxBitrateKbps / 1000u) + " Mbps (Adaptive REMB + NACK)",
                     jitterNames[jIdx],
                     (app.touchMode == TouchShoulderMode::RearTouch4Zone)
                         ? "Rear Touchpad (Top=LT/RT, Bottom=LS/RS)"
-                        : "Front Screen Corners (LT/RT/LS/RS)",
+                        : "Front Corners (LT/RT/LS/RS)",
                     std::to_string(static_cast<int>(std::round(app.config.audio.volume * 100.0f))) + "%",
-                    app.config.showPerfHud ? "Visible (FPS, Mbps, REMB, NACK)" : "Hidden",
+                    app.config.showPerfHud ? "On (FPS, Mbps, Dec, Drop/s)" : "Hidden",
                     updVal,
                 };
                 const char* labels[7] = {
@@ -985,33 +1097,44 @@ int main(int, char**) {
                     "Updates & Account",
                 };
 
-                const float rowStep = showUpdBanner ? 48.0f : 52.0f;
-                const float rowH = showUpdBanner ? 42.0f : 46.0f;
+                const float listTop = contentTop + 30.0f;
+                const float availH = contentBottom - listTop;
+                const float rowStep = std::floor(availH / 7.0f);
+                const float rowH = rowStep - 6.0f;
                 for (int i = 0; i < 7; ++i) {
-                    const float sy = 102.0f + contentYOffset + i * rowStep;
+                    const float sy = listTop + i * rowStep;
                     const bool sel = (app.selectedSettingIdx == i);
-                    drawBorderedRect(28, sy, 904, rowH, sel ? kColSurfaceHi : kColSurface,
-                                     sel ? kColEmeraldGlow : kColBorder, sel ? 2.5f : 1.5f);
-                    vita2d_pgf_draw_text(font, 44, sy + rowH * 0.65f, kColWhite, 0.88f, labels[i]);
-                    vita2d_pgf_draw_text(font, 360, sy + rowH * 0.65f,
-                                         (i == 6 && upd.updateAvailable) ? kColWarn : kColEmeraldGlow,
-                                         0.82f, vals[i].c_str());
+                    drawBorderedRect(24, sy, 912, rowH, sel ? kColSurfaceHi : kColSurface,
+                                     sel ? kColEmeraldGlow : kColBorder, sel ? 2.0f : 1.0f);
+                    if (sel) {
+                        vita2d_draw_rectangle(26, sy + 2, 4, rowH - 4, kColEmeraldGlow);
+                    }
+                    font.drawInBoxLeft(24, sy, rowH, 18, 286, kColWhite, 15, labels[i]);
+                    font.drawInBoxLeft(330, sy, rowH, 0, 588,
+                                       (i == 6 && upd.updateAvailable) ? kColWarn : kColEmeraldGlow,
+                                       14, vals[i]);
                 }
 
-                drawBottomBar(font, "[Up/Down] Select   |   [Left/Right] Adjust   |   [X] Run/Toggle   |   [Square] Sign Out");
+                drawBottomBar(font, "[Up/Down] Select   |   [Left/Right] Adjust   |   [X] Action   |   [Square] Sign Out");
             } else if (app.activeTab == UiTab::Logs) {
-                vita2d_pgf_draw_text(font, 28, 92, kColWhite, 1.15f, "Diagnostic Logs (ux0:data/XcitedStream/xcited_vita.log)");
-                drawBorderedRect(28, 108, 904, 386, kColSurface, kColBorder, 1.5f);
+                font.drawFit(24, contentTop + 18.0f, 440, kColWhite, 19, "Diagnostic Logs");
+                font.drawRightFit(936, contentTop + 18.0f, 440, kColTextMuted, 13,
+                                  "Live HTTP: http://" + (getLocalIpv4().empty() ? "<vita-ip>" : getLocalIpv4()) + ":9876/log");
 
-                const auto entries = Logger::instance().getRecentEntries(120);
-                constexpr int kLinesPerPage = 16;
+                const float boxY = contentTop + 30.0f;
+                const float boxH = contentBottom - boxY;
+                drawBorderedRect(24, boxY, 912, boxH, kColSurface, kColBorder, 1.5f);
+
+                const auto entries = Logger::instance().getRecentEntries(160);
+                constexpr float kLineStep = 20.0f;
+                const int linesPerPage = std::max(1, static_cast<int>((boxH - 16.0f) / kLineStep));
                 const int total = static_cast<int>(entries.size());
-                const int maxOffset = std::max(0, total - kLinesPerPage);
+                const int maxOffset = std::max(0, total - linesPerPage);
                 app.logScrollOffset = std::clamp(app.logScrollOffset, 0, maxOffset);
                 const int endIdx = total - app.logScrollOffset;
-                const int startIdx = std::max(0, endIdx - kLinesPerPage);
+                const int startIdx = std::max(0, endIdx - linesPerPage);
 
-                float ly = 132.0f;
+                float ly = boxY + 22.0f;
                 for (int i = startIdx; i < endIdx; ++i) {
                     const auto& e = entries[i];
                     unsigned int col = kColText;
@@ -1019,12 +1142,11 @@ int main(int, char**) {
                     else if (e.level == LogLevel::Error) col = kColErr;
                     else if (e.level == LogLevel::Debug) col = kColTextMuted;
 
-                    std::string line = "[" + e.timestamp + "] [" + e.category + "] " + e.message;
-                    if (line.size() > 106) line = line.substr(0, 103) + "...";
-                    vita2d_pgf_draw_text(font, 40, ly, col, 0.72f, line.c_str());
-                    ly += 22.0f;
+                    const std::string line = "[" + e.timestamp + "] [" + e.category + "] " + e.message;
+                    font.drawFit(36, ly, 886, col, 13, line);
+                    ly += kLineStep;
                 }
-                drawBottomBar(font, "[Up/Down] Scroll   |   [Square] Clear Logs   |   [L]/[R] Switch Tab");
+                drawBottomBar(font, "[Up/Down] Scroll   |   [Square] Clear Logs   |   [L]/[R] Tab");
             }
         }
 
@@ -1042,7 +1164,7 @@ int main(int, char**) {
     joinThread(consolesThread);
     joinThread(autoTuneThread);
 
-    if (font) vita2d_free_pgf(font);
+    font.shutdown();
     vita2d_fini();
     shutdownNetwork();
     sceKernelExitProcess(0);

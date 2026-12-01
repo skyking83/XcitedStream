@@ -157,6 +157,13 @@ elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cacert.pem")
   list(APPEND VPK_FILES FILE "${CMAKE_CURRENT_SOURCE_DIR}/cacert.pem" cacert.pem)
 endif()
 
+# Bundle hinted Roboto Medium TTF for razor-sharp FreeType vector UI typography
+if(EXISTS "${CMAKE_CURRENT_BINARY_DIR}/font.ttf")
+  list(APPEND VPK_FILES FILE "${CMAKE_CURRENT_BINARY_DIR}/font.ttf" font.ttf)
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/font.ttf")
+  list(APPEND VPK_FILES FILE "${CMAKE_CURRENT_SOURCE_DIR}/font.ttf" font.ttf)
+endif()
+
 vita_create_vpk(XcitedStream-vita.vpk ${VITA_TITLEID} eboot.bin
   VERSION ${VITA_VERSION}
   NAME ${VITA_APP_NAME}

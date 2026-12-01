@@ -38,12 +38,13 @@ jobs:
           echo "VITASDK=$VITASDK"
           ls -lh "$VITASDK/arm-vita-eabi/lib"/libcurl.a "$VITASDK/arm-vita-eabi/lib"/libzstd.a "$VITASDK/arm-vita-eabi/lib"/libssl.a "$VITASDK/arm-vita-eabi/lib"/libcrypto.a "$VITASDK/arm-vita-eabi/lib"/libopus.a "$VITASDK/arm-vita-eabi/lib"/libvita2d.a
 
-      - name: Bundle Mozilla CA certificates for zero-plugin HTTPS
+      - name: Bundle Mozilla CA certs & crisp Roboto TTF font
         run: |
           set -eu
           mkdir -p funsies/psvita/build
           curl -fsSL https://curl.se/ca/cacert.pem -o funsies/psvita/build/cacert.pem
-          ls -lh funsies/psvita/build/cacert.pem
+          curl -fsSL https://raw.githubusercontent.com/googlefonts/roboto-2/main/src/hinted/Roboto-Medium.ttf -o funsies/psvita/build/font.ttf
+          ls -lh funsies/psvita/build/cacert.pem funsies/psvita/build/font.ttf
 
       - name: Configure & Build XcitedStream-vita.vpk
         run: |
