@@ -630,7 +630,7 @@ int main(int, char**) {
         const double hudElapsed = std::chrono::duration<double>(nowTp - lastHudTick).count();
         if (hudElapsed >= 0.5) {
             const uint64_t f = decoder.framesDecoded();
-            hudFps = static_cast<double>(f - lastHudFrames) / hudElapsed;
+            hudFps = (f >= lastHudFrames) ? (static_cast<double>(f - lastHudFrames) / hudElapsed) : 0.0;
             lastHudFrames = f;
             lastHudTick = nowTp;
         }
@@ -638,6 +638,7 @@ int main(int, char**) {
         const double telemElapsed = std::chrono::duration<double>(nowTp - lastTelemTick).count();
         if (telemElapsed >= 1.0) {
             const uint64_t curDec = decoder.framesDecoded();
+            const uint64_t deltaDec = (curDec >= lastTelemDecFrames) ? (curDec - lastTelemDecFrames) : 0;
             const VitaWebRtcSession::LiveDiagnostics diag = session.getDiagnostics(true);
 
             VitaTelemetrySample sample{};
@@ -649,7 +650,7 @@ int main(int, char**) {
 
             sample.width = decoder.decodedWidth();
             sample.height = decoder.decodedHeight();
-            sample.decodeFps = static_cast<double>(curDec - lastTelemDecFrames) / telemElapsed;
+            sample.decodeFps = static_cast<double>(deltaDec) / telemElapsed;
             sample.renderFps = static_cast<double>(renderFramesWindow) / telemElapsed;
             sample.renderMaxGapMs = renderMaxGapMs;
             sample.decLastMs = decoder.lastDecodeMs();

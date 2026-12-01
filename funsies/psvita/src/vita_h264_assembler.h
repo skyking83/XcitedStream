@@ -73,6 +73,8 @@ public:
         lastRtpTs_ = 0;
         hasEmittedTs_ = false;
         lastEmittedRtpTs_ = 0;
+        hasEmittedMaxSeq_ = false;
+        lastEmittedMaxSeq_ = 0;
         jitterSamples_ = 0.0;
 
         for (auto& s : *slots_) {
@@ -196,6 +198,7 @@ public:
                     if (delta > 1000) {
                         for (auto& s : *slots_) { s.inUse = false; s.count = 0; }
                         hasEmittedTs_ = false;
+                        hasEmittedMaxSeq_ = false;
                         awaitingKeyframe_ = true;
                         awaitingKfAtomic_.store(true, std::memory_order_relaxed);
                     } else {
@@ -369,10 +372,38 @@ private:
 
     bool isSlotContiguous(const FrameSlot& slot) const {
         if (slot.count == 0) return false;
+
+        // 1. Check the leading packet (seq == minSeq): if it's an FU-A fragment (nalType 28)
+        //    WITHOUT the Start bit (0x80), the true first packet of the frame hasn't arrived yet!
+        for (size_t i = 0; i < slot.count; ++i) {
+            if (slot.packets[i].seq == slot.minSeq) {
+                if (slot.packets[i].len >= 2 && (slot.packets[i].data[0] & 0x1Fu) == 28u) {
+                    if ((slot.packets[i].data[1] & 0x80u) == 0u) {
+                        return false; // Wait for leading FU-A Start packet!
+                    }
+                }
+                break;
+            }
+        }
+
+        // 2. Check continuity from the previous emitted frame's maxSeq so we don't flush at
+        //    age=0ms when leading packets of this frame (seq < minSeq) are still in flight!
+        if (hasEmittedMaxSeq_) {
+            const uint16_t expectedStart = static_cast<uint16_t>(lastEmittedMaxSeq_ + 1);
+            const int16_t leadGap = static_cast<int16_t>(slot.minSeq - expectedStart);
+            if (leadGap > 0 && leadGap <= 16) {
+                for (uint16_t s = expectedStart; s != slot.minSeq; ++s) {
+                    if (!isKnownPaddingSeq(s)) {
+                        return false; // Wait for leading packet(s) before minSeq!
+                    }
+                }
+            }
+        }
+
+        // 3. Check internal contiguity across [minSeq..maxSeq] (allowing interleaved padding seqs)
         const size_t expected = static_cast<size_t>(static_cast<uint16_t>(slot.maxSeq - slot.minSeq)) + 1;
         if (slot.count == expected) return true;
         if (expected > slot.count + 16) return false;
-        // Check if every missing seq in [minSeq..maxSeq] was an interleaved RTP padding/probe packet
         for (uint16_t s = slot.minSeq; ; ++s) {
             bool present = false;
             for (size_t i = 0; i < slot.count; ++i) {
@@ -469,10 +500,12 @@ private:
                                          ? (slot.packets[order[0]].data[0] & 0x1Fu)
                                          : 0u;
 
-        // Advance high-water emitted timestamp so late duplicates of this frame can NEVER create zombie slots
+        // Advance high-water emitted timestamp & maxSeq so late duplicates can NEVER create zombie slots
         if (!hasEmittedTs_ || tsBefore(lastEmittedRtpTs_, slotRtpTs)) {
             lastEmittedRtpTs_ = slotRtpTs;
             hasEmittedTs_ = true;
+            lastEmittedMaxSeq_ = slotMaxSeq;
+            hasEmittedMaxSeq_ = true;
         }
 
         for (size_t idx = 0; idx < count; ++idx) {
@@ -671,6 +704,8 @@ private:
     uint32_t lastRtpTs_ = 0;
     bool hasEmittedTs_ = false;
     uint32_t lastEmittedRtpTs_ = 0;
+    bool hasEmittedMaxSeq_ = false;
+    uint16_t lastEmittedMaxSeq_ = 0;
     double jitterSamples_ = 0.0;
 
     std::atomic<uint64_t> packetsReceived_{0};
