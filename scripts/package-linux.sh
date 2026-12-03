@@ -93,8 +93,8 @@ is_excluded_lib() {
         # GPU / OpenGL / EGL / Vulkan / VA-API / DRM / GBM (always use host Mesa/GPU drivers; bundle libvdpau stub for minimal distros)
         libGL.so*|libGLX*.so*|libGLdispatch.so*|libOpenGL.so*|libEGL*.so*|libGLES*.so*|libvulkan.so*) return 0 ;;
         libva.so*|libva-*.so*|libdrm.so*|libdrm_*.so*|libgbm.so*) return 0 ;;
-        # Display servers (X11 / Wayland / XCB / XKB)
-        libX11*.so*|libXext.so*|libXcursor.so*|libXi.so*|libXfixes.so*|libXrandr.so*|libXss.so*|libXxf86vm.so*|libXrender.so*|libXinerama.so*|libXau.so*|libXdmcp.so*|libXdamage.so*|libXcomposite.so*|libXtst.so*) return 0 ;;
+        # Display servers (X11 / Wayland / XCB / XKB; bundle libXss so Steam Frame / minimal Wayland distros without libxss work)
+        libX11*.so*|libXext.so*|libXcursor.so*|libXi.so*|libXfixes.so*|libXrandr.so*|libXxf86vm.so*|libXrender.so*|libXinerama.so*|libXau.so*|libXdmcp.so*|libXdamage.so*|libXcomposite.so*|libXtst.so*) return 0 ;;
         libxcb*.so*|libxkbcommon*.so*|libwayland-*.so*) return 0 ;;
         # Host Audio / IPC / System services
         libasound.so*|libpulse*.so*|libpipewire*.so*|libjack*.so*|libdbus-*.so*|libudev.so*|libsystemd.so*|libcap.so*|libgcrypt.so*|libgpg-error.so*|liblz4.so*|libzstd.so*|liblzma.so*) return 0 ;;

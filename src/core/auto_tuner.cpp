@@ -238,7 +238,9 @@ ClientProbeResult AutoTuner::probeClient(const AutoTuneInputs& inputs) {
 
     if (hwIdBlob.find("steam frame") != std::string::npos ||
         hwIdBlob.find("deckard") != std::string::npos ||
-        hwIdBlob.find("valve,frame") != std::string::npos) {
+        hwIdBlob.find("valve,frame") != std::string::npos ||
+        hwIdBlob.find("qcom,sm8650-dv1") != std::string::npos ||
+        (hwIdBlob.find("sm8650") != std::string::npos && hwIdBlob.find("4slam") != std::string::npos)) {
         client.isSteamFrame = true;
     } else if (productLower.find("galileo") != std::string::npos) {
         client.isSteamDeck = true;

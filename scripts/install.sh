@@ -167,7 +167,7 @@ DT_COMPAT="$(tr '\0' ' ' </proc/device-tree/compatible 2>/dev/null | tr '[:upper
 HW_BLOB="${DMI_PROD} ${DT_MODEL} ${DT_COMPAT}"
 
 IS_STEAM_FRAME_HW=0
-if [[ "$HW_BLOB" == *"steam frame"* || "$HW_BLOB" == *deckard* || "$HW_BLOB" == *"valve,frame"* ]]; then
+if [[ "$HW_BLOB" == *"steam frame"* || "$HW_BLOB" == *deckard* || "$HW_BLOB" == *"valve,frame"* || "$HW_BLOB" == *"qcom,sm8650-dv1"* || ( "$HW_BLOB" == *sm8650* && "$HW_BLOB" == *4slam* ) ]]; then
     IS_STEAM_FRAME_HW=1
 elif [[ "$LINUX_ARCH" == "aarch64" && "$DISTRO_ID" == "steamos" ]]; then
     IS_STEAM_FRAME_HW=1
