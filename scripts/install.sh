@@ -135,17 +135,21 @@ if [[ "$OS" == "Darwin" ]]; then
 fi
 
 # ==============================================================================
-# Linux (Steam Deck, Bazzite, Fedora, Ubuntu, Arch, openSUSE, etc.)
+# Linux (Steam Deck, Steam Frame, Bazzite, Fedora, Ubuntu, Arch, openSUSE, etc.)
 # ==============================================================================
 if [[ "$OS" != "Linux" ]]; then
     err "Unsupported OS: $OS (for Windows, run install.ps1 in PowerShell)."
     exit 1
 fi
 
-if [[ "$ARCH" != "x86_64" && "$ARCH" != "amd64" ]]; then
-    err "Unsupported Linux architecture: $ARCH (XcitedStream Linux releases currently target x86_64)."
-    exit 1
-fi
+case "$ARCH" in
+    x86_64|amd64)  LINUX_ARCH="x86_64" ;;
+    aarch64|arm64) LINUX_ARCH="aarch64" ;;
+    *)
+        err "Unsupported Linux architecture: $ARCH (XcitedStream Linux releases target x86_64 and aarch64)."
+        exit 1
+        ;;
+esac
 
 DISTRO_ID=""
 DISTRO_LIKE=""
@@ -158,6 +162,16 @@ if [[ -r /etc/os-release ]]; then
     DISTRO_VARIANT="${VARIANT_ID:-}"
 fi
 DMI_PROD="$(cat /sys/class/dmi/id/product_name 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
+DT_MODEL="$(tr '\0' ' ' </proc/device-tree/model 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
+DT_COMPAT="$(tr '\0' ' ' </proc/device-tree/compatible 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
+HW_BLOB="${DMI_PROD} ${DT_MODEL} ${DT_COMPAT}"
+
+IS_STEAM_FRAME_HW=0
+if [[ "$HW_BLOB" == *"steam frame"* || "$HW_BLOB" == *deckard* || "$HW_BLOB" == *"valve,frame"* ]]; then
+    IS_STEAM_FRAME_HW=1
+elif [[ "$LINUX_ARCH" == "aarch64" && "$DISTRO_ID" == "steamos" ]]; then
+    IS_STEAM_FRAME_HW=1
+fi
 
 IS_STEAM_DECK_HW=0
 if [[ "$DMI_PROD" == *jupiter* || "$DMI_PROD" == *galileo* || "$DMI_PROD" == *"rog ally"* || "$DMI_PROD" == *"legion go"* || "$DMI_PROD" == *ayaneo* ]]; then
@@ -165,7 +179,7 @@ if [[ "$DMI_PROD" == *jupiter* || "$DMI_PROD" == *galileo* || "$DMI_PROD" == *"r
 fi
 
 IS_GAME_MODE_DISTRO=0
-if [[ "$DISTRO_ID" == "steamos" || "$DISTRO_ID" == "chimeraos" || -n "${GAMESCOPE_WAYLAND_DISPLAY:-}" || -n "${SteamGamepadUI:-}" ]]; then
+if [[ "$DISTRO_ID" == "steamos" || "$DISTRO_ID" == "chimeraos" || "$IS_STEAM_FRAME_HW" -eq 1 || -n "${GAMESCOPE_WAYLAND_DISPLAY:-}" || -n "${SteamGamepadUI:-}" ]]; then
     IS_GAME_MODE_DISTRO=1
 elif [[ "$DISTRO_ID" == "bazzite" && ( "$DISTRO_VARIANT" == *deck* || "$IS_STEAM_DECK_HW" -eq 1 || -x /usr/bin/gamescope-session ) ]]; then
     IS_GAME_MODE_DISTRO=1
@@ -188,7 +202,11 @@ if [[ -z "$METHOD" ]]; then
     fi
 fi
 
-info "Detected Linux x86_64 (distro=${DISTRO_ID:-unknown}${DISTRO_VARIANT:+/$DISTRO_VARIANT}, method=${METHOD})"
+HW_NOTE=""
+if [[ "$IS_STEAM_FRAME_HW" -eq 1 ]]; then
+    HW_NOTE=", device=Steam Frame"
+fi
+info "Detected Linux ${LINUX_ARCH} (distro=${DISTRO_ID:-unknown}${DISTRO_VARIANT:+/$DISTRO_VARIANT}${HW_NOTE}, method=${METHOD})"
 
 case "$METHOD" in
     steam)
@@ -211,7 +229,7 @@ case "$METHOD" in
         fi
         TMP_DIR="$(mktemp -d -t xcitedstream-fp.XXXXXX)"
         trap 'rm -rf "$TMP_DIR"' EXIT
-        ASSET="XcitedStream-linux-x86_64.flatpak"
+        ASSET="XcitedStream-linux-${LINUX_ARCH}.flatpak"
         info "Ensuring Flathub runtime remote is configured..."
         flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo >/dev/null 2>&1 || true
         info "Downloading $ASSET..."
@@ -227,7 +245,7 @@ case "$METHOD" in
 
     appimage)
         INSTALL_DIR="$HOME/Applications"
-        APPIMAGE_PATH="$INSTALL_DIR/XcitedStream-linux-x86_64.AppImage"
+        APPIMAGE_PATH="$INSTALL_DIR/XcitedStream-linux-${LINUX_ARCH}.AppImage"
         ICON_PATH="$HOME/.local/share/icons/hicolor/256x256/apps/xcitedstream.png"
         DESKTOP_PATH="$HOME/.local/share/applications/XcitedStream.desktop"
 
@@ -239,7 +257,7 @@ case "$METHOD" in
         fi
 
         mkdir -p "$INSTALL_DIR" "$(dirname "$ICON_PATH")" "$(dirname "$DESKTOP_PATH")"
-        ASSET="XcitedStream-linux-x86_64.AppImage"
+        ASSET="XcitedStream-linux-${LINUX_ARCH}.AppImage"
         info "Downloading $ASSET to $APPIMAGE_PATH..."
         curl -fSL --retry 3 --retry-delay 2 --progress-bar "${RELEASE_BASE}/${ASSET}" -o "${APPIMAGE_PATH}.tmp"
         chmod +x "${APPIMAGE_PATH}.tmp"
@@ -274,7 +292,7 @@ EOF
         fi
         TMP_DIR="$(mktemp -d -t xcitedstream-deb.XXXXXX)"
         trap 'rm -rf "$TMP_DIR"' EXIT
-        ASSET="XcitedStream-linux-x86_64.deb"
+        ASSET="XcitedStream-linux-${LINUX_ARCH}.deb"
         info "Downloading $ASSET..."
         curl -fSL --retry 3 --retry-delay 2 --progress-bar "${RELEASE_BASE}/${ASSET}" -o "$TMP_DIR/$ASSET"
         info "Installing .deb package (requires sudo)..."
@@ -294,7 +312,7 @@ EOF
         fi
         TMP_DIR="$(mktemp -d -t xcitedstream-rpm.XXXXXX)"
         trap 'rm -rf "$TMP_DIR"' EXIT
-        ASSET="XcitedStream-linux-x86_64.rpm"
+        ASSET="XcitedStream-linux-${LINUX_ARCH}.rpm"
         info "Downloading $ASSET..."
         curl -fSL --retry 3 --retry-delay 2 --progress-bar "${RELEASE_BASE}/${ASSET}" -o "$TMP_DIR/$ASSET"
         info "Installing .rpm package (requires sudo)..."

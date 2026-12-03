@@ -10,6 +10,8 @@ enum class UpdateTarget {
     WindowsX64,
     LinuxTarGz,
     LinuxAppImage,
+    LinuxArm64TarGz,
+    LinuxArm64AppImage,
     MacOsArm64,
     MacOsX64,
 };

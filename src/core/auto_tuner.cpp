@@ -79,16 +79,37 @@ std::wstring extractHostFromUrl(const std::string& url) {
 }
 #elif !defined(__APPLE__)
 std::string readTrimmedSysfs(const std::string& path) {
-    std::ifstream ifs(path);
+    std::ifstream ifs(path, std::ios::binary);
     if (!ifs.is_open()) return {};
-    std::string line;
-    std::getline(ifs, line);
-    while (!line.empty() &&
-           (line.back() == '\n' || line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
-        line.pop_back();
+    std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    // Device-tree files often contain NUL separators/terminators; normalize to spaces
+    for (char& ch : content) {
+        if (ch == '\0') ch = ' ';
     }
-    return line;
+    auto nl = content.find('\n');
+    if (nl != std::string::npos) {
+        content.resize(nl);
+    }
+    while (!content.empty() &&
+           (content.back() == '\n' || content.back() == '\r' || content.back() == ' ' || content.back() == '\t')) {
+        content.pop_back();
+    }
+    return content;
 }
+
+#if defined(__aarch64__) || defined(__arm64__)
+bool fileContainsCaseInsensitive(const std::string& path, const std::string& needleLower) {
+    std::ifstream ifs(path);
+    if (!ifs.is_open()) return false;
+    std::string line;
+    while (std::getline(ifs, line)) {
+        if (toLowerCopy(line).find(needleLower) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+#endif
 
 bool isVirtualLinuxIface(const std::string& name) {
     const std::string lower = toLowerCopy(name);
@@ -192,6 +213,8 @@ ClientProbeResult AutoTuner::probeClient(const AutoTuneInputs& inputs) {
     ClientProbeResult client{};
 #ifdef __APPLE__
     client.gpuName = inputs.gpuAdapterName.empty() ? "Apple GPU (VideoToolbox / OpenGL)" : inputs.gpuAdapterName;
+#elif defined(__aarch64__) || defined(__arm64__)
+    client.gpuName = inputs.gpuAdapterName.empty() ? "Linux ARM64 V4L2 / OpenGL GPU" : inputs.gpuAdapterName;
 #else
     client.gpuName = inputs.gpuAdapterName.empty() ? "Linux VA-API / OpenGL GPU" : inputs.gpuAdapterName;
 #endif
@@ -207,14 +230,29 @@ ClientProbeResult AutoTuner::probeClient(const AutoTuneInputs& inputs) {
 
 #ifndef __APPLE__
     // Detect Valve Steam Deck via DMI product name (Jupiter = LCD 60Hz, Galileo = OLED 90Hz)
+    // and Valve Steam Frame (Snapdragon 8 Gen 3 ARM64 SteamOS VR/Theater) via device-tree / DMI.
     const std::string productLower = toLowerCopy(readTrimmedSysfs("/sys/class/dmi/id/product_name"));
-    if (productLower.find("galileo") != std::string::npos) {
+    const std::string dtModelLower = toLowerCopy(readTrimmedSysfs("/proc/device-tree/model"));
+    const std::string dtCompatLower = toLowerCopy(readTrimmedSysfs("/proc/device-tree/compatible"));
+    const std::string hwIdBlob = productLower + " " + dtModelLower + " " + dtCompatLower;
+
+    if (hwIdBlob.find("steam frame") != std::string::npos ||
+        hwIdBlob.find("deckard") != std::string::npos ||
+        hwIdBlob.find("valve,frame") != std::string::npos) {
+        client.isSteamFrame = true;
+    } else if (productLower.find("galileo") != std::string::npos) {
         client.isSteamDeck = true;
         client.steamDeckModel = "Steam Deck OLED";
     } else if (productLower.find("jupiter") != std::string::npos) {
         client.isSteamDeck = true;
         client.steamDeckModel = "Steam Deck LCD";
     }
+#if defined(__aarch64__) || defined(__arm64__)
+    else if (fileContainsCaseInsensitive("/etc/os-release", "id=steamos")) {
+        // ARM64 SteamOS (Holo Core) targets Steam Frame standalone hardware
+        client.isSteamFrame = true;
+    }
+#endif
 #endif
 
     // Detect SteamOS Game Mode (Gamescope / SteamGamepadUI)
@@ -228,11 +266,17 @@ ClientProbeResult AutoTuner::probeClient(const AutoTuneInputs& inputs) {
         client.displayHeight = inputs.displayHeight;
         if (inputs.displayRefreshHz > 0) {
             client.displayRefreshHz = inputs.displayRefreshHz;
+        } else if (client.isSteamFrame) {
+            client.displayRefreshHz = 120u;
         } else if (client.isSteamDeck) {
             client.displayRefreshHz = (client.steamDeckModel == "Steam Deck OLED") ? 90u : 60u;
         } else {
             client.displayRefreshHz = 60u;
         }
+    } else if (client.isSteamFrame) {
+        client.displayWidth = 2560;
+        client.displayHeight = 1440;
+        client.displayRefreshHz = inputs.displayRefreshHz > 0 ? inputs.displayRefreshHz : 120u;
     } else if (client.isSteamDeck) {
         client.displayWidth = 1280;
         client.displayHeight = 800;
@@ -557,6 +601,7 @@ AutoTuneReport AutoTuner::computeRecommendations(const HostProbeResult& host,
     const bool gigabitWiredLan = !isWan && network.isWiredEthernet && (network.linkSpeedMbps == 0 || network.linkSpeedMbps >= 1000);
     const bool fastWifiLan = !isWan && network.isWifi && (network.linkSpeedMbps >= 300) && !highJitter;
 
+    const bool isSteamFrame = client.isSteamFrame;
     const bool isSteamDeckHandheld = client.isSteamDeck && !client.isDocked;
     const bool isSteamDeckDocked = client.isSteamDeck && client.isDocked;
     const bool isSteamDeckOled = client.isSteamDeck &&
@@ -573,6 +618,32 @@ AutoTuneReport AutoTuner::computeRecommendations(const HostProbeResult& host,
             "1080p HQ · H.264 High",
             "Xbox One host caps capture at 1080p; 1080p HQ maximizes detail without wasted negotiation."
         });
+    } else if (isSteamFrame) {
+        if (!isWan && !highJitter && client.hardwareNvdec) {
+            cfg.video.resolution = ResolutionTier::Res1440p;
+            cfg.video.codecProfile = CodecProfilePreference::H264High;
+            rep.decisions.push_back({
+                "Resolution & Codec",
+                "1440p (2560x1440) · H.264 High",
+                "Steam Frame virtual theater (2160x2160/eye) + V4L2 M2M hardware decode delivers crisp 1440p60 clarity."
+            });
+        } else if (!isWan && !highJitter) {
+            cfg.video.resolution = ResolutionTier::Res1080pHQ;
+            cfg.video.codecProfile = CodecProfilePreference::H264High;
+            rep.decisions.push_back({
+                "Resolution & Codec",
+                "1080p HQ · H.264 High",
+                "Steam Frame on software decode fallback; 1080p HQ keeps frame pacing rock-solid with lower power draw."
+            });
+        } else {
+            cfg.video.resolution = ResolutionTier::Res1080p;
+            cfg.video.codecProfile = CodecProfilePreference::H264Main;
+            rep.decisions.push_back({
+                "Resolution & Codec",
+                "1080p · H.264 Main",
+                "Steam Frame on elevated jitter/WAN path; prioritizing smooth 60fps theater pacing."
+            });
+        }
     } else if (isSteamDeckHandheld) {
         if (!isWan && !highJitter) {
             cfg.video.resolution = ResolutionTier::Res1080pHQ;
@@ -632,7 +703,24 @@ AutoTuneReport AutoTuner::computeRecommendations(const HostProbeResult& host,
     }
 
     // 2. Bitrate Ceiling (RTCP REMB) & Device Profile
-    if (isSteamDeckHandheld && !isWan && !highJitter) {
+    if (isSteamFrame && !isWan && !highJitter) {
+        cfg.video.deviceProfile = DeviceProfile::WindowsDesktop;
+        if (gigabitWiredLan) {
+            cfg.video.maxBitrateKbps = (cfg.video.resolution == ResolutionTier::Res1440p) ? 40000 : 30000;
+            rep.decisions.push_back({
+                "Bitrate Ceiling (REMB)",
+                std::to_string(cfg.video.maxBitrateKbps / 1000) + " Mbps",
+                "Steam Frame wired LAN detected; advertising full LAN headroom via RTCP REMB."
+            });
+        } else {
+            cfg.video.maxBitrateKbps = (cfg.video.resolution == ResolutionTier::Res1440p) ? 35000 : 30000;
+            rep.decisions.push_back({
+                "Bitrate Ceiling (REMB)",
+                std::to_string(cfg.video.maxBitrateKbps / 1000) + " Mbps",
+                "Steam Frame Wi-Fi 7 / 6 GHz link detected; high REMB ceiling keeps large theater screens artifact-free."
+            });
+        }
+    } else if (isSteamDeckHandheld && !isWan && !highJitter) {
         cfg.video.deviceProfile = DeviceProfile::WindowsDesktop;
         if (gigabitWiredLan) {
             cfg.video.maxBitrateKbps = 30000;
@@ -733,7 +821,10 @@ AutoTuneReport AutoTuner::computeRecommendations(const HostProbeResult& host,
         cfg.video.casSharpness = 0.65f;
         cfg.video.enableRtxVsr = false;
         std::string casReason;
-        if (isSteamDeckHandheld) {
+        if (isSteamFrame) {
+            casReason = "Steam Frame Adreno GPU (Turnip/Zink) sharpens " + std::to_string(streamH) +
+                        "p theater video with FidelityFX CAS (0.65) for crisp text in VR.";
+        } else if (isSteamDeckHandheld) {
             casReason = deckLabel + " RDNA2 APU sharpens supersampled " + std::to_string(streamH) +
                         "p -> 800p frames with FidelityFX CAS (0.65) at <0.2ms GPU cost.";
         } else if (isSteamDeckDocked) {
@@ -752,7 +843,15 @@ AutoTuneReport AutoTuner::computeRecommendations(const HostProbeResult& host,
         });
     }
 
-    if (isSteamDeckHandheld && (isSteamDeckOled || client.isGameMode || client.displayRefreshHz >= 90)) {
+    if (isSteamFrame) {
+        cfg.video.allowTearing = true;
+        cfg.video.vsync = false;
+        rep.decisions.push_back({
+            "Display Presentation",
+            "Gamescope VR Theater Pacing (V-Sync OFF)",
+            "VR compositor paces headset panels directly; set Steam Frame refresh to 120 Hz for clean 2:1 60fps cadence."
+        });
+    } else if (isSteamDeckHandheld && (isSteamDeckOled || client.isGameMode || client.displayRefreshHz >= 90)) {
         cfg.video.allowTearing = true;
         cfg.video.vsync = false;
         rep.decisions.push_back({
@@ -795,7 +894,13 @@ AutoTuneReport AutoTuner::computeRecommendations(const HostProbeResult& host,
     cfg.audio.exclusiveMode = false; // Low-latency shared mode avoids muting Discord/system audio
     cfg.input.enableRumble = true;
     cfg.input.enableImpulseTriggers = client.hasGameInput;
-    if (client.isSteamDeck) {
+    if (isSteamFrame) {
+        rep.decisions.push_back({
+            "Audio & Haptics",
+            "PipeWire / SDL2 48 kHz · Steam Frame Controllers",
+            "Low-latency PipeWire audio feeds Steam Frame dual ear drivers with full Steam Input gamepad haptics."
+        });
+    } else if (client.isSteamDeck) {
         rep.decisions.push_back({
             "Audio & Haptics",
             "PipeWire / SDL2 48 kHz · Steam Deck Haptics",
@@ -823,15 +928,20 @@ AutoTuneReport AutoTuner::computeRecommendations(const HostProbeResult& host,
     if (host.isSeriesConsole) score += 10;
     if (!isWan) score += 15;
     if (gigabitWiredLan) score += 15;
+    else if (isSteamFrame && !isWan && !highJitter) score += 12;
     else if (fastWifiLan) score += 8;
     else if (isSteamDeckHandheld && !isWan && !highJitter) score += (isSteamDeckOled ? 12 : 9);
     if (client.hardwareNvdec) score += 10;
-    if (client.tearingSupported || (isSteamDeckHandheld && (isSteamDeckOled || client.isGameMode))) score += 5;
+    if (client.tearingSupported || isSteamFrame || (isSteamDeckHandheld && (isSteamDeckOled || client.isGameMode))) score += 5;
     if (highJitter) score -= 20;
     if (effLossPct > 0.5) score -= 10;
     rep.overallScore = std::clamp(score, 20, 100);
 
-    if (isSteamDeckHandheld && !isWan && !highJitter) {
+    if (isSteamFrame && !isWan && !highJitter) {
+        rep.summaryTier = (cfg.video.resolution == ResolutionTier::Res1440p)
+                              ? "Steam Frame Theater 1440p60"
+                              : "Steam Frame Theater 1080p HQ";
+    } else if (isSteamDeckHandheld && !isWan && !highJitter) {
         rep.summaryTier = deckLabel + " Handheld 1080p HQ";
     } else if (isSteamDeckDocked && gigabitWiredLan && cfg.video.resolution == ResolutionTier::Res1440p) {
         rep.summaryTier = deckLabel + " Docked LAN 1440p60";

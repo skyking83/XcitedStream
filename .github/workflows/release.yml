@@ -74,10 +74,18 @@ jobs:
           fi
 
   build-linux-steamos:
-    name: Build Linux & SteamOS (x86_64)
+    name: Build Linux & SteamOS (${{ matrix.arch }})
     needs: [check-changes]
     if: needs.check-changes.outputs.should_build == 'true'
-    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -87,6 +95,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential \
+            cmake \
             ninja-build \
             pkg-config \
             patchelf \
@@ -127,23 +136,24 @@ jobs:
         run: |
           APP_VER="$(sed -n 's/.*project(XcitedStream VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt | head -n 1)"
           APP_VER="${APP_VER:-1.0.0}"
+          ARCH="${{ matrix.arch }}"
           chmod +x scripts/package-linux.sh scripts/package-appimage.sh scripts/package-flatpak.sh scripts/package-deb.sh scripts/package-rpm.sh scripts/install-steamos.sh scripts/add_to_steam.py
-          bash scripts/package-linux.sh --build-dir build-linux --out-dir dist
-          bash scripts/package-appimage.sh --tarball dist/XcitedStream-linux-x86_64.tar.gz --out-dir dist
-          bash scripts/package-flatpak.sh --tarball dist/XcitedStream-linux-x86_64.tar.gz --out-dir dist --version "$APP_VER"
-          bash scripts/package-deb.sh --tarball dist/XcitedStream-linux-x86_64.tar.gz --out-dir dist --version "$APP_VER"
-          bash scripts/package-rpm.sh --tarball dist/XcitedStream-linux-x86_64.tar.gz --out-dir dist --version "$APP_VER"
+          bash scripts/package-linux.sh --arch "$ARCH" --build-dir build-linux --out-dir dist
+          bash scripts/package-appimage.sh --arch "$ARCH" --tarball "dist/XcitedStream-linux-${ARCH}.tar.gz" --out-dir dist
+          bash scripts/package-flatpak.sh --arch "$ARCH" --tarball "dist/XcitedStream-linux-${ARCH}.tar.gz" --out-dir dist --version "$APP_VER"
+          bash scripts/package-deb.sh --arch "$ARCH" --tarball "dist/XcitedStream-linux-${ARCH}.tar.gz" --out-dir dist --version "$APP_VER"
+          bash scripts/package-rpm.sh --arch "$ARCH" --tarball "dist/XcitedStream-linux-${ARCH}.tar.gz" --out-dir dist --version "$APP_VER"
 
-      - name: Upload Linux / SteamOS artifacts
+      - name: Upload Linux / SteamOS (${{ matrix.arch }}) artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: XcitedStream-linux-x86_64
+          name: XcitedStream-linux-${{ matrix.arch }}
           path: |
-            dist/XcitedStream-linux-x86_64.tar.gz
-            dist/XcitedStream-linux-x86_64.AppImage
-            dist/XcitedStream-linux-x86_64.flatpak
-            dist/XcitedStream-linux-x86_64.deb
-            dist/XcitedStream-linux-x86_64.rpm
+            dist/XcitedStream-linux-${{ matrix.arch }}.tar.gz
+            dist/XcitedStream-linux-${{ matrix.arch }}.AppImage
+            dist/XcitedStream-linux-${{ matrix.arch }}.flatpak
+            dist/XcitedStream-linux-${{ matrix.arch }}.deb
+            dist/XcitedStream-linux-${{ matrix.arch }}.rpm
           if-no-files-found: error
 
   build-macos:
@@ -265,10 +275,16 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
 
-      - name: Download Linux / SteamOS artifacts
+      - name: Download Linux / SteamOS (x86_64) artifacts
         uses: actions/download-artifact@v4
         with:
           name: XcitedStream-linux-x86_64
+          path: release-assets
+
+      - name: Download Linux / SteamOS ARM64 (Steam Frame) artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: XcitedStream-linux-aarch64
           path: release-assets
 
       - name: Download macOS Apple Silicon (arm64) artifacts
@@ -341,9 +357,11 @@ jobs:
             echo "- **Universal Linux Single-File (AppImage — great with Bazzite Gear Lever):** \`XcitedStream-linux-x86_64.AppImage\`"
             echo "- **Ubuntu / Debian / Mint / Pop!_OS (\`.deb\`):** \`XcitedStream-linux-x86_64.deb\`"
             echo "- **Fedora / Nobara / openSUSE / RHEL (\`.rpm\`):** \`XcitedStream-linux-x86_64.rpm\`"
-            echo "- **Steam Deck / Bazzite-Deck Game Mode Portable (\`.tar.gz\`):** \`XcitedStream-linux-x86_64.tar.gz\`"
+            echo "- **Steam Deck / Bazzite-Deck Game Mode Portable (\`x86_64\` \`.tar.gz\`):** \`XcitedStream-linux-x86_64.tar.gz\`"
+            echo "- **Steam Frame / SteamOS ARM64 Portable (\`aarch64\` \`.tar.gz\`):** \`XcitedStream-linux-aarch64.tar.gz\`"
+            echo "- **Linux ARM64 Packages (\`aarch64\`):** \`XcitedStream-linux-aarch64.flatpak\`, \`.AppImage\`, \`.deb\`, \`.rpm\`"
             echo ""
-            echo "### 1-Command Universal Installer (macOS, Steam Deck, Bazzite & Linux)"
+            echo "### 1-Command Universal Installer (macOS, Steam Deck, Steam Frame, Bazzite & Linux)"
             echo '```bash'
             echo "curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/scripts/install.sh | bash"
             echo '```'
@@ -372,6 +390,11 @@ jobs:
             XcitedStream-linux-x86_64.flatpak \
             XcitedStream-linux-x86_64.deb \
             XcitedStream-linux-x86_64.rpm \
+            XcitedStream-linux-aarch64.tar.gz \
+            XcitedStream-linux-aarch64.AppImage \
+            XcitedStream-linux-aarch64.flatpak \
+            XcitedStream-linux-aarch64.deb \
+            XcitedStream-linux-aarch64.rpm \
             XcitedStream-macos-arm64.dmg \
             XcitedStream-macos-arm64.tar.gz \
             XcitedStream-macos-x86_64.dmg \
@@ -382,13 +405,15 @@ jobs:
           WIN_SHA="$(sha256sum XcitedStream-windows-x64.exe | awk '{print $1}')"
           LINUX_SHA="$(sha256sum XcitedStream-linux-x86_64.tar.gz | awk '{print $1}')"
           APPIMAGE_SHA="$(sha256sum XcitedStream-linux-x86_64.AppImage | awk '{print $1}')"
+          LINUX_ARM64_SHA="$(sha256sum XcitedStream-linux-aarch64.tar.gz | awk '{print $1}')"
+          APPIMAGE_ARM64_SHA="$(sha256sum XcitedStream-linux-aarch64.AppImage | awk '{print $1}')"
           MAC_ARM_SHA="$(sha256sum XcitedStream-macos-arm64.tar.gz | awk '{print $1}')"
           MAC_X64_SHA="$(sha256sum XcitedStream-macos-x86_64.tar.gz | awk '{print $1}')"
           PUBLISHED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
           APP_VER="$(grep -oP 'project\(XcitedStream VERSION \K[0-9.]+' ../CMakeLists.txt || echo '1.0.0')"
 
           python3 - "$APP_VER" "${{ steps.tag.outputs.name }}" "${GITHUB_SHA}" "${GITHUB_SHA::7}" "$PUBLISHED_AT" \
-            "$WIN_SHA" "$LINUX_SHA" "$APPIMAGE_SHA" "$MAC_ARM_SHA" "$MAC_X64_SHA" <<'PYEOF'
+            "$WIN_SHA" "$LINUX_SHA" "$APPIMAGE_SHA" "$LINUX_ARM64_SHA" "$APPIMAGE_ARM64_SHA" "$MAC_ARM_SHA" "$MAC_X64_SHA" <<'PYEOF'
           import json, sys
           manifest = {
               "version": sys.argv[1],
@@ -402,10 +427,14 @@ jobs:
               "linuxSha256": sys.argv[7],
               "linuxAppImageAsset": "XcitedStream-linux-x86_64.AppImage",
               "linuxAppImageSha256": sys.argv[8],
+              "linuxArm64Asset": "XcitedStream-linux-aarch64.tar.gz",
+              "linuxArm64Sha256": sys.argv[9],
+              "linuxArm64AppImageAsset": "XcitedStream-linux-aarch64.AppImage",
+              "linuxArm64AppImageSha256": sys.argv[10],
               "macosArm64Asset": "XcitedStream-macos-arm64.tar.gz",
-              "macosArm64Sha256": sys.argv[9],
+              "macosArm64Sha256": sys.argv[11],
               "macosX64Asset": "XcitedStream-macos-x86_64.tar.gz",
-              "macosX64Sha256": sys.argv[10],
+              "macosX64Sha256": sys.argv[12],
           }
           with open("update-manifest.json", "w", encoding="utf-8") as f:
               json.dump(manifest, f, indent=2)
@@ -428,6 +457,11 @@ jobs:
             release-assets/XcitedStream-linux-x86_64.flatpak
             release-assets/XcitedStream-linux-x86_64.deb
             release-assets/XcitedStream-linux-x86_64.rpm
+            release-assets/XcitedStream-linux-aarch64.tar.gz
+            release-assets/XcitedStream-linux-aarch64.AppImage
+            release-assets/XcitedStream-linux-aarch64.flatpak
+            release-assets/XcitedStream-linux-aarch64.deb
+            release-assets/XcitedStream-linux-aarch64.rpm
             release-assets/XcitedStream-macos-arm64.dmg
             release-assets/XcitedStream-macos-arm64.tar.gz
             release-assets/XcitedStream-macos-x86_64.dmg

@@ -5,7 +5,7 @@
 <h1 align="center">XcitedStream</h1>
 
 <p align="center">
-  <strong>Fast, native Xbox Remote Play for Windows, macOS, Steam Deck, Bazzite, and Linux</strong><br/>
+  <strong>Fast, native Xbox Remote Play for Windows, macOS, Steam Deck, Steam Frame, Bazzite, and Linux</strong><br/>
   Zero Electron · Hardware Video Decode · Low-Latency WebRTC · Controller-First UI · Built-In Auto-Tune
 </p>
 
@@ -15,7 +15,7 @@
 
 No `sudo` or Administrator privileges required. Each installer automatically detects your operating system, CPU architecture (`arm64` / `x86_64`), and Linux environment:
 
-### macOS (Apple Silicon & Intel), Steam Deck, Bazzite & Linux
+### macOS (Apple Silicon & Intel), Steam Deck, Steam Frame, Bazzite & Linux
 ```bash
 curl -fsSL https://raw.githubusercontent.com/skyking83/XcitedStream/main/scripts/install.sh | bash
 ```
@@ -29,7 +29,7 @@ irm https://raw.githubusercontent.com/skyking83/XcitedStream/main/scripts/instal
 <summary><strong>What the universal installer automatically picks for your system (and optional flags)</strong></summary>
 
 - **macOS (Apple Silicon `arm64` or Intel `x86_64`):** Downloads the matching native `.app`, installs it into `/Applications/XcitedStream.app`, and clears quarantine automatically.
-- **Steam Deck (SteamOS) & Bazzite-Deck / Game Mode:** Installs the portable bundle to `~/Applications/XcitedStream`, adds **XcitedStream** to your Steam Library with 5 custom Game Mode artworks, restarts Steam, and enables automatic in-place updates.
+- **Steam Deck (SteamOS `x86_64`), Steam Frame (SteamOS `aarch64`) & Bazzite-Deck / Game Mode:** Installs the native portable bundle to `~/Applications/XcitedStream`, adds **XcitedStream** to your Steam Library with 5 custom Game Mode artworks, restarts Steam, and enables automatic in-place updates.
 - **Bazzite Desktop / Fedora Atomic (Immutable Linux):** Installs the zero-root single-file **Flatpak** (`io.github.skyking83.XcitedStream`) natively.
 - **Ubuntu, Debian, Fedora, Arch, Mint, Pop!_OS, openSUSE, etc.:** Installs the universal **AppImage** to `~/Applications/` with an Application Menu shortcut and automatic in-place updates.
 - **Windows 10/11 (x64):** Downloads `XcitedStream-windows-x64.exe`, verifies SHA-256, installs to `%LOCALAPPDATA%\XcitedStream`, and creates Start Menu + Desktop shortcuts with built-in auto-updates.
@@ -55,7 +55,7 @@ curl -fsSL https://raw.githubusercontent.com/skyking83/XcitedStream/main/scripts
 
 - **Hardware-Accelerated Video & Sharp GPU Upscaling**
   - **Windows x64:** Direct3D 11 Flip Model (`ALLOW_TEARING` / VRR), zero-copy Media Foundation D3D11VA/NVDEC, NVIDIA RTX Video Super Resolution (VSR), AMD FidelityFX CAS, and Lanczos3 HLSL shaders.
-  - **Linux, SteamOS & Bazzite:** Native OpenGL 3.3 Core, AMD/Intel **VA-API** hardware H.264 decoding, GPU BT.709 NV12→RGB, AMD FidelityFX CAS, and Lanczos3 GLSL shaders.
+  - **Linux, SteamOS & Bazzite (`x86_64` & `aarch64`):** Native OpenGL 3.3 Core (including Mesa Turnip/Zink on Steam Frame), AMD/Intel **VA-API** & Qualcomm/ARM64 **V4L2 M2M** (`h264_v4l2m2m`) hardware H.264 decoding, GPU BT.709 NV12→RGB, AMD FidelityFX CAS, and Lanczos3 GLSL shaders.
   - **macOS (Apple Silicon & Intel):** Native OpenGL 3.3 Core, **Apple VideoToolbox** hardware H.264 decoding, and GPU CAS/Lanczos3 shaders.
 - **Ultra-Low-Latency Streaming Engine**
   - High-bitrate **RTCP REMB** ceiling (up to 40–50 Mbps on LAN), **RTCP NACK** 1–2 ms UDP packet recovery, 0-frame LAN jitter flushing, and **unordered 125 Hz SCTP controller input** for zero head-of-line blocking.
@@ -72,16 +72,19 @@ curl -fsSL https://raw.githubusercontent.com/skyking83/XcitedStream/main/scripts
 
 Download the latest release from the **[GitHub Releases page](https://github.com/skyking83/XcitedStream/releases/latest)**, or use the 1-command installer for Steam Deck / Bazzite-Deck below.
 
-### Steam Deck (SteamOS) & Bazzite-Deck (Game Mode)
+### Steam Deck, Steam Frame (SteamOS) & Bazzite-Deck (Game Mode)
 
-The 1-command installer requires **zero `sudo`**, leaves the immutable OS untouched, installs to `~/Applications/XcitedStream/`, adds **XcitedStream** to your Steam Library with custom Game Mode artwork, and enables automatic in-place updates.
+The 1-command installer requires **zero `sudo`**, auto-detects `x86_64` (Steam Deck) vs `aarch64` (Steam Frame), leaves the immutable OS untouched, installs to `~/Applications/XcitedStream/`, adds **XcitedStream** to your Steam Library with custom Game Mode artwork, and enables automatic in-place updates.
 
-1. Switch to **Desktop Mode** and open **Konsole** (or connect over SSH).
+1. Switch to **Desktop Mode** and open **Konsole** (or connect over SSH / SteamOS Devkit).
 2. Run:
    ```bash
    curl -fsSL https://raw.githubusercontent.com/skyking83/XcitedStream/main/scripts/install-steamos.sh | bash
    ```
-3. Return to **Game Mode** and launch **Library → Non-Steam → XcitedStream**.
+3. Return to **Game Mode / VR Theater** and launch **Library → Non-Steam → XcitedStream**.
+
+> **Tip for Steam Frame (`aarch64`):**
+> Set the Steam Frame refresh rate to **120 Hz** for judder-free 2:1 cadence with 60 fps Xbox streams, and run **Auto-Tune** (`X`) to automatically enable **1440p + 35 Mbps REMB + FidelityFX CAS** with V4L2 M2M hardware decoding. (Set `XCITED_HWDEC=v4l2m2m`, `vaapi`, or `sw` to override decoder selection for troubleshooting.)
 
 > **Tip for DeckHD (`1920×1200`) or Docked External Displays:**
 > In Steam Game Mode, open **XcitedStream → Gear Icon → Properties → Game Resolution** and set it to **Native** instead of Default so Steam's compositor renders at your screen's full native resolution instead of capping to `1280×800`.

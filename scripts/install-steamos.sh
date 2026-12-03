@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# XcitedStream 1-Command SteamOS / Steam Deck Installer
+# XcitedStream 1-Command SteamOS Installer (Steam Deck & Steam Frame)
 #
 # Zero sudo required — leaves SteamOS's read-only root filesystem untouched.
+# Supports both x86_64 (Steam Deck / Bazzite-Deck) and aarch64 (Steam Frame).
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/skyking83/XcitedStream/main/scripts/install-steamos.sh | bash
@@ -28,7 +29,13 @@ LOCAL_SOURCE=""
 MODE="install"
 RESTART_STEAM=1
 STEAM_WAS_RUNNING=0
-ASSET_NAME="XcitedStream-linux-x86_64.tar.gz"
+RAW_ARCH="$(uname -m)"
+case "$RAW_ARCH" in
+    x86_64|amd64)  LINUX_ARCH="x86_64" ;;
+    aarch64|arm64) LINUX_ARCH="aarch64" ;;
+    *)             LINUX_ARCH="$RAW_ARCH" ;;
+esac
+ASSET_NAME="XcitedStream-linux-${LINUX_ARCH}.tar.gz"
 DESKTOP_FILE="$HOME/.local/share/applications/XcitedStream.desktop"
 DESKTOP_SHORTCUT="$HOME/Desktop/XcitedStream.desktop"
 
@@ -51,7 +58,7 @@ warn()    { printf "${C_YELLOW}[ WARN ]${C_RESET} %s\n" "$*" >&2; }
 err()     { printf "${C_RED}[ FAIL ]${C_RESET} %s\n" "$*" >&2; }
 banner()  {
     printf "\n${C_GREEN}${C_BOLD}========================================================${C_RESET}\n"
-    printf "${C_BOLD}  XCITED ${C_GREEN}STREAM${C_RESET} ${C_DIM}— SteamOS / Steam Deck Installer${C_RESET}\n"
+    printf "${C_BOLD}  XCITED ${C_GREEN}STREAM${C_RESET} ${C_DIM}— SteamOS Installer (Steam Deck & Steam Frame)${C_RESET}\n"
     printf "${C_GREEN}${C_BOLD}========================================================${C_RESET}\n\n"
 }
 
@@ -303,9 +310,10 @@ fi
 
 banner
 
-if [[ "$(uname -m)" != "x86_64" ]]; then
-    warn "Detected architecture '$(uname -m)'; XcitedStream release package targets x86_64."
+if [[ "$LINUX_ARCH" != "x86_64" && "$LINUX_ARCH" != "aarch64" ]]; then
+    warn "Detected architecture '$RAW_ARCH'; XcitedStream SteamOS release packages target x86_64 and aarch64."
 fi
+info "Detected SteamOS / Linux architecture: ${LINUX_ARCH} (asset: ${ASSET_NAME})"
 
 TMP_DIR="$(mktemp -d -t xcitedstream-install.XXXXXX)"
 trap 'rm -rf "$TMP_DIR"' EXIT

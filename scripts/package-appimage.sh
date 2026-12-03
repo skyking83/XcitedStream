@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Package XcitedStream Linux x86_64 portable tarball into a universal single-file AppImage
+# Package XcitedStream Linux (x86_64 / aarch64) portable tarball into a universal single-file AppImage
 # compatible with Ubuntu, Fedora, Debian, Arch, Pop!_OS, Bazzite, and SteamOS Desktop.
 
 set -euo pipefail
@@ -7,13 +7,24 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-TARBALL="$PROJECT_ROOT/dist/XcitedStream-linux-x86_64.tar.gz"
+normalize_arch() {
+    case "$1" in
+        x86_64|amd64)  echo "x86_64" ;;
+        aarch64|arm64) echo "aarch64" ;;
+        *)             echo "$1" ;;
+    esac
+}
+
+ARCH="$(normalize_arch "$(uname -m)")"
+TARBALL=""
 OUT_DIR="$PROJECT_ROOT/dist"
-OUT_NAME="XcitedStream-linux-x86_64.AppImage"
+OUT_NAME=""
 APPIMAGETOOL=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --arch)
+            ARCH="$(normalize_arch "$2")"; shift 2 ;;
         --tarball)
             TARBALL="$2"; shift 2 ;;
         --out-dir)
@@ -23,13 +34,16 @@ while [[ $# -gt 0 ]]; do
         --appimagetool)
             APPIMAGETOOL="$2"; shift 2 ;;
         -h|--help)
-            echo "Usage: $0 [--tarball <path>] [--out-dir <dir>] [--out-name <file.AppImage>] [--appimagetool <bin>]"
+            echo "Usage: $0 [--arch x86_64|aarch64] [--tarball <path>] [--out-dir <dir>] [--out-name <file.AppImage>] [--appimagetool <bin>]"
             exit 0 ;;
         *)
             echo "Unknown option: $1" >&2
             exit 1 ;;
     esac
 done
+
+[[ -n "$TARBALL" ]]  || TARBALL="$PROJECT_ROOT/dist/XcitedStream-linux-${ARCH}.tar.gz"
+[[ -n "$OUT_NAME" ]] || OUT_NAME="XcitedStream-linux-${ARCH}.AppImage"
 
 if [[ ! -f "$TARBALL" ]]; then
     echo "[package-appimage] ERROR: Linux tarball not found: $TARBALL" >&2
@@ -97,9 +111,9 @@ if [[ -z "$APPIMAGETOOL" ]]; then
     if command -v appimagetool >/dev/null 2>&1; then
         APPIMAGETOOL="$(command -v appimagetool)"
     else
-        APPIMAGETOOL="$STAGE_DIR/appimagetool-x86_64.AppImage"
-        echo "[package-appimage] Downloading appimagetool-x86_64.AppImage..."
-        curl -fsSL "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage" \
+        APPIMAGETOOL="$STAGE_DIR/appimagetool-${ARCH}.AppImage"
+        echo "[package-appimage] Downloading appimagetool-${ARCH}.AppImage..."
+        curl -fsSL "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${ARCH}.AppImage" \
             -o "$APPIMAGETOOL"
         chmod +x "$APPIMAGETOOL"
     fi
@@ -107,8 +121,8 @@ fi
 
 mkdir -p "$OUT_DIR"
 OUT_PATH="$OUT_DIR/$OUT_NAME"
-echo "[package-appimage] Building $OUT_PATH..."
-ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGETOOL" --no-appstream "$APPDIR" "$OUT_PATH"
+echo "[package-appimage] Building $OUT_PATH (ARCH=${ARCH})..."
+ARCH="${ARCH}" APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGETOOL" --no-appstream "$APPDIR" "$OUT_PATH"
 chmod +x "$OUT_PATH"
 
 ls -lh "$OUT_PATH"

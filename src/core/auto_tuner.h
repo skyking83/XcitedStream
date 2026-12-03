@@ -33,9 +33,10 @@ struct ClientProbeResult {
     int connectedGamepads = 0;
     bool wasapi48kAvailable = true;
 
-    // Steam Deck / Linux hardware & session metadata
+    // Steam Deck / Steam Frame / Linux hardware & session metadata
     bool isSteamDeck = false;
     std::string steamDeckModel; // "Steam Deck OLED", "Steam Deck LCD", or ""
+    bool isSteamFrame = false;  // Valve Steam Frame (Snapdragon 8 Gen 3 ARM64 SteamOS VR/Theater)
     bool isDocked = false;
     bool isGameMode = false;
 };

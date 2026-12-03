@@ -1993,7 +1993,13 @@ void UiManager::renderConsolesView(AppConfig& config, UiViewState& viewState, co
 #elif defined(__APPLE__)
     ImGui::TextColored(kColTextMuted, "Stream directly from your Xbox over LAN with Apple VideoToolbox hardware decode.");
 #else
+#ifdef __APPLE__
+    ImGui::TextColored(kColTextMuted, "Stream directly from your Xbox over LAN with Apple VideoToolbox hardware decode & GPU CAS sharpening.");
+#elif defined(__aarch64__) || defined(__arm64__)
+    ImGui::TextColored(kColTextMuted, "Stream directly from your Xbox over LAN with V4L2 M2M hardware decode & SteamOS Gamescope.");
+#else
     ImGui::TextColored(kColTextMuted, "Stream directly from your Xbox over LAN with AMD VA-API hardware decode & Gamescope VRR.");
+#endif
 #endif
     ImGui::PopFont();
     ImGui::Dummy(ImVec2(0.0f, 8.0f * uiScale_));
@@ -2267,12 +2273,18 @@ void UiManager::renderAutoTuneCard(UiViewState& viewState, const UiCallbacks& ca
             drawProbeTile("##probe_host", "HOST CONSOLE", hostL1, hostL2, kColEmeraldHi);
 
             ImGui::SameLine(0.0f, gap);
-            std::string gpuShort = rep.client.isSteamDeck && !rep.client.steamDeckModel.empty()
-                                       ? (rep.client.steamDeckModel + (rep.client.isDocked ? " (Docked)" : " (Handheld)"))
-                                       : rep.client.gpuName;
+            std::string gpuShort = rep.client.isSteamFrame
+                                       ? std::string("Steam Frame (VR Theater)")
+                                       : (rep.client.isSteamDeck && !rep.client.steamDeckModel.empty()
+                                              ? (rep.client.steamDeckModel + (rep.client.isDocked ? " (Docked)" : " (Handheld)"))
+                                              : rep.client.gpuName);
             if (gpuShort.rfind("NVIDIA GeForce ", 0) == 0) gpuShort = gpuShort.substr(15);
 #ifdef _WIN32
             const char* hwTag = rep.client.hardwareNvdec ? " · NVDEC" : " · SW";
+#elif defined(__APPLE__)
+            const char* hwTag = rep.client.hardwareNvdec ? " · VideoToolbox" : " · SW";
+#elif defined(__aarch64__) || defined(__arm64__)
+            const char* hwTag = rep.client.hardwareNvdec ? " · V4L2 HW" : " · SW";
 #else
             const char* hwTag = rep.client.hardwareNvdec ? " · VA-API" : " · SW";
 #endif
@@ -3201,6 +3213,10 @@ void UiManager::renderPerfHud(const AppConfig& /*config*/, const UiViewState& vi
         ImGui::SameLine(0.0f, 10.0f);
 #ifdef _WIN32
         const char* hwDecLabel = s.hardwareDecodeActive ? "NVDEC" : "SW";
+#elif defined(__APPLE__)
+        const char* hwDecLabel = s.hardwareDecodeActive ? "VTB" : "SW";
+#elif defined(__aarch64__) || defined(__arm64__)
+        const char* hwDecLabel = s.hardwareDecodeActive ? "V4L2" : "SW";
 #else
         const char* hwDecLabel = s.hardwareDecodeActive ? "VA-API" : "SW";
 #endif
@@ -3449,7 +3465,14 @@ void UiManager::renderInStreamDrawer(AppConfig& config, UiViewState& viewState, 
                         ImGui::PopFont();
                         ImGui::SameLine(0.0f, 10.0f);
                         ImGui::PushFont(fontSmall_);
-                        drawPillBadge(s.hardwareDecodeActive ? "VA-API HW" : "SW Decode",
+#ifdef __APPLE__
+                        const char* drawerHwBadge = s.hardwareDecodeActive ? "VideoToolbox HW" : "SW Decode";
+#elif defined(__aarch64__) || defined(__arm64__)
+                        const char* drawerHwBadge = s.hardwareDecodeActive ? "V4L2 HW" : "SW Decode";
+#else
+                        const char* drawerHwBadge = s.hardwareDecodeActive ? "VA-API HW" : "SW Decode";
+#endif
+                        drawPillBadge(drawerHwBadge,
                                       s.hardwareDecodeActive ? kColEmeraldTint : ImVec4(0.60f, 0.36f, 0.08f, 0.30f),
                                       s.hardwareDecodeActive ? kColEmeraldHi : kColWarn);
                         ImGui::PopFont();

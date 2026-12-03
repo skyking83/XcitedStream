@@ -1,19 +1,29 @@
 #!/usr/bin/env bash
-# Package XcitedStream Linux x86_64 build into a portable SteamOS-compatible tarball.
+# Package XcitedStream Linux (x86_64 / aarch64) build into a portable SteamOS-compatible tarball
+# for Steam Deck, Steam Frame, Bazzite, and general Linux desktops.
 #
 # Bundles non-system runtime shared libraries (FFmpeg, SDL2, etc.) into lib/ while
-# explicitly EXCLUDING core glibc, C++ runtime, Mesa/OpenGL/Vulkan, VA-API, DRM,
-# X11/Wayland, and PipeWire/PulseAudio libraries so SteamOS's native GPU & audio
-# drivers are always used.
+# explicitly EXCLUDING core glibc, C++ runtime, Mesa/OpenGL/Vulkan/Turnip/Zink,
+# VA-API, DRM, X11/Wayland, and PipeWire/PulseAudio libraries so SteamOS's native
+# GPU & audio drivers are always used.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
+normalize_arch() {
+    case "$1" in
+        x86_64|amd64)  echo "x86_64" ;;
+        aarch64|arm64) echo "aarch64" ;;
+        *)             echo "$1" ;;
+    esac
+}
+
 BUILD_DIR="$PROJECT_ROOT/build-linux"
 OUT_DIR="$PROJECT_ROOT/dist"
-ARCHIVE_NAME="XcitedStream-linux-x86_64.tar.gz"
+ARCH="$(normalize_arch "$(uname -m)")"
+ARCHIVE_NAME=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -21,16 +31,22 @@ while [[ $# -gt 0 ]]; do
             BUILD_DIR="$2"; shift 2 ;;
         --out-dir)
             OUT_DIR="$2"; shift 2 ;;
+        --arch)
+            ARCH="$(normalize_arch "$2")"; shift 2 ;;
         --archive-name)
             ARCHIVE_NAME="$2"; shift 2 ;;
         -h|--help)
-            echo "Usage: $0 [--build-dir <dir>] [--out-dir <dir>] [--archive-name <name.tar.gz>]"
+            echo "Usage: $0 [--build-dir <dir>] [--out-dir <dir>] [--arch x86_64|aarch64] [--archive-name <name.tar.gz>]"
             exit 0 ;;
         *)
             echo "Unknown option: $1" >&2
             exit 1 ;;
     esac
 done
+
+if [[ -z "$ARCHIVE_NAME" ]]; then
+    ARCHIVE_NAME="XcitedStream-linux-${ARCH}.tar.gz"
+fi
 
 BIN_PATH="$BUILD_DIR/XcitedStream"
 if [[ ! -f "$BIN_PATH" ]]; then

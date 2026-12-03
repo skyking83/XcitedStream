@@ -326,7 +326,7 @@ struct LinuxAppContext {
                 takeScreenshot();
                 break;
             case HotkeyAction::ToggleRecord:
-                showToastOnUiThread("Clip recording uses Steam Deck Game Recording on SteamOS.");
+                showToastOnUiThread("Clip recording uses SteamOS Game Recording.");
                 break;
             case HotkeyAction::XboxGuide:
                 if (viewState.sessionState == SessionState::Streaming) {
@@ -946,7 +946,7 @@ int main(int argc, char** argv) {
     const uint32_t initH = gameMode ? 800u : 860u;
 
     if (gameMode) {
-        LOG_INFO("App", "Steam Deck Game Mode detected — launching fullscreen.");
+        LOG_INFO("App", "SteamOS Game Mode / Gamescope detected — launching fullscreen.");
     }
 
     if (!app->renderer.init(initW, initH, startFullscreen, "XcitedStream")) {
@@ -955,7 +955,7 @@ int main(int argc, char** argv) {
     }
 
     if (!app->decoder.init(1920, 1080)) {
-        LOG_WARN("App", "VA-API / FFmpeg H.264 decoder init warning: " + app->decoder.lastError());
+        LOG_WARN("App", "FFmpeg hardware H.264 decoder init warning: " + app->decoder.lastError());
     }
 
     // Initialize SDL GameController subsystem BEFORE ImGui_ImplSDL2 so gamepad nav detects

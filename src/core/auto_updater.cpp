@@ -212,20 +212,29 @@ UpdateTarget AutoUpdater::currentTarget() {
 #endif
 #else
     const char* appImage = std::getenv("APPIMAGE");
+#if defined(__aarch64__) || defined(__arm64__)
+    if (appImage && *appImage) {
+        return UpdateTarget::LinuxArm64AppImage;
+    }
+    return UpdateTarget::LinuxArm64TarGz;
+#else
     if (appImage && *appImage) {
         return UpdateTarget::LinuxAppImage;
     }
     return UpdateTarget::LinuxTarGz;
 #endif
+#endif
 }
 
 std::string AutoUpdater::assetNameForTarget(UpdateTarget target) {
     switch (target) {
-        case UpdateTarget::WindowsX64:    return "XcitedStream-windows-x64.exe";
-        case UpdateTarget::LinuxTarGz:    return "XcitedStream-linux-x86_64.tar.gz";
-        case UpdateTarget::LinuxAppImage: return "XcitedStream-linux-x86_64.AppImage";
-        case UpdateTarget::MacOsArm64:    return "XcitedStream-macos-arm64.tar.gz";
-        case UpdateTarget::MacOsX64:      return "XcitedStream-macos-x86_64.tar.gz";
+        case UpdateTarget::WindowsX64:         return "XcitedStream-windows-x64.exe";
+        case UpdateTarget::LinuxTarGz:         return "XcitedStream-linux-x86_64.tar.gz";
+        case UpdateTarget::LinuxAppImage:      return "XcitedStream-linux-x86_64.AppImage";
+        case UpdateTarget::LinuxArm64TarGz:    return "XcitedStream-linux-aarch64.tar.gz";
+        case UpdateTarget::LinuxArm64AppImage: return "XcitedStream-linux-aarch64.AppImage";
+        case UpdateTarget::MacOsArm64:         return "XcitedStream-macos-arm64.tar.gz";
+        case UpdateTarget::MacOsX64:           return "XcitedStream-macos-x86_64.tar.gz";
     }
     return "XcitedStream-linux-x86_64.tar.gz";
 }
@@ -359,6 +368,14 @@ bool AutoUpdater::parseManifestJson(const std::string& jsonBody, UpdateTarget ta
             case UpdateTarget::LinuxAppImage:
                 assetKey = "linuxAppImageAsset";
                 shaKey = "linuxAppImageSha256";
+                break;
+            case UpdateTarget::LinuxArm64TarGz:
+                assetKey = "linuxArm64Asset";
+                shaKey = "linuxArm64Sha256";
+                break;
+            case UpdateTarget::LinuxArm64AppImage:
+                assetKey = "linuxArm64AppImageAsset";
+                shaKey = "linuxArm64AppImageSha256";
                 break;
             case UpdateTarget::MacOsArm64:
                 assetKey = "macosArm64Asset";
@@ -548,7 +565,7 @@ bool AutoUpdater::downloadAndStage(
         bool validHeader = false;
         if (target == UpdateTarget::WindowsX64) {
             validHeader = (got >= 2 && magic[0] == 'M' && magic[1] == 'Z');
-        } else if (target == UpdateTarget::LinuxAppImage) {
+        } else if (target == UpdateTarget::LinuxAppImage || target == UpdateTarget::LinuxArm64AppImage) {
             validHeader = (got >= 4 && magic[0] == 0x7F && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F');
         } else {
             validHeader = (got >= 2 && magic[0] == 0x1F && magic[1] == 0x8B);
@@ -577,7 +594,7 @@ bool AutoUpdater::downloadAndStage(
 #ifdef _WIN32
     outStagedPath = downloadTarget;
 #else
-    if (target == UpdateTarget::LinuxAppImage) {
+    if (target == UpdateTarget::LinuxAppImage || target == UpdateTarget::LinuxArm64AppImage) {
         outStagedPath = downloadTarget;
         return true;
     }
@@ -723,10 +740,14 @@ bool AutoUpdater::applyStagedUpdate(
 #else
     std::error_code ec;
     if (std::filesystem::exists("/.flatpak-info", ec)) {
+#if defined(__aarch64__) || defined(__arm64__)
+        outError = "Running inside Flatpak sandbox. Download and install the latest XcitedStream-linux-aarch64.flatpak from GitHub Releases.";
+#else
         outError = "Running inside Flatpak sandbox. Download and install the latest XcitedStream-linux-x86_64.flatpak from GitHub Releases.";
+#endif
         return false;
     }
-    if (currentTarget() == UpdateTarget::LinuxAppImage) {
+    if (currentTarget() == UpdateTarget::LinuxAppImage || currentTarget() == UpdateTarget::LinuxArm64AppImage) {
         const char* appImageEnv = std::getenv("APPIMAGE");
         if (!appImageEnv || !*appImageEnv) {
             outError = "APPIMAGE environment variable not set.";

@@ -4,13 +4,16 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/avutil.h>
+#include <libavutil/dict.h>
 #include <libavutil/error.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/pixfmt.h>
 }
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -24,12 +27,26 @@ std::string avErrToString(int errnum) {
     return std::string(buf);
 }
 
+std::string toLowerCopy(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return s;
+}
+
 #ifdef __APPLE__
 constexpr AVHWDeviceType kTargetHwDeviceType = AV_HWDEVICE_TYPE_VIDEOTOOLBOX;
 constexpr AVPixelFormat kTargetHwPixFmt = AV_PIX_FMT_VIDEOTOOLBOX;
 #else
 constexpr AVHWDeviceType kTargetHwDeviceType = AV_HWDEVICE_TYPE_VAAPI;
 constexpr AVPixelFormat kTargetHwPixFmt = AV_PIX_FMT_VAAPI;
+#endif
+
+constexpr int kSwSliceThreads =
+#if defined(__aarch64__) || defined(__arm64__)
+    4;
+#else
+    2;
 #endif
 
 enum AVPixelFormat selectVaapiPixFmt(AVCodecContext* ctx, const enum AVPixelFormat* pixFmts) {
@@ -108,62 +125,58 @@ VaapiH264Decoder::~VaapiH264Decoder() {
     shutdown();
 }
 
-bool VaapiH264Decoder::openCodecContext(bool tryVaapi, uint32_t width, uint32_t height) {
+bool VaapiH264Decoder::openVideoToolboxOrVaapi(HwBackend backend, uint32_t width, uint32_t height) {
     const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_H264);
-    if (!codec) {
-        lastError_ = "FFmpeg H.264 decoder (AV_CODEC_ID_H264) not found.";
-        LOG_ERROR("VaapiDecoder", lastError_);
+    if (!codec || !codecSupportsVaapi(codec)) {
         return false;
     }
 
-    bool useVaapi = false;
-    vaapiDevicePath_.clear();
-
-    if (tryVaapi && codecSupportsVaapi(codec)) {
+    hwDeviceLabel_.clear();
 #ifdef __APPLE__
-        int err = av_hwdevice_ctx_create(&hwDeviceCtx_, AV_HWDEVICE_TYPE_VIDEOTOOLBOX, nullptr, nullptr, 0);
-        if (err >= 0 && hwDeviceCtx_) {
-            useVaapi = true;
-            vaapiDevicePath_ = "Apple VideoToolbox";
-        } else {
-            LOG_WARN("VaapiDecoder",
-                     "Apple VideoToolbox hardware acceleration unavailable (" + avErrToString(err) +
-                     "); falling back to multi-threaded software H.264 decode.");
-            if (hwDeviceCtx_) {
-                av_buffer_unref(&hwDeviceCtx_);
-            }
+    if (backend != HwBackend::VideoToolbox) {
+        return false;
+    }
+    int err = av_hwdevice_ctx_create(&hwDeviceCtx_, AV_HWDEVICE_TYPE_VIDEOTOOLBOX, nullptr, nullptr, 0);
+    if (err >= 0 && hwDeviceCtx_) {
+        hwDeviceLabel_ = "Apple VideoToolbox";
+    } else {
+        LOG_WARN("VaapiDecoder",
+                 "Apple VideoToolbox hardware acceleration unavailable (" + avErrToString(err) + ").");
+        if (hwDeviceCtx_) {
+            av_buffer_unref(&hwDeviceCtx_);
         }
+        return false;
+    }
 #else
-        int err = av_hwdevice_ctx_create(&hwDeviceCtx_, AV_HWDEVICE_TYPE_VAAPI, "/dev/dri/renderD128", nullptr, 0);
+    if (backend != HwBackend::Vaapi) {
+        return false;
+    }
+    int err = av_hwdevice_ctx_create(&hwDeviceCtx_, AV_HWDEVICE_TYPE_VAAPI, "/dev/dri/renderD128", nullptr, 0);
+    if (err >= 0 && hwDeviceCtx_) {
+        hwDeviceLabel_ = "/dev/dri/renderD128";
+    } else {
+        LOG_INFO("VaapiDecoder",
+                 "VA-API /dev/dri/renderD128 unavailable (" + avErrToString(err) +
+                 "); trying default VA-API device...");
+        if (hwDeviceCtx_) {
+            av_buffer_unref(&hwDeviceCtx_);
+        }
+        err = av_hwdevice_ctx_create(&hwDeviceCtx_, AV_HWDEVICE_TYPE_VAAPI, nullptr, nullptr, 0);
         if (err >= 0 && hwDeviceCtx_) {
-            useVaapi = true;
-            vaapiDevicePath_ = "/dev/dri/renderD128";
+            hwDeviceLabel_ = "default";
         } else {
             LOG_INFO("VaapiDecoder",
-                     "VA-API /dev/dri/renderD128 unavailable (" + avErrToString(err) +
-                     "); trying default VA-API device...");
+                     "VA-API hardware acceleration unavailable (" + avErrToString(err) + ").");
             if (hwDeviceCtx_) {
                 av_buffer_unref(&hwDeviceCtx_);
             }
-            err = av_hwdevice_ctx_create(&hwDeviceCtx_, AV_HWDEVICE_TYPE_VAAPI, nullptr, nullptr, 0);
-            if (err >= 0 && hwDeviceCtx_) {
-                useVaapi = true;
-                vaapiDevicePath_ = "default";
-            } else {
-                LOG_WARN("VaapiDecoder",
-                         "VA-API hardware acceleration unavailable (" + avErrToString(err) +
-                         "); falling back to multi-threaded software H.264 decode.");
-                if (hwDeviceCtx_) {
-                    av_buffer_unref(&hwDeviceCtx_);
-                }
-            }
+            return false;
         }
-#endif
     }
+#endif
 
     ctx_ = avcodec_alloc_context3(codec);
     if (!ctx_) {
-        lastError_ = "avcodec_alloc_context3 failed.";
         if (hwDeviceCtx_) {
             av_buffer_unref(&hwDeviceCtx_);
         }
@@ -174,42 +187,184 @@ bool VaapiH264Decoder::openCodecContext(bool tryVaapi, uint32_t width, uint32_t 
     ctx_->height = static_cast<int>(std::max(height, 16u));
     ctx_->flags |= AV_CODEC_FLAG_LOW_DELAY;
     ctx_->flags2 |= AV_CODEC_FLAG2_FAST;
-
-    if (useVaapi && hwDeviceCtx_) {
-        ctx_->hw_device_ctx = av_buffer_ref(hwDeviceCtx_);
-        ctx_->get_format = &selectVaapiPixFmt;
-        ctx_->thread_count = 1; // Single-threaded submission eliminates frame-threading latency with VA-API
-        hwAccel_ = true;
-    } else {
-        ctx_->thread_count = 2;
-        ctx_->thread_type = FF_THREAD_SLICE; // Slice threading keeps decode latency at 0 buffered frames
-        hwAccel_ = false;
-    }
+    ctx_->hw_device_ctx = av_buffer_ref(hwDeviceCtx_);
+    ctx_->get_format = &selectVaapiPixFmt;
+    ctx_->thread_count = 1; // Single-threaded submission eliminates frame-threading latency
 
     int openErr = avcodec_open2(ctx_, codec, nullptr);
     if (openErr < 0) {
         LOG_WARN("VaapiDecoder",
-                 "avcodec_open2 failed (vaapi=" + std::string(useVaapi ? "true" : "false") +
-                 "): " + avErrToString(openErr));
+                 "Hardware decoder avcodec_open2 failed: " + avErrToString(openErr));
         avcodec_free_context(&ctx_);
         if (hwDeviceCtx_) {
             av_buffer_unref(&hwDeviceCtx_);
         }
-        hwAccel_ = false;
-
-        if (useVaapi) {
-            // Retry cleanly in software mode
-            return openCodecContext(false, width, height);
-        }
-
-        lastError_ = "avcodec_open2 failed: " + avErrToString(openErr);
+        hwDeviceLabel_.clear();
         return false;
     }
 
+    hwAccel_ = true;
+    hwBackend_ = backend;
     LOG_INFO("VaapiDecoder",
              "Initialized FFmpeg H.264 decoder: " + decoderDescription() +
              " (initial " + std::to_string(width) + "x" + std::to_string(height) + ")");
     return true;
+}
+
+bool VaapiH264Decoder::openV4l2M2m(uint32_t width, uint32_t height) {
+#ifdef __APPLE__
+    (void)width;
+    (void)height;
+    return false;
+#else
+    const AVCodec* codec = avcodec_find_decoder_by_name("h264_v4l2m2m");
+    if (!codec) {
+        LOG_INFO("VaapiDecoder", "FFmpeg h264_v4l2m2m codec not built into libavcodec.");
+        return false;
+    }
+
+    ctx_ = avcodec_alloc_context3(codec);
+    if (!ctx_) {
+        return false;
+    }
+
+    ctx_->width = static_cast<int>(std::max(width, 16u));
+    ctx_->height = static_cast<int>(std::max(height, 16u));
+    ctx_->flags |= AV_CODEC_FLAG_LOW_DELAY;
+    ctx_->flags2 |= AV_CODEC_FLAG2_FAST;
+    ctx_->thread_count = 1;
+
+    // Tune V4L2 M2M queue depths for low-latency streaming (Qualcomm Iris/Venus on Steam Frame & ARM64 SoCs)
+    AVDictionary* opts = nullptr;
+    av_dict_set(&opts, "num_output_buffers", "6", 0);
+    av_dict_set(&opts, "num_capture_buffers", "8", 0);
+
+    const int openErr = avcodec_open2(ctx_, codec, &opts);
+    av_dict_free(&opts);
+    if (openErr < 0) {
+        LOG_INFO("VaapiDecoder",
+                 "V4L2 M2M hardware H.264 decoder unavailable (" + avErrToString(openErr) + ").");
+        avcodec_free_context(&ctx_);
+        return false;
+    }
+
+    hwAccel_ = true;
+    hwBackend_ = HwBackend::V4l2M2m;
+    hwDeviceLabel_ = "V4L2 M2M";
+    consecutiveV4l2Errors_ = 0;
+    LOG_INFO("VaapiDecoder",
+             "Initialized FFmpeg H.264 decoder: " + decoderDescription() +
+             " (initial " + std::to_string(width) + "x" + std::to_string(height) + ")");
+    return true;
+#endif
+}
+
+bool VaapiH264Decoder::openSoftware(uint32_t width, uint32_t height) {
+    const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_H264);
+    if (!codec) {
+        lastError_ = "FFmpeg H.264 decoder (AV_CODEC_ID_H264) not found.";
+        LOG_ERROR("VaapiDecoder", lastError_);
+        return false;
+    }
+
+    ctx_ = avcodec_alloc_context3(codec);
+    if (!ctx_) {
+        lastError_ = "avcodec_alloc_context3 failed.";
+        return false;
+    }
+
+    ctx_->width = static_cast<int>(std::max(width, 16u));
+    ctx_->height = static_cast<int>(std::max(height, 16u));
+    ctx_->flags |= AV_CODEC_FLAG_LOW_DELAY;
+    ctx_->flags2 |= AV_CODEC_FLAG2_FAST;
+    ctx_->thread_count = kSwSliceThreads;
+    ctx_->thread_type = FF_THREAD_SLICE; // Slice threading keeps decode latency at 0 buffered frames
+
+    const int openErr = avcodec_open2(ctx_, codec, nullptr);
+    if (openErr < 0) {
+        avcodec_free_context(&ctx_);
+        lastError_ = "avcodec_open2 (software) failed: " + avErrToString(openErr);
+        LOG_ERROR("VaapiDecoder", lastError_);
+        return false;
+    }
+
+    hwAccel_ = false;
+    hwBackend_ = HwBackend::None;
+    hwDeviceLabel_.clear();
+    LOG_INFO("VaapiDecoder",
+             "Initialized FFmpeg H.264 decoder: " + decoderDescription() +
+             " (initial " + std::to_string(width) + "x" + std::to_string(height) + ")");
+    return true;
+}
+
+bool VaapiH264Decoder::openCodecContext(HwBackend preferredBackend, uint32_t width, uint32_t height) {
+    if (preferredBackend == HwBackend::None) {
+        return openSoftware(width, height);
+    }
+
+    // Optional debug override: XCITED_HWDEC=v4l2m2m|vaapi|videotoolbox|sw
+    if (const char* envMode = std::getenv("XCITED_HWDEC"); envMode && *envMode) {
+        const std::string mode = toLowerCopy(envMode);
+        if (mode == "sw" || mode == "software" || mode == "none" || mode == "0") {
+            LOG_INFO("VaapiDecoder", "XCITED_HWDEC=sw override active; using software H.264 decoder.");
+            return openSoftware(width, height);
+        }
+        if (mode == "v4l2m2m" || mode == "v4l2") {
+            if (openV4l2M2m(width, height)) return true;
+            LOG_WARN("VaapiDecoder", "XCITED_HWDEC=v4l2m2m unavailable; falling back to software.");
+            return openSoftware(width, height);
+        }
+        if (mode == "vaapi") {
+            if (openVideoToolboxOrVaapi(HwBackend::Vaapi, width, height)) return true;
+            LOG_WARN("VaapiDecoder", "XCITED_HWDEC=vaapi unavailable; falling back to software.");
+            return openSoftware(width, height);
+        }
+    }
+
+#ifdef __APPLE__
+    if (openVideoToolboxOrVaapi(HwBackend::VideoToolbox, width, height)) {
+        return true;
+    }
+#elif defined(__aarch64__) || defined(__arm64__)
+    // ARM64 Linux (e.g. Steam Frame Snapdragon 8 Gen 3 qcom-iris): prefer V4L2 M2M, then VA-API
+    if (preferredBackend == HwBackend::V4l2M2m) {
+        if (openV4l2M2m(width, height)) return true;
+        if (openVideoToolboxOrVaapi(HwBackend::Vaapi, width, height)) return true;
+    } else {
+        if (openVideoToolboxOrVaapi(HwBackend::Vaapi, width, height)) return true;
+        if (openV4l2M2m(width, height)) return true;
+    }
+#else
+    // x86_64 Linux (Steam Deck, Bazzite, Desktop): prefer VA-API, then V4L2 M2M
+    if (openVideoToolboxOrVaapi(HwBackend::Vaapi, width, height)) {
+        return true;
+    }
+    if (openV4l2M2m(width, height)) {
+        return true;
+    }
+#endif
+
+    LOG_WARN("VaapiDecoder",
+             "No hardware H.264 decoder available; falling back to multi-threaded software H.264 decode.");
+    return openSoftware(width, height);
+}
+
+bool VaapiH264Decoder::fallbackToSoftware() {
+    if (!hwAccel_ || hwFallbackAttempted_) {
+        return false;
+    }
+    hwFallbackAttempted_ = true;
+    LOG_WARN("VaapiDecoder", lastError_ + " — switching to software H.264 decoder.");
+    if (ctx_) {
+        avcodec_free_context(&ctx_);
+    }
+    if (hwDeviceCtx_) {
+        av_buffer_unref(&hwDeviceCtx_);
+    }
+    hwAccel_ = false;
+    hwBackend_ = HwBackend::None;
+    hwDeviceLabel_.clear();
+    return openSoftware(initWidth_, initHeight_);
 }
 
 bool VaapiH264Decoder::init(uint32_t width, uint32_t height) {
@@ -218,9 +373,18 @@ bool VaapiH264Decoder::init(uint32_t width, uint32_t height) {
     initWidth_ = std::max(width, 16u);
     initHeight_ = std::max(height, 16u);
     hwFallbackAttempted_ = false;
+    consecutiveV4l2Errors_ = 0;
     lastError_.clear();
 
-    if (!openCodecContext(true, initWidth_, initHeight_)) {
+#ifdef __APPLE__
+    constexpr HwBackend kDefaultBackend = HwBackend::VideoToolbox;
+#elif defined(__aarch64__) || defined(__arm64__)
+    constexpr HwBackend kDefaultBackend = HwBackend::V4l2M2m;
+#else
+    constexpr HwBackend kDefaultBackend = HwBackend::Vaapi;
+#endif
+
+    if (!openCodecContext(kDefaultBackend, initWidth_, initHeight_)) {
         return false;
     }
 
@@ -241,7 +405,7 @@ bool VaapiH264Decoder::extractFramePlanes(const AVFrame* srcFrame,
                                           double decodeMs,
                                           bool hardwareDecoded,
                                           LinuxDecodedFrame& outFrame) {
-    if (!srcFrame || srcFrame->width <= 0 || srcFrame->height <= 0) {
+    if (!srcFrame || srcFrame->width <= 0 || srcFrame->height <= 0 || !srcFrame->data[0]) {
         return false;
     }
 
@@ -330,23 +494,15 @@ bool VaapiH264Decoder::decode(const uint8_t* annexB, size_t size, uint64_t ts100
 
     if (sendErr < 0) {
         lastError_ = "avcodec_send_packet failed: " + avErrToString(sendErr);
-        // If VA-API hardware decode fails mid-stream, fall back cleanly to software H.264
-        if (hwAccel_ && !hwFallbackAttempted_) {
-            hwFallbackAttempted_ = true;
-            LOG_WARN("VaapiDecoder", lastError_ + " — switching to software H.264 decoder.");
-            avcodec_free_context(&ctx_);
-            if (hwDeviceCtx_) {
-                av_buffer_unref(&hwDeviceCtx_);
-            }
-            hwAccel_ = false;
-            if (openCodecContext(false, initWidth_, initHeight_)) {
-                return decode(annexB, size, ts100ns, outFrame);
-            }
+        // If hardware decode fails mid-stream, fall back cleanly to software H.264
+        if (fallbackToSoftware()) {
+            return decode(annexB, size, ts100ns, outFrame);
         }
         return false;
     }
 
     bool gotAnyFrame = false;
+    bool receiveFatalErr = false;
     while (true) {
         AVFrame* tempFrame = av_frame_alloc();
         if (!tempFrame) {
@@ -354,25 +510,37 @@ bool VaapiH264Decoder::decode(const uint8_t* annexB, size_t size, uint64_t ts100
         }
         const int recvErr = avcodec_receive_frame(ctx_, tempFrame);
         if (recvErr == 0) {
-            av_frame_unref(hwFrame_);
-            av_frame_move_ref(hwFrame_, tempFrame);
+            // Guard against zero-byte / empty V4L2 M2M capture buffers on resolution change or reset
+            if (tempFrame->width > 0 && tempFrame->height > 0 &&
+                (tempFrame->format == kTargetHwPixFmt || tempFrame->data[0] != nullptr)) {
+                av_frame_unref(hwFrame_);
+                av_frame_move_ref(hwFrame_, tempFrame);
+                gotAnyFrame = true;
+                consecutiveV4l2Errors_ = 0;
+            }
             av_frame_free(&tempFrame);
-            gotAnyFrame = true;
         } else {
             av_frame_free(&tempFrame);
             if (recvErr != AVERROR(EAGAIN) && recvErr != AVERROR_EOF) {
                 lastError_ = "avcodec_receive_frame failed: " + avErrToString(recvErr);
+                receiveFatalErr = true;
             }
             break;
         }
     }
 
     if (!gotAnyFrame) {
+        if (receiveFatalErr && hwBackend_ == HwBackend::V4l2M2m) {
+            ++consecutiveV4l2Errors_;
+            if (consecutiveV4l2Errors_ >= 5 && fallbackToSoftware()) {
+                return decode(annexB, size, ts100ns, outFrame);
+            }
+        }
         return false;
     }
 
     const AVFrame* planeSrc = hwFrame_;
-    bool decodedViaHw = false;
+    bool decodedViaHw = (hwBackend_ == HwBackend::V4l2M2m);
 
     if (hwFrame_->format == kTargetHwPixFmt) {
         av_frame_unref(swFrame_);
@@ -427,18 +595,25 @@ void VaapiH264Decoder::shutdown() {
     }
     paddedInput_.clear();
     hwAccel_ = false;
-    vaapiDevicePath_.clear();
+    hwBackend_ = HwBackend::None;
+    consecutiveV4l2Errors_ = 0;
+    hwDeviceLabel_.clear();
 }
 
 std::string VaapiH264Decoder::decoderDescription() const {
     if (hwAccel_) {
-#ifdef __APPLE__
-        return "FFmpeg H.264 VideoToolbox (Apple Hardware)";
-#else
-        return "FFmpeg H.264 VA-API (" + (vaapiDevicePath_.empty() ? "default" : vaapiDevicePath_) + ")";
-#endif
+        switch (hwBackend_) {
+            case HwBackend::VideoToolbox:
+                return "FFmpeg H.264 VideoToolbox (Apple Hardware)";
+            case HwBackend::V4l2M2m:
+                return "FFmpeg H.264 V4L2 M2M (Hardware)";
+            case HwBackend::Vaapi:
+                return "FFmpeg H.264 VA-API (" + (hwDeviceLabel_.empty() ? "default" : hwDeviceLabel_) + ")";
+            case HwBackend::None:
+                break;
+        }
     }
-    return "FFmpeg H.264 Software (2-thread slice)";
+    return "FFmpeg H.264 Software (" + std::to_string(kSwSliceThreads) + "-thread slice)";
 }
 
 } // namespace xcited

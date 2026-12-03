@@ -523,6 +523,8 @@ HttpResponse HttpClient::request(
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
 #ifdef __APPLE__
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "XcitedStream/1.0 (Macintosh; Mac OS X)");
+#elif defined(__aarch64__) || defined(__arm64__)
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "XcitedStream/1.0 (X11; Linux aarch64)");
 #else
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "XcitedStream/1.0 (X11; Linux x86_64)");
 #endif
@@ -648,6 +650,8 @@ HttpDownloadResult HttpClient::downloadToFile(
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
 #ifdef __APPLE__
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "XcitedStream/1.0 (Macintosh; Mac OS X)");
+#elif defined(__aarch64__) || defined(__arm64__)
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "XcitedStream/1.0 (X11; Linux aarch64)");
 #else
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "XcitedStream/1.0 (X11; Linux x86_64)");
 #endif

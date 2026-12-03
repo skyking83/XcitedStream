@@ -35,7 +35,8 @@ public:
     VaapiH264Decoder(const VaapiH264Decoder&) = delete;
     VaapiH264Decoder& operator=(const VaapiH264Decoder&) = delete;
 
-    // Initializes FFmpeg H.264 decoder with VA-API hardware acceleration when available,
+    // Initializes FFmpeg H.264 decoder with hardware acceleration when available
+    // (Apple VideoToolbox on macOS, V4L2 M2M / VA-API on Linux & SteamOS),
     // gracefully falling back to low-latency multi-threaded software H.264 decoding.
     bool init(uint32_t width = 1920, uint32_t height = 1080);
 
@@ -50,7 +51,18 @@ public:
     std::string decoderDescription() const;
 
 private:
-    bool openCodecContext(bool tryVaapi, uint32_t width, uint32_t height);
+    enum class HwBackend {
+        None,
+        VideoToolbox,
+        Vaapi,
+        V4l2M2m,
+    };
+
+    bool openCodecContext(HwBackend preferredBackend, uint32_t width, uint32_t height);
+    bool openVideoToolboxOrVaapi(HwBackend backend, uint32_t width, uint32_t height);
+    bool openV4l2M2m(uint32_t width, uint32_t height);
+    bool openSoftware(uint32_t width, uint32_t height);
+    bool fallbackToSoftware();
     bool extractFramePlanes(const AVFrame* srcFrame,
                             uint64_t ts100ns,
                             double decodeMs,
@@ -67,8 +79,10 @@ private:
     uint32_t initWidth_ = 1920;
     uint32_t initHeight_ = 1080;
     bool hwAccel_ = false;
+    HwBackend hwBackend_ = HwBackend::None;
     bool hwFallbackAttempted_ = false;
-    std::string vaapiDevicePath_;
+    int consecutiveV4l2Errors_ = 0;
+    std::string hwDeviceLabel_;
     std::string lastError_;
 };
 

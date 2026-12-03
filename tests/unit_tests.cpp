@@ -385,6 +385,71 @@ void testAutoTunerScenarios() {
         EXPECT_EQ(rep.recommendedConfig.video.vsync, true);
     }
 
+    // Scenario 4: Valve Steam Frame (Snapdragon 8 Gen 3 ARM64 + V4L2 M2M HW + Wi-Fi 7 + VR Theater)
+    {
+        HostProbeResult host{};
+        host.consoleName = "Series X";
+        host.consoleType = "XboxSeriesX";
+        host.isSeriesConsole = true;
+        host.outOfHomeWan = false;
+
+        ClientProbeResult client{};
+        client.gpuName = "zink Vulkan 1.3 (Turnip Adreno 750)";
+        client.hardwareNvdec = true;
+        client.isSteamFrame = true;
+        client.isGameMode = true;
+        client.displayWidth = 2560;
+        client.displayHeight = 1440;
+        client.displayRefreshHz = 120;
+
+        NetworkProbeResult net{};
+        net.isWifi = true;
+        net.linkSpeedMbps = 1200;
+        net.signalingRttMs = 11.0;
+        net.signalingJitterMs = 0.9;
+        net.probeSucceeded = true;
+
+        auto rep = AutoTuner::computeRecommendations(host, client, net, base);
+        EXPECT_TRUE(rep.completed);
+        EXPECT_TRUE(rep.overallScore >= 90);
+        EXPECT_EQ(rep.recommendedConfig.video.resolution, ResolutionTier::Res1440p);
+        EXPECT_EQ(rep.recommendedConfig.video.maxBitrateKbps, 35000u);
+        EXPECT_EQ(rep.recommendedConfig.video.upscaler, UpscalerMode::FidelityFXCAS);
+        EXPECT_EQ(rep.recommendedConfig.video.allowTearing, true);
+        EXPECT_EQ(rep.recommendedConfig.video.vsync, false);
+        EXPECT_EQ(rep.summaryTier, std::string("Steam Frame Theater 1440p60"));
+    }
+
+    // Scenario 5: Valve Steam Frame (Software decode fallback -> 1080p HQ @ 30 Mbps)
+    {
+        HostProbeResult host{};
+        host.consoleName = "Series X";
+        host.consoleType = "XboxSeriesX";
+        host.isSeriesConsole = true;
+        host.outOfHomeWan = false;
+
+        ClientProbeResult client{};
+        client.gpuName = "zink Vulkan 1.3 (Turnip Adreno 750)";
+        client.hardwareNvdec = false;
+        client.isSteamFrame = true;
+        client.isGameMode = true;
+        client.displayWidth = 2560;
+        client.displayHeight = 1440;
+        client.displayRefreshHz = 120;
+
+        NetworkProbeResult net{};
+        net.isWifi = true;
+        net.linkSpeedMbps = 1200;
+        net.signalingRttMs = 12.0;
+        net.signalingJitterMs = 1.0;
+        net.probeSucceeded = true;
+
+        auto rep = AutoTuner::computeRecommendations(host, client, net, base);
+        EXPECT_EQ(rep.recommendedConfig.video.resolution, ResolutionTier::Res1080pHQ);
+        EXPECT_EQ(rep.recommendedConfig.video.maxBitrateKbps, 30000u);
+        EXPECT_EQ(rep.summaryTier, std::string("Steam Frame Theater 1080p HQ"));
+    }
+
     ++gPassed;
 }
 
@@ -416,7 +481,7 @@ void testPlatformVideoAndPngSmoke() {
 #else
     VaapiH264Decoder dec;
     EXPECT_TRUE(dec.init(1920, 1080));
-    std::cout << "[INFO] Linux FFmpeg H.264 Decoder VA-API: "
+    std::cout << "[INFO] Linux FFmpeg H.264 Decoder (" << dec.decoderDescription() << "): "
               << (dec.isHardwareAccelerated() ? "ENABLED" : "software fallback (headless)") << "\n";
     dec.shutdown();
 
@@ -443,6 +508,10 @@ void testAutoUpdaterManifestAndSha256() {
       "linuxSha256": "ffffeeeeddddccccbbbbaaaa0000999988887777666655554444333322221111",
       "linuxAppImageAsset": "XcitedStream-linux-x86_64.AppImage",
       "linuxAppImageSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "linuxArm64Asset": "XcitedStream-linux-aarch64.tar.gz",
+      "linuxArm64Sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "linuxArm64AppImageAsset": "XcitedStream-linux-aarch64.AppImage",
+      "linuxArm64AppImageSha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
       "macosArm64Asset": "XcitedStream-macos-arm64.tar.gz",
       "macosArm64Sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
       "macosX64Asset": "XcitedStream-macos-x86_64.tar.gz",
@@ -464,6 +533,16 @@ void testAutoUpdaterManifestAndSha256() {
     EXPECT_TRUE(AutoUpdater::parseManifestJson(manifest, UpdateTarget::LinuxAppImage, appImgInfo));
     EXPECT_EQ(appImgInfo.assetName, std::string("XcitedStream-linux-x86_64.AppImage"));
     EXPECT_EQ(appImgInfo.expectedSha256, std::string("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+
+    UpdateInfo linArmInfo;
+    EXPECT_TRUE(AutoUpdater::parseManifestJson(manifest, UpdateTarget::LinuxArm64TarGz, linArmInfo));
+    EXPECT_EQ(linArmInfo.assetName, std::string("XcitedStream-linux-aarch64.tar.gz"));
+    EXPECT_EQ(linArmInfo.expectedSha256, std::string("dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"));
+
+    UpdateInfo appImgArmInfo;
+    EXPECT_TRUE(AutoUpdater::parseManifestJson(manifest, UpdateTarget::LinuxArm64AppImage, appImgArmInfo));
+    EXPECT_EQ(appImgArmInfo.assetName, std::string("XcitedStream-linux-aarch64.AppImage"));
+    EXPECT_EQ(appImgArmInfo.expectedSha256, std::string("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"));
 
     UpdateInfo macArmInfo;
     EXPECT_TRUE(AutoUpdater::parseManifestJson(manifest, UpdateTarget::MacOsArm64, macArmInfo));
