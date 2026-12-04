@@ -123,6 +123,50 @@ bool fileContainsCaseInsensitive(const std::string& path, const std::string& nee
 }
 #endif
 
+bool isSafeLinuxIfaceName(const std::string& name) {
+    if (name.empty() || name.size() > 32) return false;
+    for (unsigned char c : name) {
+        if (!std::isalnum(c) && c != '_' && c != '-' && c != '.') return false;
+    }
+    return true;
+}
+
+void probeLinuxWifiLink(const std::string& iface, uint64_t& outSpeedMbps, int& outSignalDbm) {
+    if (!isSafeLinuxIfaceName(iface)) return;
+    const std::string cmd = "iw dev " + iface + " link 2>/dev/null";
+    FILE* fp = ::popen(cmd.c_str(), "r");
+    if (!fp) return;
+
+    char lineBuf[256]{};
+    double bestMbps = 0.0;
+    while (std::fgets(lineBuf, sizeof(lineBuf), fp) != nullptr) {
+        const std::string line(lineBuf);
+        const std::string lower = toLowerCopy(line);
+        if (lower.find("bitrate:") != std::string::npos) {
+            auto pos = lower.find("bitrate:");
+            const char* numStart = line.c_str() + pos + 8;
+            char* endPtr = nullptr;
+            const double val = std::strtod(numStart, &endPtr);
+            if (val > bestMbps) {
+                bestMbps = val;
+            }
+        } else if (lower.find("signal:") != std::string::npos) {
+            auto pos = lower.find("signal:");
+            const char* numStart = line.c_str() + pos + 7;
+            char* endPtr = nullptr;
+            const long dbm = std::strtol(numStart, &endPtr, 10);
+            if (dbm < 0 && dbm > -120) {
+                outSignalDbm = static_cast<int>(dbm);
+            }
+        }
+    }
+    ::pclose(fp);
+
+    if (bestMbps >= 1.0) {
+        outSpeedMbps = static_cast<uint64_t>(std::llround(bestMbps));
+    }
+}
+
 bool isVirtualLinuxIface(const std::string& name) {
     const std::string lower = toLowerCopy(name);
     return lower == "lo" ||
@@ -535,6 +579,9 @@ NetworkProbeResult AutoTuner::probeNetwork(const AutoTuneInputs& inputs) {
                 }
             } catch (...) {}
         }
+        if (isWifi && net.linkSpeedMbps == 0) {
+            probeLinuxWifiLink(bestIface, net.linkSpeedMbps, net.wifiSignalDbm);
+        }
     }
 #endif
 
@@ -611,7 +658,13 @@ AutoTuneReport AutoTuner::computeRecommendations(const HostProbeResult& host,
                        (network.hasWebRtcStats && network.iceCandidateType == "relay");
     const double effJitterMs = network.hasWebRtcStats ? network.webrtcJitterMs : network.signalingJitterMs;
     const double effLossPct = network.hasWebRtcStats ? network.webrtcLossPct : network.signalingLossPct;
-    const bool highJitter = (effJitterMs > 8.0) || (effLossPct > 1.5);
+    // Note: when no live WebRTC stats exist yet on a local home LAN (!isWan), signaling probes hit
+    // Microsoft's cloud HTTPS endpoint (xboxlive.com) over the internet, where 8-25ms TLS jitter is
+    // normal and does NOT reflect local LAN Wi-Fi/Ethernet media jitter.
+    const bool highJitter = network.hasWebRtcStats
+                                ? ((effJitterMs > 8.0) || (effLossPct > 1.5))
+                                : (isWan ? ((effJitterMs > 12.0) || (effLossPct > 1.5))
+                                         : ((effJitterMs > 30.0) || (effLossPct > 20.0)));
     const bool gigabitWiredLan = !isWan && network.isWiredEthernet && (network.linkSpeedMbps == 0 || network.linkSpeedMbps >= 1000);
     const bool fastWifiLan = !isWan && network.isWifi && (network.linkSpeedMbps >= 300) && !highJitter;
 
@@ -836,8 +889,11 @@ AutoTuneReport AutoTuner::computeRecommendations(const HostProbeResult& host,
         cfg.video.enableRtxVsr = false;
         std::string casReason;
         if (isSteamFrame) {
+            cfg.video.vibrance = 0.14f;
+            cfg.video.contrastBoost = 0.08f;
+            cfg.video.theaterAmbientGlow = true;
             casReason = "Steam Frame Adreno GPU (Turnip/Zink) sharpens " + std::to_string(streamH) +
-                        "p theater video with FidelityFX CAS (0.65) for crisp text in VR.";
+                        "p theater video with FidelityFX CAS (0.65) + VR LCD contrast/vibrance & ambient glow.";
         } else if (isSteamDeckHandheld) {
             casReason = deckLabel + " RDNA2 APU sharpens supersampled " + std::to_string(streamH) +
                         "p -> 800p frames with FidelityFX CAS (0.65) at <0.2ms GPU cost.";

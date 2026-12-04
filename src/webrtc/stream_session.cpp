@@ -521,8 +521,14 @@ void StreamSession::runConnectSequence(StreamMode mode, XboxAuth* auth, std::str
                 }
             } else if (sessionState == "Failed" || sessionState == "Error") {
                 if (!stopRequested_.load()) {
-                    setState(SessionState::Error,
-                             err.empty() ? "Xbox session failed during provisioning." : ("Session failed: " + err));
+                    std::string msg = err.empty()
+                                          ? "Xbox session failed during provisioning."
+                                          : ("Session failed: " + err);
+                    if (err.find("ErrorCallingWNS") != std::string::npos ||
+                        err.find("WaitingForServerToRegister") != std::string::npos) {
+                        msg += " — Restart your Xbox console or toggle Settings -> Remote features off & on.";
+                    }
+                    setState(SessionState::Error, msg);
                 }
                 return;
             } else {

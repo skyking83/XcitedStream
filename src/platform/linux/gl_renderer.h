@@ -80,6 +80,7 @@ private:
         uint32_t program = 0;
         int locUvScaleOffset = -1;
         int locTexSizeAndCas = -1;
+        int locColorAndAmbient = -1;
         int locIsNv12 = -1;
         int locTexY = -1;
         int locTexUV = -1;

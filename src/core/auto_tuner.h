@@ -46,6 +46,7 @@ struct NetworkProbeResult {
     bool isWiredEthernet = false;
     bool isWifi = false;
     uint64_t linkSpeedMbps = 0;
+    int wifiSignalDbm = 0;            // e.g. -33 dBm on Linux iw; 0 when unavailable
     double signalingRttMs = 0.0;
     double signalingJitterMs = 0.0;
     double signalingLossPct = 0.0;

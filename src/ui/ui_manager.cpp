@@ -2301,6 +2301,9 @@ void UiManager::renderAutoTuneCard(UiViewState& viewState, const UiCallbacks& ca
             if (rep.network.linkSpeedMbps > 0) {
                 netL1 += " · " + std::to_string(rep.network.linkSpeedMbps) + " Mbps";
             }
+            if (rep.network.isWifi && rep.network.wifiSignalDbm < 0) {
+                netL1 += " (" + std::to_string(rep.network.wifiSignalDbm) + " dBm)";
+            }
             char netL2[96];
             if (rep.network.probeSucceeded) {
                 std::snprintf(netL2, sizeof(netL2), "Signaling %.1f ms · Jitter %.1f ms · Loss %.0f%%",
@@ -2597,7 +2600,69 @@ void UiManager::renderVideoSettingsCards(AppConfig& config, bool compact, bool& 
 
         drawHairlineDivider();
         ImGui::PushFont(fontSmall_);
-        ImGui::TextColored(kColTextMuted, handheldMode_ ? "Aspect Ratio Mode (16:10 Deck Screen)" : "Aspect Ratio Mode (3440x1440 Ultrawide)");
+        ImGui::TextColored(kColTextMuted, "Cinema Color & VR Immersion (Live GPU Grade)");
+        ImGui::PopFont();
+        {
+            ImGui::PushID("cinema_grade_presets");
+            const float gap = 6.0f * uiScale_;
+            const float btnW = (ImGui::GetContentRegionAvail().x - gap * 2.0f) / 3.0f;
+            const float btnH = compact ? 30.0f * uiScale_ : 28.0f;
+            if (fluentSecondaryButton("Neutral", ImVec2(btnW, btnH))) {
+                config.video.vibrance = 0.0f;
+                config.video.contrastBoost = 0.0f;
+                config.video.theaterAmbientGlow = false;
+                changed = true;
+            }
+            ImGui::SameLine(0.0f, gap);
+            if (fluentSecondaryButton("VR LCD Punch", ImVec2(btnW, btnH))) {
+                config.video.vibrance = 0.14f;
+                config.video.contrastBoost = 0.08f;
+                config.video.theaterAmbientGlow = true;
+                changed = true;
+            }
+            ImGui::SameLine(0.0f, gap);
+            if (fluentSecondaryButton("Vivid Cinema", ImVec2(btnW, btnH))) {
+                config.video.vibrance = 0.28f;
+                config.video.contrastBoost = 0.14f;
+                config.video.theaterAmbientGlow = true;
+                changed = true;
+            }
+            ImGui::PopID();
+        }
+        ImGui::Spacing();
+        {
+            const float startY = ImGui::GetCursorPosY();
+            ImGui::PushFont(fontSemibold_);
+            ImGui::TextUnformatted("Color Vibrance");
+            ImGui::PopFont();
+            if (!compact) {
+                ImGui::SameLine();
+                ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - sliderW, startY));
+            }
+            if (fluentSliderFloat("##vid_vibrance", &config.video.vibrance, 0.0f, 0.50f, "%.2f", sliderW)) {
+                changed = true;
+            }
+        }
+        {
+            const float startY = ImGui::GetCursorPosY();
+            ImGui::PushFont(fontSemibold_);
+            ImGui::TextUnformatted("Contrast / Black Punch");
+            ImGui::PopFont();
+            if (!compact) {
+                ImGui::SameLine();
+                ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - sliderW, startY));
+            }
+            if (fluentSliderFloat("##vid_contrast", &config.video.contrastBoost, 0.0f, 0.25f, "%.2f", sliderW)) {
+                changed = true;
+            }
+        }
+        toggleRow("##theater_ambilight", "Theater Ambient Glow (Ambilight)",
+                  "Soft live edge-color glow in pillarbox/letterbox margins (ideal for VR theater & 16:10).",
+                  &config.video.theaterAmbientGlow);
+
+        drawHairlineDivider();
+        ImGui::PushFont(fontSmall_);
+        ImGui::TextColored(kColTextMuted, handheldMode_ ? "Aspect Ratio Mode (SteamOS / VR Theater)" : "Aspect Ratio Mode (3440x1440 Ultrawide)");
         ImGui::PopFont();
         const char* aspectItems[] = { "16:9 Fit", "Stretch", handheldMode_ ? "16:10 Fill" : "21:9 Crop", "Custom" };
         int aspectIdx = static_cast<int>(config.video.aspectMode);
@@ -3212,14 +3277,15 @@ void UiManager::renderPerfHud(const AppConfig& /*config*/, const UiViewState& vi
         ImGui::PushFont(fontSmall_);
         ImGui::SameLine(0.0f, 10.0f);
 #ifdef _WIN32
-        const char* hwDecLabel = s.hardwareDecodeActive ? "NVDEC" : "SW";
+        const char* defaultHwLabel = s.hardwareDecodeActive ? "NVDEC" : "SW";
 #elif defined(__APPLE__)
-        const char* hwDecLabel = s.hardwareDecodeActive ? "VTB" : "SW";
+        const char* defaultHwLabel = s.hardwareDecodeActive ? "VTB" : "SW";
 #elif defined(__aarch64__) || defined(__arm64__)
-        const char* hwDecLabel = s.hardwareDecodeActive ? "V4L2" : "SW";
+        const char* defaultHwLabel = s.hardwareDecodeActive ? "IRIS V4L2" : "SW";
 #else
-        const char* hwDecLabel = s.hardwareDecodeActive ? "VA-API" : "SW";
+        const char* defaultHwLabel = s.hardwareDecodeActive ? "VA-API" : "SW";
 #endif
+        const char* hwDecLabel = !s.hardwareDecoderName.empty() ? s.hardwareDecoderName.c_str() : defaultHwLabel;
         drawPillBadge(hwDecLabel,
                       s.hardwareDecodeActive ? ImVec4(0.086f, 0.639f, 0.290f, 0.25f) : ImVec4(0.60f, 0.36f, 0.08f, 0.35f),
                       s.hardwareDecodeActive ? kColEmeraldHi : kColWarn);
@@ -3466,12 +3532,13 @@ void UiManager::renderInStreamDrawer(AppConfig& config, UiViewState& viewState, 
                         ImGui::SameLine(0.0f, 10.0f);
                         ImGui::PushFont(fontSmall_);
 #ifdef __APPLE__
-                        const char* drawerHwBadge = s.hardwareDecodeActive ? "VideoToolbox HW" : "SW Decode";
+                        const char* defaultDrawerHwBadge = s.hardwareDecodeActive ? "VideoToolbox HW" : "SW Decode";
 #elif defined(__aarch64__) || defined(__arm64__)
-                        const char* drawerHwBadge = s.hardwareDecodeActive ? "V4L2 HW" : "SW Decode";
+                        const char* defaultDrawerHwBadge = s.hardwareDecodeActive ? "IRIS V4L2 HW" : "SW Decode";
 #else
-                        const char* drawerHwBadge = s.hardwareDecodeActive ? "VA-API HW" : "SW Decode";
+                        const char* defaultDrawerHwBadge = s.hardwareDecodeActive ? "VA-API HW" : "SW Decode";
 #endif
+                        const char* drawerHwBadge = !s.hardwareDecoderName.empty() ? s.hardwareDecoderName.c_str() : defaultDrawerHwBadge;
                         drawPillBadge(drawerHwBadge,
                                       s.hardwareDecodeActive ? kColEmeraldTint : ImVec4(0.60f, 0.36f, 0.08f, 0.30f),
                                       s.hardwareDecodeActive ? kColEmeraldHi : kColWarn);

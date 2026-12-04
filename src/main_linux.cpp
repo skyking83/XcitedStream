@@ -942,8 +942,13 @@ int main(int argc, char** argv) {
 
     const bool gameMode = isSteamDeckGameMode();
     const bool startFullscreen = gameMode || app->cli.fullscreen || app->config.startFullscreen;
+#if defined(__aarch64__) || defined(__arm64__)
+    const uint32_t initW = gameMode ? 1920u : 1440u;
+    const uint32_t initH = gameMode ? 1080u : 860u;
+#else
     const uint32_t initW = gameMode ? 1280u : 1440u;
     const uint32_t initH = gameMode ? 800u : 860u;
+#endif
 
     if (gameMode) {
         LOG_INFO("App", "SteamOS Game Mode / Gamescope detected — launching fullscreen.");
@@ -1232,6 +1237,7 @@ int main(int argc, char** argv) {
             stats.videoWidth = app->lastVideoWidth;
             stats.videoHeight = app->lastVideoHeight;
             stats.hardwareDecodeActive = app->lastHardwareDecode;
+            stats.hardwareDecoderName = app->decoder.shortBadgeName();
         }
 
         const auto nowTp = std::chrono::steady_clock::now();

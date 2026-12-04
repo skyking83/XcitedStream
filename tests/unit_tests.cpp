@@ -78,6 +78,9 @@ void testConfigRoundTripAndCli() {
     cfg.video.maxBitrateKbps = 35000;
     cfg.video.upscaler = UpscalerMode::FidelityFXCAS;
     cfg.video.casSharpness = 0.72f;
+    cfg.video.vibrance = 0.14f;
+    cfg.video.contrastBoost = 0.08f;
+    cfg.video.theaterAmbientGlow = true;
     cfg.audio.exclusiveMode = true;
     cfg.input.pollingRateHz = 125;
 
@@ -87,6 +90,9 @@ void testConfigRoundTripAndCli() {
     EXPECT_EQ(loaded.video.maxBitrateKbps, 35000u);
     EXPECT_EQ(loaded.video.upscaler, UpscalerMode::FidelityFXCAS);
     EXPECT_TRUE(std::fabs(loaded.video.casSharpness - 0.72f) < 0.001f);
+    EXPECT_TRUE(std::fabs(loaded.video.vibrance - 0.14f) < 0.001f);
+    EXPECT_TRUE(std::fabs(loaded.video.contrastBoost - 0.08f) < 0.001f);
+    EXPECT_EQ(loaded.video.theaterAmbientGlow, true);
     EXPECT_EQ(loaded.audio.exclusiveMode, true);
     std::filesystem::remove(tmpPath);
 
@@ -404,9 +410,10 @@ void testAutoTunerScenarios() {
 
         NetworkProbeResult net{};
         net.isWifi = true;
-        net.linkSpeedMbps = 1200;
-        net.signalingRttMs = 11.0;
-        net.signalingJitterMs = 0.9;
+        net.linkSpeedMbps = 1081;
+        net.wifiSignalDbm = -33;
+        net.signalingRttMs = 18.0;
+        net.signalingJitterMs = 12.5; // Normal internet HTTPS signaling jitter must NOT downgrade local home LAN
         net.probeSucceeded = true;
 
         auto rep = AutoTuner::computeRecommendations(host, client, net, base);
@@ -415,6 +422,8 @@ void testAutoTunerScenarios() {
         EXPECT_EQ(rep.recommendedConfig.video.resolution, ResolutionTier::Res1440p);
         EXPECT_EQ(rep.recommendedConfig.video.maxBitrateKbps, 35000u);
         EXPECT_EQ(rep.recommendedConfig.video.upscaler, UpscalerMode::FidelityFXCAS);
+        EXPECT_EQ(rep.recommendedConfig.video.theaterAmbientGlow, true);
+        EXPECT_TRUE(rep.recommendedConfig.video.vibrance > 0.10f);
         EXPECT_EQ(rep.recommendedConfig.video.allowTearing, true);
         EXPECT_EQ(rep.recommendedConfig.video.vsync, false);
         EXPECT_EQ(rep.summaryTier, std::string("Steam Frame Theater 1440p60"));

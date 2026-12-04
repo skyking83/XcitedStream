@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -11,6 +12,8 @@ struct AVFrame;
 struct AVPacket;
 
 namespace xcited {
+
+class V4l2M2mH264Decoder;
 
 struct LinuxDecodedFrame {
     uint32_t width = 0;
@@ -49,17 +52,20 @@ public:
     bool isHardwareAccelerated() const { return hwAccel_; }
     std::string lastError() const { return lastError_; }
     std::string decoderDescription() const;
+    std::string shortBadgeName() const;
 
 private:
     enum class HwBackend {
         None,
         VideoToolbox,
         Vaapi,
+        V4l2Direct,
         V4l2M2m,
     };
 
     bool openCodecContext(HwBackend preferredBackend, uint32_t width, uint32_t height);
     bool openVideoToolboxOrVaapi(HwBackend backend, uint32_t width, uint32_t height);
+    bool openV4l2Direct(uint32_t width, uint32_t height);
     bool openV4l2M2m(uint32_t width, uint32_t height);
     bool openSoftware(uint32_t width, uint32_t height);
     bool fallbackToSoftware();
@@ -69,6 +75,7 @@ private:
                             bool hardwareDecoded,
                             LinuxDecodedFrame& outFrame);
 
+    std::unique_ptr<V4l2M2mH264Decoder> v4l2Direct_;
     AVBufferRef* hwDeviceCtx_ = nullptr;
     AVCodecContext* ctx_ = nullptr;
     AVPacket* packet_ = nullptr;

@@ -1,4 +1,5 @@
 #include "platform/linux/vaapi_decoder.h"
+#include "platform/linux/v4l2_m2m_decoder.h"
 #include "core/logger.h"
 
 extern "C" {
@@ -211,6 +212,29 @@ bool VaapiH264Decoder::openVideoToolboxOrVaapi(HwBackend backend, uint32_t width
     return true;
 }
 
+bool VaapiH264Decoder::openV4l2Direct(uint32_t width, uint32_t height) {
+#ifdef __APPLE__
+    (void)width;
+    (void)height;
+    return false;
+#else
+    auto dec = std::make_unique<V4l2M2mH264Decoder>();
+    if (!dec->init(width, height)) {
+        LOG_INFO("VaapiDecoder", "Direct V4L2 M2M decoder unavailable: " + dec->lastError());
+        return false;
+    }
+    hwDeviceLabel_ = dec->driverName().empty() ? dec->devicePath() : dec->driverName();
+    v4l2Direct_ = std::move(dec);
+    hwAccel_ = true;
+    hwBackend_ = HwBackend::V4l2Direct;
+    consecutiveV4l2Errors_ = 0;
+    LOG_INFO("VaapiDecoder",
+             "Initialized H.264 decoder: " + decoderDescription() +
+             " (initial " + std::to_string(width) + "x" + std::to_string(height) + ")");
+    return true;
+#endif
+}
+
 bool VaapiH264Decoder::openV4l2M2m(uint32_t width, uint32_t height) {
 #ifdef __APPLE__
     (void)width;
@@ -309,7 +333,13 @@ bool VaapiH264Decoder::openCodecContext(HwBackend preferredBackend, uint32_t wid
             LOG_INFO("VaapiDecoder", "XCITED_HWDEC=sw override active; using software H.264 decoder.");
             return openSoftware(width, height);
         }
-        if (mode == "v4l2m2m" || mode == "v4l2") {
+        if (mode == "iris" || mode == "v4l2direct" || mode == "v4l2") {
+            if (openV4l2Direct(width, height)) return true;
+            if (openV4l2M2m(width, height)) return true;
+            LOG_WARN("VaapiDecoder", "XCITED_HWDEC=v4l2 unavailable; falling back to software.");
+            return openSoftware(width, height);
+        }
+        if (mode == "v4l2m2m") {
             if (openV4l2M2m(width, height)) return true;
             LOG_WARN("VaapiDecoder", "XCITED_HWDEC=v4l2m2m unavailable; falling back to software.");
             return openSoftware(width, height);
@@ -326,17 +356,24 @@ bool VaapiH264Decoder::openCodecContext(HwBackend preferredBackend, uint32_t wid
         return true;
     }
 #elif defined(__aarch64__) || defined(__arm64__)
-    // ARM64 Linux (e.g. Steam Frame Snapdragon 8 Gen 3 qcom-iris): prefer V4L2 M2M, then VA-API
-    if (preferredBackend == HwBackend::V4l2M2m) {
-        if (openV4l2M2m(width, height)) return true;
+    // ARM64 Linux (e.g. Steam Frame Snapdragon 8 Gen 3 qcom-iris):
+    // prefer Direct V4L2 M2M (handles V4L2_EVENT_SOURCE_CHANGE cleanly on Linux 7.2 iris_driver),
+    // then VA-API, then FFmpeg h264_v4l2m2m.
+    if (preferredBackend == HwBackend::V4l2Direct || preferredBackend == HwBackend::V4l2M2m) {
+        if (openV4l2Direct(width, height)) return true;
         if (openVideoToolboxOrVaapi(HwBackend::Vaapi, width, height)) return true;
+        if (openV4l2M2m(width, height)) return true;
     } else {
         if (openVideoToolboxOrVaapi(HwBackend::Vaapi, width, height)) return true;
+        if (openV4l2Direct(width, height)) return true;
         if (openV4l2M2m(width, height)) return true;
     }
 #else
-    // x86_64 Linux (Steam Deck, Bazzite, Desktop): prefer VA-API, then V4L2 M2M
+    // x86_64 Linux (Steam Deck, Bazzite, Desktop): prefer VA-API, then Direct V4L2 M2M
     if (openVideoToolboxOrVaapi(HwBackend::Vaapi, width, height)) {
+        return true;
+    }
+    if (openV4l2Direct(width, height)) {
         return true;
     }
     if (openV4l2M2m(width, height)) {
@@ -355,6 +392,10 @@ bool VaapiH264Decoder::fallbackToSoftware() {
     }
     hwFallbackAttempted_ = true;
     LOG_WARN("VaapiDecoder", lastError_ + " — switching to software H.264 decoder.");
+    if (v4l2Direct_) {
+        v4l2Direct_->shutdown();
+        v4l2Direct_.reset();
+    }
     if (ctx_) {
         avcodec_free_context(&ctx_);
     }
@@ -379,7 +420,7 @@ bool VaapiH264Decoder::init(uint32_t width, uint32_t height) {
 #ifdef __APPLE__
     constexpr HwBackend kDefaultBackend = HwBackend::VideoToolbox;
 #elif defined(__aarch64__) || defined(__arm64__)
-    constexpr HwBackend kDefaultBackend = HwBackend::V4l2M2m;
+    constexpr HwBackend kDefaultBackend = HwBackend::V4l2Direct;
 #else
     constexpr HwBackend kDefaultBackend = HwBackend::Vaapi;
 #endif
@@ -463,7 +504,26 @@ bool VaapiH264Decoder::extractFramePlanes(const AVFrame* srcFrame,
 }
 
 bool VaapiH264Decoder::decode(const uint8_t* annexB, size_t size, uint64_t ts100ns, LinuxDecodedFrame& outFrame) {
-    if (!ctx_ || !packet_ || !hwFrame_ || !swFrame_ || !annexB || size == 0) {
+    if (!annexB || size == 0) {
+        return false;
+    }
+
+    if (hwBackend_ == HwBackend::V4l2Direct && v4l2Direct_) {
+        if (v4l2Direct_->decode(annexB, size, ts100ns, outFrame)) {
+            consecutiveV4l2Errors_ = 0;
+            return true;
+        }
+        if (!v4l2Direct_->lastError().empty()) {
+            lastError_ = v4l2Direct_->lastError();
+            ++consecutiveV4l2Errors_;
+            if (consecutiveV4l2Errors_ >= 15 && fallbackToSoftware()) {
+                return decode(annexB, size, ts100ns, outFrame);
+            }
+        }
+        return false;
+    }
+
+    if (!ctx_ || !packet_ || !hwFrame_ || !swFrame_) {
         return false;
     }
 
@@ -572,12 +632,19 @@ bool VaapiH264Decoder::decode(const uint8_t* annexB, size_t size, uint64_t ts100
 }
 
 void VaapiH264Decoder::flush() {
+    if (v4l2Direct_) {
+        v4l2Direct_->flush();
+    }
     if (ctx_) {
         avcodec_flush_buffers(ctx_);
     }
 }
 
 void VaapiH264Decoder::shutdown() {
+    if (v4l2Direct_) {
+        v4l2Direct_->shutdown();
+        v4l2Direct_.reset();
+    }
     if (swFrame_) {
         av_frame_free(&swFrame_);
     }
@@ -586,6 +653,10 @@ void VaapiH264Decoder::shutdown() {
     }
     if (packet_) {
         av_packet_free(&packet_);
+    }
+    if (v4l2Direct_) {
+        v4l2Direct_->shutdown();
+        v4l2Direct_.reset();
     }
     if (ctx_) {
         avcodec_free_context(&ctx_);
@@ -605,6 +676,8 @@ std::string VaapiH264Decoder::decoderDescription() const {
         switch (hwBackend_) {
             case HwBackend::VideoToolbox:
                 return "FFmpeg H.264 VideoToolbox (Apple Hardware)";
+            case HwBackend::V4l2Direct:
+                return v4l2Direct_ ? v4l2Direct_->description() : "Direct V4L2 M2M (Hardware)";
             case HwBackend::V4l2M2m:
                 return "FFmpeg H.264 V4L2 M2M (Hardware)";
             case HwBackend::Vaapi:
@@ -614,6 +687,28 @@ std::string VaapiH264Decoder::decoderDescription() const {
         }
     }
     return "FFmpeg H.264 Software (" + std::to_string(kSwSliceThreads) + "-thread slice)";
+}
+
+std::string VaapiH264Decoder::shortBadgeName() const {
+    if (!hwAccel_) {
+        return "SW";
+    }
+    switch (hwBackend_) {
+        case HwBackend::VideoToolbox:
+            return "VTB";
+        case HwBackend::V4l2Direct:
+            if (hwDeviceLabel_.find("iris") != std::string::npos) {
+                return "IRIS V4L2";
+            }
+            return "V4L2 HW";
+        case HwBackend::V4l2M2m:
+            return "V4L2";
+        case HwBackend::Vaapi:
+            return "VA-API";
+        case HwBackend::None:
+            break;
+    }
+    return "SW";
 }
 
 } // namespace xcited

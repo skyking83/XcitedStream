@@ -225,6 +225,7 @@ else()
     add_library(xcited_core STATIC
         ${XCITED_COMMON_SOURCES}
         src/platform/linux/vaapi_decoder.cpp
+        src/platform/linux/v4l2_m2m_decoder.cpp
         src/platform/linux/gl_renderer.cpp
         src/platform/linux/sdl_audio_engine.cpp
         src/platform/linux/sdl_input_manager.cpp

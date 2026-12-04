@@ -117,7 +117,8 @@ out vec4 FragColor;
 uniform sampler2D uTexY;
 uniform sampler2D uTexUV;
 uniform sampler2D uTexV;
-uniform vec4 uTexSizeAndCas; // xy = video size, z = CAS sharpness [0..1]
+uniform vec4 uTexSizeAndCas;     // xy = video size, z = CAS sharpness [0..1]
+uniform vec4 uColorAndAmbient;   // x = vibrance [0..0.5], y = contrast [0..0.25], z = ambientGlow [0|1]
 uniform int uIsNv12;
 
 vec3 sampleYuvRgb(vec2 uv) {
@@ -145,15 +146,51 @@ vec3 sampleYuvRgb(vec2 uv) {
     );
     return clamp(rgb, 0.0, 1.0);
 }
+
+// Cinema Picture Grade: non-clipping smart vibrance + smooth S-curve contrast punch (great for VR LCD pancake optics)
+vec3 applyCinemaGrade(vec3 rgb) {
+    float vibrance = uColorAndAmbient.x;
+    float contrast = uColorAndAmbient.y;
+    if (contrast > 1e-4) {
+        vec3 scurve = rgb * rgb * (3.0 - 2.0 * rgb);
+        rgb = mix(rgb, scurve, clamp(contrast * 2.2, 0.0, 0.65));
+    }
+    if (vibrance > 1e-4) {
+        float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+        float maxC = max(rgb.r, max(rgb.g, rgb.b));
+        float minC = min(rgb.r, min(rgb.g, rgb.b));
+        float sat = maxC - minC;
+        float boost = vibrance * (1.0 - sat);
+        rgb = mix(vec3(luma), rgb, 1.0 + boost);
+    }
+    return clamp(rgb, 0.0, 1.0);
+}
+
+// GPU Theater Ambient Glow (Ambilight): ultra-low-cost soft edge-color glow in letterbox/pillarbox margins
+vec4 sampleBorderColor(vec2 uv) {
+    if (uColorAndAmbient.z < 0.5) {
+        return vec4(0.0, 0.0, 0.0, 1.0);
+    }
+    vec2 clamped = clamp(uv, vec2(0.02), vec2(0.98));
+    float dist = length(uv - clamped);
+    vec2 spread = vec2(0.045, 0.045);
+    vec3 c0 = sampleYuvRgb(clamp(clamped + vec2(-spread.x, -spread.y), vec2(0.01), vec2(0.99)));
+    vec3 c1 = sampleYuvRgb(clamp(clamped + vec2( spread.x, -spread.y), vec2(0.01), vec2(0.99)));
+    vec3 c2 = sampleYuvRgb(clamp(clamped + vec2(-spread.x,  spread.y), vec2(0.01), vec2(0.99)));
+    vec3 c3 = sampleYuvRgb(clamp(clamped + vec2( spread.x,  spread.y), vec2(0.01), vec2(0.99)));
+    vec3 avg = (c0 + c1 + c2 + c3) * 0.25;
+    float falloff = exp(-dist * 5.5) * 0.34;
+    return vec4(applyCinemaGrade(avg) * falloff, 1.0);
+}
 )GLSL";
 
 constexpr const char* kBilinearFragmentShaderGlsl = R"GLSL(
 void main() {
     if (vUv.x < 0.0 || vUv.x > 1.0 || vUv.y < 0.0 || vUv.y > 1.0) {
-        FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+        FragColor = sampleBorderColor(vUv);
         return;
     }
-    FragColor = vec4(sampleYuvRgb(vUv), 1.0);
+    FragColor = vec4(applyCinemaGrade(sampleYuvRgb(vUv)), 1.0);
 }
 )GLSL";
 
@@ -175,7 +212,7 @@ float lanczos3Weight(float x) {
 
 void main() {
     if (vUv.x < 0.0 || vUv.x > 1.0 || vUv.y < 0.0 || vUv.y > 1.0) {
-        FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+        FragColor = sampleBorderColor(vUv);
         return;
     }
 
@@ -220,7 +257,7 @@ void main() {
     vec3 result = accum / max(weightSum, 1e-5);
     vec3 clamped = clamp(result, minNeighbor, maxNeighbor);
     result = clamp(mix(result, clamped, 0.70), 0.0, 1.0);
-    FragColor = vec4(result, 1.0);
+    FragColor = vec4(applyCinemaGrade(result), 1.0);
 }
 )GLSL";
 
@@ -232,7 +269,7 @@ vec3 sampleClamped(vec2 uv, vec2 halfTexel) {
 
 void main() {
     if (vUv.x < 0.0 || vUv.x > 1.0 || vUv.y < 0.0 || vUv.y > 1.0) {
-        FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+        FragColor = sampleBorderColor(vUv);
         return;
     }
 
@@ -243,7 +280,7 @@ void main() {
 
     vec3 e = sampleClamped(vUv, halfTexel);
     if (sharpness <= 1e-4) {
-        FragColor = vec4(e, 1.0);
+        FragColor = vec4(applyCinemaGrade(e), 1.0);
         return;
     }
 
@@ -273,7 +310,7 @@ void main() {
 
     vec3 rcpWeightRGB = 1.0 / (vec3(1.0) + 4.0 * wRGB);
     vec3 outColor = clamp(((b + d + f + h) * wRGB + e) * rcpWeightRGB, 0.0, 1.0);
-    FragColor = vec4(outColor, 1.0);
+    FragColor = vec4(applyCinemaGrade(outColor), 1.0);
 }
 )GLSL";
 
@@ -418,6 +455,7 @@ bool GlRenderer::buildProgram(const char* fragSrc, const char* label, ShaderProg
     outProg.program = prog;
     outProg.locUvScaleOffset = g_gl.GetUniformLocation(prog, "uUvScaleOffset");
     outProg.locTexSizeAndCas = g_gl.GetUniformLocation(prog, "uTexSizeAndCas");
+    outProg.locColorAndAmbient = g_gl.GetUniformLocation(prog, "uColorAndAmbient");
     outProg.locIsNv12 = g_gl.GetUniformLocation(prog, "uIsNv12");
     outProg.locTexY = g_gl.GetUniformLocation(prog, "uTexY");
     outProg.locTexUV = g_gl.GetUniformLocation(prog, "uTexUV");
@@ -880,6 +918,13 @@ void GlRenderer::drawVideoQuad(uint32_t targetW,
                        static_cast<float>(videoW_),
                        static_cast<float>(videoH_),
                        std::clamp(settings.casSharpness, 0.0f, 1.0f),
+                       0.0f);
+    }
+    if (activeProg->locColorAndAmbient >= 0) {
+        g_gl.Uniform4f(activeProg->locColorAndAmbient,
+                       flipVertical ? 0.0f : std::clamp(settings.vibrance, 0.0f, 0.50f),
+                       flipVertical ? 0.0f : std::clamp(settings.contrastBoost, 0.0f, 0.25f),
+                       (!flipVertical && settings.theaterAmbientGlow) ? 1.0f : 0.0f,
                        0.0f);
     }
     if (activeProg->locIsNv12 >= 0) {

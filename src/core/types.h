@@ -55,6 +55,9 @@ struct VideoSettings {
 
     UpscalerMode upscaler = UpscalerMode::FidelityFXCAS;
     float casSharpness = 0.65f;       // 0.0 - 1.0
+    float vibrance = 0.0f;            // 0.0 - 0.50 smart non-clipping saturation lift (great for VR LCD panels)
+    float contrastBoost = 0.0f;       // 0.0 - 0.25 gentle S-curve black-level/contrast punch
+    bool theaterAmbientGlow = false;  // GPU Ambilight soft edge glow in letterbox/pillarbox margins
     bool enableRtxVsr = false;        // D3D11 VideoProcessor NVIDIA RTX VSR extension
     int rtxVsrQuality = 3;            // 1..4
 
@@ -183,6 +186,7 @@ struct StreamStats {
     bool unorderedInputActive = false;
     std::string iceCandidateType;     // "host", "srflx", "relay"
     std::string codecName = "H.264";
+    std::string hardwareDecoderName;  // e.g. "IRIS V4L2", "VA-API", "VTB", "NVDEC", "SW"
 };
 
 enum class SessionState {

@@ -221,6 +221,9 @@ AppConfig ConfigManager::load(const std::string& path) {
             cfg.video.keyframeIntervalSec = v.value("keyframeIntervalSec", cfg.video.keyframeIntervalSec);
             cfg.video.upscaler = static_cast<UpscalerMode>(v.value("upscaler", static_cast<int>(cfg.video.upscaler)));
             cfg.video.casSharpness = v.value("casSharpness", cfg.video.casSharpness);
+            cfg.video.vibrance = v.value("vibrance", cfg.video.vibrance);
+            cfg.video.contrastBoost = v.value("contrastBoost", cfg.video.contrastBoost);
+            cfg.video.theaterAmbientGlow = v.value("theaterAmbientGlow", cfg.video.theaterAmbientGlow);
             cfg.video.enableRtxVsr = v.value("enableRtxVsr", cfg.video.enableRtxVsr);
             cfg.video.rtxVsrQuality = v.value("rtxVsrQuality", cfg.video.rtxVsrQuality);
             cfg.video.aspectMode = static_cast<AspectRatioMode>(v.value("aspectMode", static_cast<int>(cfg.video.aspectMode)));
@@ -316,6 +319,9 @@ bool ConfigManager::save(const AppConfig& cfg, const std::string& path) {
             {"keyframeIntervalSec", cfg.video.keyframeIntervalSec},
             {"upscaler", static_cast<int>(cfg.video.upscaler)},
             {"casSharpness", cfg.video.casSharpness},
+            {"vibrance", cfg.video.vibrance},
+            {"contrastBoost", cfg.video.contrastBoost},
+            {"theaterAmbientGlow", cfg.video.theaterAmbientGlow},
             {"enableRtxVsr", cfg.video.enableRtxVsr},
             {"rtxVsrQuality", cfg.video.rtxVsrQuality},
             {"aspectMode", static_cast<int>(cfg.video.aspectMode)},
