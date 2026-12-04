@@ -79,35 +79,47 @@ std::wstring extractHostFromUrl(const std::string& url) {
 }
 #elif !defined(__APPLE__)
 std::string readTrimmedSysfs(const std::string& path) {
-    std::ifstream ifs(path, std::ios::binary);
-    if (!ifs.is_open()) return {};
-    std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-    // Device-tree files often contain NUL separators/terminators; normalize to spaces
-    for (char& ch : content) {
-        if (ch == '\0') ch = ' ';
+    try {
+        std::ifstream ifs(path, std::ios::binary);
+        if (!ifs.is_open()) return {};
+        char buf[1024]{};
+        ifs.read(buf, sizeof(buf));
+        const std::streamsize n = ifs.gcount();
+        if (n <= 0) return {};
+        std::string content(buf, static_cast<size_t>(n));
+        // Device-tree files often contain NUL separators/terminators; normalize to spaces
+        for (char& ch : content) {
+            if (ch == '\0') ch = ' ';
+        }
+        auto nl = content.find('\n');
+        if (nl != std::string::npos) {
+            content.resize(nl);
+        }
+        while (!content.empty() &&
+               (content.back() == '\n' || content.back() == '\r' || content.back() == ' ' || content.back() == '\t')) {
+            content.pop_back();
+        }
+        return content;
+    } catch (...) {
+        return {};
     }
-    auto nl = content.find('\n');
-    if (nl != std::string::npos) {
-        content.resize(nl);
-    }
-    while (!content.empty() &&
-           (content.back() == '\n' || content.back() == '\r' || content.back() == ' ' || content.back() == '\t')) {
-        content.pop_back();
-    }
-    return content;
 }
 
 #if defined(__aarch64__) || defined(__arm64__)
 bool fileContainsCaseInsensitive(const std::string& path, const std::string& needleLower) {
-    std::ifstream ifs(path);
-    if (!ifs.is_open()) return false;
-    std::string line;
-    while (std::getline(ifs, line)) {
-        if (toLowerCopy(line).find(needleLower) != std::string::npos) {
-            return true;
+    try {
+        std::ifstream ifs(path);
+        if (!ifs.is_open()) return false;
+        std::string line;
+        while (std::getline(ifs, line)) {
+            if (toLowerCopy(line).find(needleLower) != std::string::npos) {
+                return true;
+            }
         }
+        return false;
+    } catch (...) {
+        return false;
     }
-    return false;
 }
 #endif
 
