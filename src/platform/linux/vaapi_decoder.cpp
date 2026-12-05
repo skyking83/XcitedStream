@@ -102,6 +102,11 @@ void copyPlaneRows(uint8_t* dst,
     }
     if (srcLinesize >= 0) {
         const auto stride = static_cast<size_t>(srcLinesize);
+        // Contiguous fast path: single NEON/AVX2 bulk memcpy instead of 1080+ row calls
+        if (stride == dstStride && dstStride == rowBytes) {
+            std::memcpy(dst, src, static_cast<size_t>(rowBytes) * rows);
+            return;
+        }
         for (uint32_t y = 0; y < rows; ++y) {
             std::memcpy(dst + static_cast<size_t>(y) * dstStride,
                         src + static_cast<size_t>(y) * stride,
@@ -432,7 +437,8 @@ bool VaapiH264Decoder::init(uint32_t width, uint32_t height) {
     packet_ = av_packet_alloc();
     hwFrame_ = av_frame_alloc();
     swFrame_ = av_frame_alloc();
-    if (!packet_ || !hwFrame_ || !swFrame_) {
+    recvFrame_ = av_frame_alloc();
+    if (!packet_ || !hwFrame_ || !swFrame_ || !recvFrame_) {
         lastError_ = "Failed to allocate FFmpeg AVPacket / AVFrame structures.";
         shutdown();
         return false;
@@ -564,23 +570,18 @@ bool VaapiH264Decoder::decode(const uint8_t* annexB, size_t size, uint64_t ts100
     bool gotAnyFrame = false;
     bool receiveFatalErr = false;
     while (true) {
-        AVFrame* tempFrame = av_frame_alloc();
-        if (!tempFrame) {
-            break;
-        }
-        const int recvErr = avcodec_receive_frame(ctx_, tempFrame);
+        av_frame_unref(recvFrame_);
+        const int recvErr = avcodec_receive_frame(ctx_, recvFrame_);
         if (recvErr == 0) {
             // Guard against zero-byte / empty V4L2 M2M capture buffers on resolution change or reset
-            if (tempFrame->width > 0 && tempFrame->height > 0 &&
-                (tempFrame->format == kTargetHwPixFmt || tempFrame->data[0] != nullptr)) {
+            if (recvFrame_->width > 0 && recvFrame_->height > 0 &&
+                (recvFrame_->format == kTargetHwPixFmt || recvFrame_->data[0] != nullptr)) {
                 av_frame_unref(hwFrame_);
-                av_frame_move_ref(hwFrame_, tempFrame);
+                av_frame_move_ref(hwFrame_, recvFrame_);
                 gotAnyFrame = true;
                 consecutiveV4l2Errors_ = 0;
             }
-            av_frame_free(&tempFrame);
         } else {
-            av_frame_free(&tempFrame);
             if (recvErr != AVERROR(EAGAIN) && recvErr != AVERROR_EOF) {
                 lastError_ = "avcodec_receive_frame failed: " + avErrToString(recvErr);
                 receiveFatalErr = true;
@@ -645,6 +646,9 @@ void VaapiH264Decoder::shutdown() {
         v4l2Direct_->shutdown();
         v4l2Direct_.reset();
     }
+    if (recvFrame_) {
+        av_frame_free(&recvFrame_);
+    }
     if (swFrame_) {
         av_frame_free(&swFrame_);
     }
@@ -653,10 +657,6 @@ void VaapiH264Decoder::shutdown() {
     }
     if (packet_) {
         av_packet_free(&packet_);
-    }
-    if (v4l2Direct_) {
-        v4l2Direct_->shutdown();
-        v4l2Direct_.reset();
     }
     if (ctx_) {
         avcodec_free_context(&ctx_);

@@ -160,7 +160,10 @@ struct AppContext {
         videoDecodeThread = std::thread([this]() {
             const HRESULT thrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
             DWORD mmcssIdx = 0;
-            HANDLE mmcssHandle = AvSetMmThreadCharacteristicsW(L"Playback", &mmcssIdx);
+            HANDLE mmcssHandle = AvSetMmThreadCharacteristicsW(L"Games", &mmcssIdx);
+            if (mmcssHandle) {
+                AvSetMmThreadPriority(mmcssHandle, AVRT_PRIORITY_HIGH);
+            }
 
             while (videoThreadRunning.load()) {
                 AssembledVideoFrame frame;
@@ -1358,6 +1361,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR lpCm
         app->startUpdateCheckAsync(true, false, 1500);
     }
 
+    // Register main D3D11 render thread with Windows MMCSS "Games" class for jitter-free frame pacing
+    DWORD renderMmcssIdx = 0;
+    HANDLE renderMmcssHandle = AvSetMmThreadCharacteristicsW(L"Games", &renderMmcssIdx);
+    if (renderMmcssHandle) {
+        AvSetMmThreadPriority(renderMmcssHandle, AVRT_PRIORITY_HIGH);
+    }
+
     // Main non-blocking 60+ fps Win32 / D3D11 / ImGui render loop
     auto fpsWindowStart = std::chrono::steady_clock::now();
     uint64_t fpsFramesAtStart = 0;
@@ -1408,6 +1418,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR lpCm
             stats.videoHeight = app->lastVideoHeight;
             stats.hardwareDecodeActive = app->lastHardwareDecode;
         }
+        stats.hardwareDecoderName = stats.hardwareDecodeActive ? "NVDEC/DXVA" : "SW";
 
         const auto nowTp = std::chrono::steady_clock::now();
         const double elapsedSec = std::chrono::duration<double>(nowTp - fpsWindowStart).count();
@@ -1474,6 +1485,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR lpCm
     app->decoder.shutdown();
     app->renderer.shutdown();
     app.reset();
+
+    if (renderMmcssHandle) {
+        AvRevertMmThreadCharacteristics(renderMmcssHandle);
+    }
 
     if (SUCCEEDED(comHr)) {
         CoUninitialize();

@@ -16,6 +16,23 @@
 #include <random>
 #include <sstream>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <pthread.h>
+#elif defined(__linux__)
+#include <pthread.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
 namespace xcited {
 
 namespace {
@@ -1132,12 +1149,33 @@ void StreamSession::sendGamepadChanged(uint8_t index, bool added) {
 }
 
 void StreamSession::inputLoopThread(uint32_t pollingRateHz) {
+#ifdef _WIN32
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+#elif defined(__APPLE__)
+    pthread_setname_np("xcited-input");
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#elif defined(__linux__)
+    pthread_setname_np(pthread_self(), "xcited-input");
+    const long tid = ::syscall(SYS_gettid);
+    if (tid > 0) {
+        (void)::setpriority(PRIO_PROCESS, static_cast<id_t>(tid), -5);
+    }
+#endif
     const uint32_t clampedHz = std::clamp(pollingRateHz, 30u, 250u);
     const auto period = std::chrono::microseconds(1'000'000 / clampedHz);
     auto nextTick = std::chrono::steady_clock::now();
 
     int guideHoldTicksRemaining = 0;
     std::vector<GamepadState> lastSentGamepads;
+    std::vector<GamepadState> activeGamepads;
+    std::vector<MouseInputEvent> mouseEvents;
+    std::vector<KeyboardInputEvent> keyboardEvents;
+    std::vector<VideoFrameMetadata> metadataFrames;
+    lastSentGamepads.reserve(4);
+    activeGamepads.reserve(4);
+    mouseEvents.reserve(16);
+    keyboardEvents.reserve(16);
+    metadataFrames.reserve(8);
     double lastInputSendMs = 0.0;
 
     auto gamepadsEqual = [](const std::vector<GamepadState>& a, const std::vector<GamepadState>& b) {
@@ -1190,8 +1228,8 @@ void StreamSession::inputLoopThread(uint32_t pollingRateHz) {
             }
         }
 
-        // Poll gamepads and synchronize connected state with control channel
-        std::vector<GamepadState> activeGamepads;
+        // Poll gamepads and synchronize connected state with control channel (zero per-tick allocations)
+        activeGamepads.clear();
         if (onGamepadPoll_) {
             auto polled = onGamepadPoll_();
             for (auto& gp : polled) {
@@ -1234,9 +1272,9 @@ void StreamSession::inputLoopThread(uint32_t pollingRateHz) {
         }
 
         // Drain queued mouse, keyboard, and frame-latency metadata events
-        std::vector<MouseInputEvent> mouseEvents;
-        std::vector<KeyboardInputEvent> keyboardEvents;
-        std::vector<VideoFrameMetadata> metadataFrames;
+        mouseEvents.clear();
+        keyboardEvents.clear();
+        metadataFrames.clear();
         {
             std::lock_guard<std::mutex> lock(inputQueueMutex_);
             mouseEvents.swap(mouseQueue_);

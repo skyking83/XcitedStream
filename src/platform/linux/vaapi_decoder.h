@@ -81,6 +81,7 @@ private:
     AVPacket* packet_ = nullptr;
     AVFrame* hwFrame_ = nullptr;
     AVFrame* swFrame_ = nullptr;
+    AVFrame* recvFrame_ = nullptr;
 
     std::vector<uint8_t> paddedInput_;
     uint32_t initWidth_ = 1920;

@@ -16,6 +16,15 @@
 #include <imgui.h>
 #include <imgui_impl_sdl2.h>
 
+#ifdef __APPLE__
+#include <pthread.h>
+#elif defined(__linux__)
+#include <pthread.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -41,6 +50,27 @@ std::atomic<bool> g_signalStopRequested{false};
 
 void handlePosixSignal(int /*sig*/) {
     g_signalStopRequested.store(true);
+}
+
+void boostCurrentThreadPriority(const char* threadName) {
+#ifdef __APPLE__
+    if (threadName && *threadName) {
+        pthread_setname_np(threadName);
+    }
+    // Schedule latency-critical decode/render threads on Apple Silicon Performance cores
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#elif defined(__linux__)
+    if (threadName && *threadName) {
+        pthread_setname_np(pthread_self(), threadName);
+    }
+    // Best-effort nice boost (succeeds under SteamOS/GameMode RLIMIT_NICE, silently ignored otherwise)
+    const long tid = ::syscall(SYS_gettid);
+    if (tid > 0) {
+        (void)::setpriority(PRIO_PROCESS, static_cast<id_t>(tid), -4);
+    }
+#else
+    (void)threadName;
+#endif
 }
 
 double monotonicNowSec() {
@@ -179,6 +209,7 @@ struct LinuxAppContext {
         }
         videoThreadRunning.store(true);
         videoDecodeThread = std::thread([this]() {
+            boostCurrentThreadPriority("xcited-vdec");
             while (videoThreadRunning.load()) {
                 AssembledVideoFrame frame;
                 {
@@ -200,7 +231,8 @@ struct LinuxAppContext {
                 const uint32_t submittedMs = monotonicNowMs32();
                 const uint64_t ts100ns = static_cast<uint64_t>(frame.rtpTimestamp) * 10000000ull / 90000ull;
 
-                LinuxDecodedFrame decoded;
+                // Acquire a pooled YUV buffer from GlRenderer to eliminate 186-330 MB/s per-frame malloc/free churn
+                LinuxDecodedFrame decoded = renderer.acquireFrameBuffer();
                 bool gotFrame = false;
                 {
                     std::lock_guard<std::mutex> lock(decoderMutex);
@@ -233,6 +265,8 @@ struct LinuxAppContext {
                     meta.decodedTimeMs = decodedMs;
                     meta.renderedTimeMs = renderedMs;
                     session.queueVideoFrameMetadata(meta);
+                } else {
+                    renderer.recycleFrameBuffer(std::move(decoded));
                 }
             }
         });
@@ -1137,6 +1171,7 @@ int main(int argc, char** argv) {
     }
 
     // Event-driven low-latency SDL2 / OpenGL 3.3 / ImGui render loop
+    boostCurrentThreadPriority("xcited-main");
     auto fpsWindowStart = std::chrono::steady_clock::now();
     uint64_t fpsFramesAtStart = 0;
     double smoothedFps = 0.0;

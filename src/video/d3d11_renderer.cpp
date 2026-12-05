@@ -28,8 +28,12 @@ struct alignas(16) PostProcessParams {
     float texHeight;
     float casSharpness;
     float reserved;
+    float vibrance;
+    float contrastBoost;
+    float ambientGlow;
+    float reserved2;
 };
-static_assert(sizeof(PostProcessParams) == 32, "PostProcessParams must be 32 bytes");
+static_assert(sizeof(PostProcessParams) == 48, "PostProcessParams must be 48 bytes");
 
 // Official NVIDIA RTX Video Super Resolution D3D11 VideoProcessor stream extension GUID
 constexpr GUID kNvidiaRtxVsrGuid = {
@@ -288,6 +292,7 @@ void D3D11Renderer::shutdown() {
     psBilinear_.Reset();
     quadVs_.Reset();
 
+    vpInputViewCache_.clear();
     cpuUploadNv12_.Reset();
     cpuUploadW_ = 0;
     cpuUploadH_ = 0;
@@ -298,6 +303,8 @@ void D3D11Renderer::shutdown() {
     rgbW_ = 0;
     rgbH_ = 0;
 
+    vpInputViewCache_.clear();
+    vpCacheResetPending_.store(false);
     videoProcessor_.Reset();
     vpEnum_.Reset();
     videoContext_.Reset();
@@ -483,6 +490,7 @@ bool D3D11Renderer::ensureStagingNv12(uint32_t w, uint32_t h) {
         return true;
     }
 
+    vpInputViewCache_.clear();
     cpuUploadNv12_.Reset();
 
     D3D11_TEXTURE2D_DESC desc{};
@@ -558,6 +566,7 @@ bool D3D11Renderer::ensureVideoProcessor(uint32_t srcW,
                               vpDstW_ != dstW || vpDstH_ != dstH;
 
     if (needRecreate) {
+        vpInputViewCache_.clear();
         rgbIntermediateVpov_.Reset();
         videoProcessor_.Reset();
         vpEnum_.Reset();
@@ -702,17 +711,36 @@ void D3D11Renderer::convertNv12ViaVideoProcessor(ID3D11Texture2D* srcTex,
         return;
     }
 
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivDesc{};
-    ivDesc.FourCC = 0;
-    ivDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-    ivDesc.Texture2D.MipSlice = 0;
-    ivDesc.Texture2D.ArraySlice = subresource;
+    if (vpCacheResetPending_.exchange(false, std::memory_order_acq_rel)) {
+        vpInputViewCache_.clear();
+    }
 
-    ComPtr<ID3D11VideoProcessorInputView> inputView;
-    HRESULT hr = videoDevice_->CreateVideoProcessorInputView(srcTex, vpEnum_.Get(), &ivDesc, &inputView);
-    if (FAILED(hr) || !inputView) {
-        LOG_WARN("D3D11Renderer", "CreateVideoProcessorInputView failed: " + hrToHex(hr));
-        return;
+    ID3D11VideoProcessorInputView* inputViewPtr = nullptr;
+    for (const auto& entry : vpInputViewCache_) {
+        if (entry.tex == srcTex && entry.subresource == subresource && entry.view) {
+            inputViewPtr = entry.view.Get();
+            break;
+        }
+    }
+
+    if (!inputViewPtr) {
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivDesc{};
+        ivDesc.FourCC = 0;
+        ivDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+        ivDesc.Texture2D.MipSlice = 0;
+        ivDesc.Texture2D.ArraySlice = subresource;
+
+        ComPtr<ID3D11VideoProcessorInputView> newView;
+        HRESULT hr = videoDevice_->CreateVideoProcessorInputView(srcTex, vpEnum_.Get(), &ivDesc, &newView);
+        if (FAILED(hr) || !newView) {
+            LOG_WARN("D3D11Renderer", "CreateVideoProcessorInputView failed: " + hrToHex(hr));
+            return;
+        }
+        inputViewPtr = newView.Get();
+        if (vpInputViewCache_.size() >= 32) {
+            vpInputViewCache_.clear();
+        }
+        vpInputViewCache_.push_back(CachedVpInputView{srcTex, subresource, std::move(newView)});
     }
 
     RECT srcRect{ 0, 0, static_cast<LONG>(srcW), static_cast<LONG>(srcH) };
@@ -725,9 +753,9 @@ void D3D11Renderer::convertNv12ViaVideoProcessor(ID3D11Texture2D* srcTex,
     stream.Enable = TRUE;
     stream.OutputIndex = 0;
     stream.InputFrameOrField = 0;
-    stream.pInputSurface = inputView.Get();
+    stream.pInputSurface = inputViewPtr;
 
-    hr = videoContext_->VideoProcessorBlt(videoProcessor_.Get(), rgbIntermediateVpov_.Get(), 0, 1, &stream);
+    HRESULT hr = videoContext_->VideoProcessorBlt(videoProcessor_.Get(), rgbIntermediateVpov_.Get(), 0, 1, &stream);
     if (FAILED(hr)) {
         LOG_WARN("D3D11Renderer", "VideoProcessorBlt failed: " + hrToHex(hr));
     }
@@ -795,6 +823,10 @@ void D3D11Renderer::drawPostProcessQuad(uint32_t srcW, uint32_t srcH, const Vide
     params.texHeight = static_cast<float>(srcH);
     params.casSharpness = std::clamp(settings.casSharpness, 0.0f, 1.0f);
     params.reserved = 0.0f;
+    params.vibrance = std::clamp(settings.vibrance, 0.0f, 0.50f);
+    params.contrastBoost = std::clamp(settings.contrastBoost, 0.0f, 0.25f);
+    params.ambientGlow = settings.theaterAmbientGlow ? 1.0f : 0.0f;
+    params.reserved2 = 0.0f;
 
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (SUCCEEDED(context_->Map(postParamsCb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
@@ -855,10 +887,13 @@ void D3D11Renderer::submitDecodedFrame(const DecodedFrame& frame) {
 }
 
 void D3D11Renderer::clearFrame() {
-    std::lock_guard<std::mutex> lock(frameMutex_);
-    latestFrame_ = DecodedFrame{};
-    hasNewFrame_ = false;
-    hasAnyFrame_ = false;
+    {
+        std::lock_guard<std::mutex> lock(frameMutex_);
+        latestFrame_ = DecodedFrame{};
+        hasNewFrame_ = false;
+        hasAnyFrame_ = false;
+    }
+    vpCacheResetPending_.store(true, std::memory_order_release);
 }
 
 void D3D11Renderer::waitForFrameOrInput(uint32_t timeoutMs) {

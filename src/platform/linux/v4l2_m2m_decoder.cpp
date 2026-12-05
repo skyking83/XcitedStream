@@ -57,6 +57,11 @@ void copyPlaneRows(uint8_t* dst,
     if (!dst || !src || rowBytes == 0 || rows == 0) {
         return;
     }
+    // Single bulk SIMD memcpy when capture buffer stride matches tightly-packed plane width
+    if (srcStride == dstStride && dstStride == rowBytes) {
+        std::memcpy(dst, src, static_cast<size_t>(rowBytes) * rows);
+        return;
+    }
     for (uint32_t y = 0; y < rows; ++y) {
         std::memcpy(dst + static_cast<size_t>(y) * dstStride,
                     src + static_cast<size_t>(y) * srcStride,

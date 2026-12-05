@@ -3,13 +3,15 @@
 namespace xcited {
 
 // Fullscreen triangle vertex shader using SV_VertexID (no vertex buffer needed).
-// Constant buffer layout (32 bytes, 16-byte aligned):
-//   uvScaleOffset : xy = UV scale, zw = UV offset (for aspect ratio & zoom modes)
-//   texSizeAndCas : xy = source texture width/height, z = CAS sharpness (0..1), w = reserved
+// Constant buffer layout (48 bytes, 16-byte aligned):
+//   uvScaleOffset   : xy = UV scale, zw = UV offset (for aspect ratio & zoom modes)
+//   texSizeAndCas   : xy = source texture width/height, z = CAS sharpness (0..1), w = reserved
+//   colorAndAmbient : x = vibrance (0..0.5), y = contrastBoost (0..0.25), z = ambientGlow (0|1), w = reserved
 inline constexpr const char* kQuadVertexShaderHlsl = R"HLSL(
 cbuffer PostParams : register(b0) {
     float4 uvScaleOffset;
     float4 texSizeAndCas;
+    float4 colorAndAmbient;
 };
 
 struct VSOut {
@@ -34,6 +36,7 @@ SamplerState linearSampler : register(s0);
 cbuffer PostParams : register(b0) {
     float4 uvScaleOffset;
     float4 texSizeAndCas;
+    float4 colorAndAmbient;
 };
 
 struct PSIn {
@@ -41,12 +44,46 @@ struct PSIn {
     float2 uv  : TEXCOORD0;
 };
 
-float4 main(PSIn input) : SV_Target {
-    if (input.uv.x < 0.0f || input.uv.x > 1.0f || input.uv.y < 0.0f || input.uv.y > 1.0f) {
+float3 applyCinemaGrade(float3 rgb) {
+    float vibrance = colorAndAmbient.x;
+    float contrast = colorAndAmbient.y;
+    if (contrast > 1e-4f) {
+        float3 scurve = rgb * rgb * (3.0f - 2.0f * rgb);
+        rgb = lerp(rgb, scurve, clamp(contrast * 2.2f, 0.0f, 0.65f));
+    }
+    if (vibrance > 1e-4f) {
+        float luma = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
+        float maxC = max(rgb.r, max(rgb.g, rgb.b));
+        float minC = min(rgb.r, min(rgb.g, rgb.b));
+        float sat = maxC - minC;
+        float boost = vibrance * (1.0f - sat);
+        rgb = lerp(float3(luma, luma, luma), rgb, 1.0f + boost);
+    }
+    return saturate(rgb);
+}
+
+float4 sampleBorderColor(float2 uv) {
+    if (colorAndAmbient.z < 0.5f) {
         return float4(0.0f, 0.0f, 0.0f, 1.0f);
     }
+    float2 clamped = clamp(uv, float2(0.02f, 0.02f), float2(0.98f, 0.98f));
+    float dist = length(uv - clamped);
+    float2 spread = float2(0.045f, 0.045f);
+    float3 c0 = srcTex.SampleLevel(linearSampler, clamp(clamped + float2(-spread.x, -spread.y), 0.01f, 0.99f), 0.0f).rgb;
+    float3 c1 = srcTex.SampleLevel(linearSampler, clamp(clamped + float2( spread.x, -spread.y), 0.01f, 0.99f), 0.0f).rgb;
+    float3 c2 = srcTex.SampleLevel(linearSampler, clamp(clamped + float2(-spread.x,  spread.y), 0.01f, 0.99f), 0.0f).rgb;
+    float3 c3 = srcTex.SampleLevel(linearSampler, clamp(clamped + float2( spread.x,  spread.y), 0.01f, 0.99f), 0.0f).rgb;
+    float3 avg = (c0 + c1 + c2 + c3) * 0.25f;
+    float falloff = exp(-dist * 5.5f) * 0.34f;
+    return float4(applyCinemaGrade(avg) * falloff, 1.0f);
+}
+
+float4 main(PSIn input) : SV_Target {
+    if (input.uv.x < 0.0f || input.uv.x > 1.0f || input.uv.y < 0.0f || input.uv.y > 1.0f) {
+        return sampleBorderColor(input.uv);
+    }
     float3 color = srcTex.SampleLevel(linearSampler, input.uv, 0.0f).rgb;
-    return float4(color, 1.0f);
+    return float4(applyCinemaGrade(color), 1.0f);
 }
 )HLSL";
 
@@ -59,6 +96,7 @@ SamplerState linearSampler : register(s0);
 cbuffer PostParams : register(b0) {
     float4 uvScaleOffset;
     float4 texSizeAndCas;
+    float4 colorAndAmbient;
 };
 
 struct PSIn {
@@ -67,6 +105,40 @@ struct PSIn {
 };
 
 static const float kPi = 3.14159265359f;
+
+float3 applyCinemaGrade(float3 rgb) {
+    float vibrance = colorAndAmbient.x;
+    float contrast = colorAndAmbient.y;
+    if (contrast > 1e-4f) {
+        float3 scurve = rgb * rgb * (3.0f - 2.0f * rgb);
+        rgb = lerp(rgb, scurve, clamp(contrast * 2.2f, 0.0f, 0.65f));
+    }
+    if (vibrance > 1e-4f) {
+        float luma = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
+        float maxC = max(rgb.r, max(rgb.g, rgb.b));
+        float minC = min(rgb.r, min(rgb.g, rgb.b));
+        float sat = maxC - minC;
+        float boost = vibrance * (1.0f - sat);
+        rgb = lerp(float3(luma, luma, luma), rgb, 1.0f + boost);
+    }
+    return saturate(rgb);
+}
+
+float4 sampleBorderColor(float2 uv) {
+    if (colorAndAmbient.z < 0.5f) {
+        return float4(0.0f, 0.0f, 0.0f, 1.0f);
+    }
+    float2 clamped = clamp(uv, float2(0.02f, 0.02f), float2(0.98f, 0.98f));
+    float dist = length(uv - clamped);
+    float2 spread = float2(0.045f, 0.045f);
+    float3 c0 = srcTex.SampleLevel(linearSampler, clamp(clamped + float2(-spread.x, -spread.y), 0.01f, 0.99f), 0.0f).rgb;
+    float3 c1 = srcTex.SampleLevel(linearSampler, clamp(clamped + float2( spread.x, -spread.y), 0.01f, 0.99f), 0.0f).rgb;
+    float3 c2 = srcTex.SampleLevel(linearSampler, clamp(clamped + float2(-spread.x,  spread.y), 0.01f, 0.99f), 0.0f).rgb;
+    float3 c3 = srcTex.SampleLevel(linearSampler, clamp(clamped + float2( spread.x,  spread.y), 0.01f, 0.99f), 0.0f).rgb;
+    float3 avg = (c0 + c1 + c2 + c3) * 0.25f;
+    float falloff = exp(-dist * 5.5f) * 0.34f;
+    return float4(applyCinemaGrade(avg) * falloff, 1.0f);
+}
 
 float lanczos3Weight(float x) {
     float ax = abs(x);
@@ -82,7 +154,7 @@ float lanczos3Weight(float x) {
 
 float4 main(PSIn input) : SV_Target {
     if (input.uv.x < 0.0f || input.uv.x > 1.0f || input.uv.y < 0.0f || input.uv.y > 1.0f) {
-        return float4(0.0f, 0.0f, 0.0f, 1.0f);
+        return sampleBorderColor(input.uv);
     }
 
     float2 texSize = max(texSizeAndCas.xy, float2(1.0f, 1.0f));
@@ -131,7 +203,7 @@ float4 main(PSIn input) : SV_Target {
     float3 clamped = clamp(result, minNeighbor, maxNeighbor);
     // Blend 70% toward local extrema to suppress ringing halos while retaining Lanczos sharpness
     result = saturate(lerp(result, clamped, 0.70f));
-    return float4(result, 1.0f);
+    return float4(applyCinemaGrade(result), 1.0f);
 }
 )HLSL";
 
@@ -144,6 +216,7 @@ SamplerState linearSampler : register(s0);
 cbuffer PostParams : register(b0) {
     float4 uvScaleOffset;
     float4 texSizeAndCas;
+    float4 colorAndAmbient;
 };
 
 struct PSIn {
@@ -151,13 +224,47 @@ struct PSIn {
     float2 uv  : TEXCOORD0;
 };
 
+float3 applyCinemaGrade(float3 rgb) {
+    float vibrance = colorAndAmbient.x;
+    float contrast = colorAndAmbient.y;
+    if (contrast > 1e-4f) {
+        float3 scurve = rgb * rgb * (3.0f - 2.0f * rgb);
+        rgb = lerp(rgb, scurve, clamp(contrast * 2.2f, 0.0f, 0.65f));
+    }
+    if (vibrance > 1e-4f) {
+        float luma = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
+        float maxC = max(rgb.r, max(rgb.g, rgb.b));
+        float minC = min(rgb.r, min(rgb.g, rgb.b));
+        float sat = maxC - minC;
+        float boost = vibrance * (1.0f - sat);
+        rgb = lerp(float3(luma, luma, luma), rgb, 1.0f + boost);
+    }
+    return saturate(rgb);
+}
+
+float4 sampleBorderColor(float2 uv) {
+    if (colorAndAmbient.z < 0.5f) {
+        return float4(0.0f, 0.0f, 0.0f, 1.0f);
+    }
+    float2 clamped = clamp(uv, float2(0.02f, 0.02f), float2(0.98f, 0.98f));
+    float dist = length(uv - clamped);
+    float2 spread = float2(0.045f, 0.045f);
+    float3 c0 = srcTex.SampleLevel(linearSampler, clamp(clamped + float2(-spread.x, -spread.y), 0.01f, 0.99f), 0.0f).rgb;
+    float3 c1 = srcTex.SampleLevel(linearSampler, clamp(clamped + float2( spread.x, -spread.y), 0.01f, 0.99f), 0.0f).rgb;
+    float3 c2 = srcTex.SampleLevel(linearSampler, clamp(clamped + float2(-spread.x,  spread.y), 0.01f, 0.99f), 0.0f).rgb;
+    float3 c3 = srcTex.SampleLevel(linearSampler, clamp(clamped + float2( spread.x,  spread.y), 0.01f, 0.99f), 0.0f).rgb;
+    float3 avg = (c0 + c1 + c2 + c3) * 0.25f;
+    float falloff = exp(-dist * 5.5f) * 0.34f;
+    return float4(applyCinemaGrade(avg) * falloff, 1.0f);
+}
+
 float3 sampleClamped(float2 uv, float2 halfTexel) {
     return srcTex.SampleLevel(linearSampler, clamp(uv, halfTexel, 1.0f - halfTexel), 0.0f).rgb;
 }
 
 float4 main(PSIn input) : SV_Target {
     if (input.uv.x < 0.0f || input.uv.x > 1.0f || input.uv.y < 0.0f || input.uv.y > 1.0f) {
-        return float4(0.0f, 0.0f, 0.0f, 1.0f);
+        return sampleBorderColor(input.uv);
     }
 
     float2 texSize = max(texSizeAndCas.xy, float2(1.0f, 1.0f));
@@ -171,7 +278,7 @@ float4 main(PSIn input) : SV_Target {
     //   g h i
     float3 e = sampleClamped(input.uv, halfTexel);
     if (sharpness <= 1e-4f) {
-        return float4(e, 1.0f);
+        return float4(applyCinemaGrade(e), 1.0f);
     }
 
     float3 a = sampleClamped(input.uv + float2(-invTexSize.x, -invTexSize.y), halfTexel);
@@ -203,7 +310,7 @@ float4 main(PSIn input) : SV_Target {
 
     float3 rcpWeightRGB = 1.0f / (1.0f + 4.0f * wRGB);
     float3 outColor = saturate(((b + d + f + h) * wRGB + e) * rcpWeightRGB);
-    return float4(outColor, 1.0f);
+    return float4(applyCinemaGrade(outColor), 1.0f);
 }
 )HLSL";
 

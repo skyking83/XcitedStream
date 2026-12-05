@@ -22,16 +22,66 @@ inline bool tsBefore(uint32_t a, uint32_t b) {
     return static_cast<int32_t>(a - b) < 0;
 }
 
+inline uint64_t doubleToBits(double v) {
+    uint64_t bits = 0;
+    static_assert(sizeof(double) == sizeof(uint64_t));
+    std::memcpy(&bits, &v, sizeof(bits));
+    return bits;
+}
+
+inline double bitsToDouble(uint64_t bits) {
+    double v = 0.0;
+    std::memcpy(&v, &bits, sizeof(v));
+    return v;
+}
+
 constexpr uint8_t kAnnexBStartCode[4] = {0x00, 0x00, 0x00, 0x01};
-constexpr double kKeyframeRequestMinIntervalMs = 500.0;
-constexpr double kLowLatencyGapWaitMs = 18.0; // Allows 2ms RTCP NACK retransmission to arrive over LAN
+constexpr double kKeyframeRequestMinIntervalMs = 400.0;
+constexpr double kLowLatencyGapWaitMs = 15.0; // Allows 1-2ms RTCP NACK retransmission to arrive over LAN
 constexpr double kBufferedMaxFrameWaitMs = 50.0;
+constexpr size_t kMaxPooledPendingFrames = 4;
 
 } // namespace
 
 void H264RtpDepacketizer::setLowLatencyMode(bool lowLatency, int maxBufferFrames) {
     lowLatency_ = lowLatency;
     maxBufferFrames_ = std::max(1, maxBufferFrames);
+}
+
+RtpMetrics H264RtpDepacketizer::getMetrics() const {
+    RtpMetrics m{};
+    m.packetsReceived = packetsReceived_.load(std::memory_order_relaxed);
+    m.packetsLost = packetsLost_.load(std::memory_order_relaxed);
+    m.bytesReceived = bytesReceived_.load(std::memory_order_relaxed);
+    m.framesAssembled = framesAssembled_.load(std::memory_order_relaxed);
+    m.framesDropped = framesDropped_.load(std::memory_order_relaxed);
+    m.jitterMs = bitsToDouble(jitterMsBits_.load(std::memory_order_relaxed));
+    return m;
+}
+
+H264RtpDepacketizer::PendingFrame H264RtpDepacketizer::acquirePendingFrame() {
+    if (!framePool_.empty()) {
+        PendingFrame pf = std::move(framePool_.back());
+        framePool_.pop_back();
+        pf.clearForReuse();
+        return pf;
+    }
+    PendingFrame pf;
+    pf.arena.reserve(65536);
+    pf.slices.reserve(64);
+    return pf;
+}
+
+void H264RtpDepacketizer::recyclePendingFrame(PendingFrame&& pf) {
+    if (framePool_.size() < kMaxPooledPendingFrames) {
+        // Cap arena retention at 512 KB so an outlier IDR doesn't permanently bloat pool RAM
+        if (pf.arena.capacity() > 512u * 1024u) {
+            std::vector<uint8_t>().swap(pf.arena);
+            pf.arena.reserve(65536);
+        }
+        pf.clearForReuse();
+        framePool_.push_back(std::move(pf));
+    }
 }
 
 void H264RtpDepacketizer::reset() {
@@ -48,15 +98,21 @@ void H264RtpDepacketizer::reset() {
     lastRtpTs_ = 0;
     jitterSamples_ = 0.0;
 
+    for (auto& pf : pendingFrames_) {
+        recyclePendingFrame(std::move(pf));
+    }
     pendingFrames_.clear();
     fuaBuffer_.clear();
+    fuaBuffer_.reserve(65536);
     fuaActive_ = false;
     fuaNalHeader_ = 0;
 
-    {
-        std::lock_guard<std::mutex> lock(metricsMutex_);
-        metrics_ = RtpMetrics{};
-    }
+    packetsReceived_.store(0, std::memory_order_relaxed);
+    packetsLost_.store(0, std::memory_order_relaxed);
+    bytesReceived_.store(0, std::memory_order_relaxed);
+    framesAssembled_.store(0, std::memory_order_relaxed);
+    framesDropped_.store(0, std::memory_order_relaxed);
+    jitterMsBits_.store(doubleToBits(0.0), std::memory_order_relaxed);
 }
 
 double H264RtpDepacketizer::nowMs() const {
@@ -126,26 +182,38 @@ void H264RtpDepacketizer::pushRtpPacket(const uint8_t* data, size_t size) {
 
     const double arrivalMs = nowMs();
 
-    // Update basic RTP metrics & RFC 3550 interarrival jitter (90 kHz video clock)
-    double updatedJitterMs = 0.0;
+    // Update lock-free RTP metrics & RFC 3550 interarrival jitter (90 kHz video clock)
     if (hasLastArrival_) {
         const double arrivalDelta90k = (arrivalMs - lastArrivalMs_) * 90.0;
         const double rtpDelta = static_cast<double>(static_cast<int32_t>(rtpTs - lastRtpTs_));
         const double transitDiff = std::fabs(arrivalDelta90k - rtpDelta);
         jitterSamples_ += (transitDiff - jitterSamples_) / 16.0;
-        updatedJitterMs = jitterSamples_ / 90.0;
+        jitterMsBits_.store(doubleToBits(jitterSamples_ / 90.0), std::memory_order_relaxed);
     }
-    {
-        std::lock_guard<std::mutex> lock(metricsMutex_);
-        metrics_.packetsReceived++;
-        metrics_.bytesReceived += size;
-        if (hasLastArrival_) {
-            metrics_.jitterMs = updatedJitterMs;
-        }
-    }
+    packetsReceived_.fetch_add(1, std::memory_order_relaxed);
+    bytesReceived_.fetch_add(size, std::memory_order_relaxed);
     hasLastArrival_ = true;
     lastArrivalMs_ = arrivalMs;
     lastRtpTs_ = rtpTs;
+
+    // Locate existing PendingFrame for this RTP timestamp (vector has <= 3 elements; linear scan beats std::map)
+    auto findPendingByTs = [this](uint32_t ts) -> PendingFrame* {
+        for (auto& pf : pendingFrames_) {
+            if (pf.rtpTimestamp == ts) {
+                return &pf;
+            }
+        }
+        return nullptr;
+    };
+
+    auto sliceExists = [](const PendingFrame& pf, uint16_t s) -> bool {
+        for (const auto& sl : pf.slices) {
+            if (sl.seq == s) {
+                return true;
+            }
+        }
+        return false;
+    };
 
     // Sequence number & loss tracking with 16-bit wraparound handling
     if (!hasSeq_) {
@@ -154,33 +222,32 @@ void H264RtpDepacketizer::pushRtpPacket(const uint8_t* data, size_t size) {
     } else {
         const int16_t delta = seqDiff(seq, lastSeq_);
         if (delta == 0) {
-            // Exact duplicate of most recent packet
-            return;
+            return; // Exact duplicate of most recent packet
         } else if (delta > 0) {
             if (delta > 1) {
                 if (delta > 1000) {
                     // Major discontinuity / stream reset
+                    for (auto& old : pendingFrames_) {
+                        recyclePendingFrame(std::move(old));
+                    }
                     pendingFrames_.clear();
                     awaitingKeyframe_ = true;
                 } else {
-                    std::lock_guard<std::mutex> lock(metricsMutex_);
-                    metrics_.packetsLost += static_cast<uint64_t>(delta - 1);
+                    packetsLost_.fetch_add(static_cast<uint64_t>(delta - 1), std::memory_order_relaxed);
                 }
             }
             lastSeq_ = seq;
         } else {
             // Out-of-order (late) packet
             if (delta < -300) {
-                // Too stale to be useful
-                return;
+                return; // Too stale to be useful
             }
-            auto itExisting = pendingFrames_.find(rtpTs);
-            const bool alreadyStored =
-                (itExisting != pendingFrames_.end() && itExisting->second.packets.find(seq) != itExisting->second.packets.end());
+            PendingFrame* existing = findPendingByTs(rtpTs);
+            const bool alreadyStored = (existing != nullptr && sliceExists(*existing, seq));
             if (!alreadyStored) {
-                std::lock_guard<std::mutex> lock(metricsMutex_);
-                if (metrics_.packetsLost > 0) {
-                    metrics_.packetsLost--;
+                uint64_t curLost = packetsLost_.load(std::memory_order_relaxed);
+                if (curLost > 0) {
+                    packetsLost_.store(curLost - 1, std::memory_order_relaxed);
                 }
             }
         }
@@ -191,28 +258,45 @@ void H264RtpDepacketizer::pushRtpPacket(const uint8_t* data, size_t size) {
         return;
     }
 
-    // Insert payload into PendingFrame keyed by RTP timestamp
-    PendingFrame& pf = pendingFrames_[rtpTs];
-    if (pf.packets.empty()) {
-        pf.rtpTimestamp = rtpTs;
-        pf.firstArrivalMs = arrivalMs;
-        pf.minSeq = seq;
-        pf.maxSeq = seq;
+    PendingFrame* pf = findPendingByTs(rtpTs);
+    if (!pf) {
+        pendingFrames_.push_back(acquirePendingFrame());
+        pf = &pendingFrames_.back();
+        pf->rtpTimestamp = rtpTs;
+        pf->firstArrivalMs = arrivalMs;
+        pf->minSeq = seq;
+        pf->maxSeq = seq;
+        pf->lastAppendedSeq = seq;
+        pf->inOrder = true;
     } else {
-        if (seqBefore(seq, pf.minSeq)) {
-            pf.minSeq = seq;
+        if (sliceExists(*pf, seq)) {
+            if (marker) {
+                pf->markerReceived = true;
+                checkAndEmitReadyFrames();
+            }
+            return;
         }
-        if (seqBefore(pf.maxSeq, seq)) {
-            pf.maxSeq = seq;
+        if (seqBefore(seq, pf->lastAppendedSeq)) {
+            pf->inOrder = false;
+        }
+        pf->lastAppendedSeq = seq;
+        if (seqBefore(seq, pf->minSeq)) {
+            pf->minSeq = seq;
+        }
+        if (seqBefore(pf->maxSeq, seq)) {
+            pf->maxSeq = seq;
         }
     }
 
-    if (pf.packets.find(seq) == pf.packets.end()) {
-        pf.packets.emplace(seq, std::vector<uint8_t>(data + offset, data + payloadEnd));
-    }
+    // Append payload directly into contiguous arena (0 mallocs!)
+    const uint32_t payloadLen = static_cast<uint32_t>(payloadEnd - offset);
+    const uint32_t arenaOff = static_cast<uint32_t>(pf->arena.size());
+    pf->arena.resize(arenaOff + payloadLen);
+    std::memcpy(pf->arena.data() + arenaOff, data + offset, payloadLen);
+    pf->slices.push_back(PacketSlice{seq, arenaOff, payloadLen});
 
     if (marker) {
-        pf.markerReceived = true;
+        pf->markerReceived = true;
     }
 
     checkAndEmitReadyFrames();
@@ -221,16 +305,16 @@ void H264RtpDepacketizer::pushRtpPacket(const uint8_t* data, size_t size) {
 void H264RtpDepacketizer::checkAndEmitReadyFrames() {
     while (!pendingFrames_.empty()) {
         // Locate earliest RTP timestamp under 32-bit wraparound arithmetic
-        auto oldestIt = pendingFrames_.begin();
-        for (auto it = std::next(pendingFrames_.begin()); it != pendingFrames_.end(); ++it) {
-            if (tsBefore(it->first, oldestIt->first)) {
-                oldestIt = it;
+        size_t oldestIdx = 0;
+        for (size_t i = 1; i < pendingFrames_.size(); ++i) {
+            if (tsBefore(pendingFrames_[i].rtpTimestamp, pendingFrames_[oldestIdx].rtpTimestamp)) {
+                oldestIdx = i;
             }
         }
 
-        const PendingFrame& pf = oldestIt->second;
+        const PendingFrame& pf = pendingFrames_[oldestIdx];
         const size_t expectedCount = static_cast<size_t>(static_cast<uint16_t>(pf.maxSeq - pf.minSeq)) + 1;
-        const bool contiguous = (pf.packets.size() == expectedCount);
+        const bool contiguous = (pf.slices.size() == expectedCount);
         const bool exceedsBuffer = static_cast<int>(pendingFrames_.size()) > maxBufferFrames_;
         const double ageMs = nowMs() - pf.firstArrivalMs;
 
@@ -243,7 +327,7 @@ void H264RtpDepacketizer::checkAndEmitReadyFrames() {
                 shouldFlush = true;
             } else if (exceedsBuffer || (pf.markerReceived && ageMs >= kLowLatencyGapWaitMs) ||
                        ageMs >= kBufferedMaxFrameWaitMs) {
-                // Allow brief window for slightly reordered UDP packets on large 1440p frames
+                // Allow brief window for slightly reordered / NACK-recovered UDP packets
                 shouldFlush = true;
                 hadGap = !contiguous || !pf.markerReceived;
             }
@@ -260,9 +344,10 @@ void H264RtpDepacketizer::checkAndEmitReadyFrames() {
             break;
         }
 
-        PendingFrame readyFrame = std::move(oldestIt->second);
-        pendingFrames_.erase(oldestIt);
+        PendingFrame readyFrame = std::move(pendingFrames_[oldestIdx]);
+        pendingFrames_.erase(pendingFrames_.begin() + static_cast<ptrdiff_t>(oldestIdx));
         flushFrame(readyFrame, hadGap);
+        recyclePendingFrame(std::move(readyFrame));
     }
 }
 
@@ -276,22 +361,24 @@ void H264RtpDepacketizer::emitNal(std::vector<uint8_t>& out, const uint8_t* data
         isKeyframe = true;
     }
 
-    out.insert(out.end(), std::begin(kAnnexBStartCode), std::end(kAnnexBStartCode));
-    out.insert(out.end(), data, data + size);
+    const size_t oldSize = out.size();
+    out.resize(oldSize + 4 + size);
+    std::memcpy(out.data() + oldSize, kAnnexBStartCode, 4);
+    std::memcpy(out.data() + oldSize + 4, data, size);
 }
 
 void H264RtpDepacketizer::flushFrame(PendingFrame& pf, bool hadGap) {
-    if (pf.packets.empty()) {
+    if (pf.slices.empty()) {
         return;
     }
 
-    // Order sequence numbers properly across 16-bit wraparound
-    std::vector<uint16_t> orderedSeqs;
-    orderedSeqs.reserve(pf.packets.size());
-    for (const auto& kv : pf.packets) {
-        orderedSeqs.push_back(kv.first);
+    // Fast path: skip std::sort on 99.9% of LAN frames that arrived in sequence order
+    if (!pf.inOrder) {
+        std::sort(pf.slices.begin(), pf.slices.end(),
+                  [](const PacketSlice& a, const PacketSlice& b) {
+                      return seqBefore(a.seq, b.seq);
+                  });
     }
-    std::sort(orderedSeqs.begin(), orderedSeqs.end(), seqBefore);
 
     // Reset per-access-unit FU-A state
     fuaActive_ = false;
@@ -303,6 +390,8 @@ void H264RtpDepacketizer::flushFrame(PendingFrame& pf, bool hadGap) {
     frame.firstPacketArrivalMs = pf.firstArrivalMs;
     frame.isKeyframe = false;
     frame.hadPacketLoss = hadGap;
+    // Pre-reserve exact needed capacity + headroom so zero reallocations happen during NAL assembly
+    frame.annexBData.reserve(pf.arena.size() + cachedSps_.size() + cachedPps_.size() + 64);
 
     bool hasSps = false;
     bool hasPps = false;
@@ -311,23 +400,24 @@ void H264RtpDepacketizer::flushFrame(PendingFrame& pf, bool hadGap) {
     bool havePrevSeq = false;
     uint16_t prevSeq = 0;
 
-    for (uint16_t seq : orderedSeqs) {
-        if (havePrevSeq && static_cast<uint16_t>(prevSeq + 1) != seq) {
+    for (const PacketSlice& sl : pf.slices) {
+        if (havePrevSeq && static_cast<uint16_t>(prevSeq + 1) != sl.seq) {
             internalGap = true;
             if (fuaActive_) {
                 fuaActive_ = false;
                 fuaBuffer_.clear();
             }
         }
-        prevSeq = seq;
+        prevSeq = sl.seq;
         havePrevSeq = true;
 
-        const auto& pkt = pf.packets[seq];
-        if (pkt.empty()) {
+        if (sl.length == 0) {
             continue;
         }
+        const uint8_t* pktData = pf.arena.data() + sl.offset;
+        const size_t pktSize = sl.length;
 
-        const uint8_t nalHeader = pkt[0];
+        const uint8_t nalHeader = pktData[0];
         const uint8_t nalType = nalHeader & 0x1F;
 
         if (nalType >= 1 && nalType <= 23) {
@@ -338,15 +428,15 @@ void H264RtpDepacketizer::flushFrame(PendingFrame& pf, bool hadGap) {
                 internalGap = true;
             }
             if (nalType == 7) {
-                cachedSps_.assign(pkt.begin(), pkt.end());
+                cachedSps_.assign(pktData, pktData + pktSize);
                 hasSps = true;
             } else if (nalType == 8) {
-                cachedPps_.assign(pkt.begin(), pkt.end());
+                cachedPps_.assign(pktData, pktData + pktSize);
                 hasPps = true;
             } else if (nalType >= 1 && nalType <= 5) {
                 hasVclSlice = true;
             }
-            emitNal(frame.annexBData, pkt.data(), pkt.size(), frame.isKeyframe);
+            emitNal(frame.annexBData, pktData, pktSize, frame.isKeyframe);
         } else if (nalType == 24) {
             // STAP-A: Single-Time Aggregation Packet (RFC 6184 Section 5.7.1)
             if (fuaActive_) {
@@ -355,15 +445,15 @@ void H264RtpDepacketizer::flushFrame(PendingFrame& pf, bool hadGap) {
                 internalGap = true;
             }
             size_t pos = 1;
-            while (pos + 2 <= pkt.size()) {
+            while (pos + 2 <= pktSize) {
                 const uint16_t naluSize =
-                    static_cast<uint16_t>((static_cast<uint16_t>(pkt[pos]) << 8) | pkt[pos + 1]);
+                    static_cast<uint16_t>((static_cast<uint16_t>(pktData[pos]) << 8) | pktData[pos + 1]);
                 pos += 2;
-                if (naluSize == 0 || pos + naluSize > pkt.size()) {
+                if (naluSize == 0 || pos + naluSize > pktSize) {
                     internalGap = true;
                     break;
                 }
-                const uint8_t* naluPtr = pkt.data() + pos;
+                const uint8_t* naluPtr = pktData + pos;
                 const uint8_t subType = naluPtr[0] & 0x1F;
                 if (subType == 7) {
                     cachedSps_.assign(naluPtr, naluPtr + naluSize);
@@ -379,12 +469,12 @@ void H264RtpDepacketizer::flushFrame(PendingFrame& pf, bool hadGap) {
             }
         } else if (nalType == 28) {
             // FU-A: Fragmentation Unit (RFC 6184 Section 5.8)
-            if (pkt.size() < 2) {
+            if (pktSize < 2) {
                 internalGap = true;
                 continue;
             }
-            const uint8_t fuIndicator = pkt[0];
-            const uint8_t fuHeader = pkt[1];
+            const uint8_t fuIndicator = pktData[0];
+            const uint8_t fuHeader = pktData[1];
             const bool startBit = (fuHeader & 0x80) != 0;
             const bool endBit = (fuHeader & 0x40) != 0;
             const uint8_t origNalType = fuHeader & 0x1F;
@@ -392,29 +482,31 @@ void H264RtpDepacketizer::flushFrame(PendingFrame& pf, bool hadGap) {
 
             if (startBit) {
                 if (fuaActive_) {
-                    // Previous FU-A never got an End bit
                     internalGap = true;
                 }
                 fuaBuffer_.clear();
                 fuaNalHeader_ = reconstructedHeader;
-                fuaBuffer_.push_back(fuaNalHeader_);
-                if (pkt.size() > 2) {
-                    fuaBuffer_.insert(fuaBuffer_.end(), pkt.begin() + 2, pkt.end());
+                const size_t fragBytes = pktSize - 2;
+                fuaBuffer_.resize(1 + fragBytes);
+                fuaBuffer_[0] = fuaNalHeader_;
+                if (fragBytes > 0) {
+                    std::memcpy(fuaBuffer_.data() + 1, pktData + 2, fragBytes);
                 }
                 fuaActive_ = true;
             } else if (fuaActive_) {
                 if (reconstructedHeader != fuaNalHeader_) {
-                    // Mismatched fragment header
                     fuaActive_ = false;
                     fuaBuffer_.clear();
                     internalGap = true;
                     continue;
                 }
-                if (pkt.size() > 2) {
-                    fuaBuffer_.insert(fuaBuffer_.end(), pkt.begin() + 2, pkt.end());
+                const size_t fragBytes = pktSize - 2;
+                if (fragBytes > 0) {
+                    const size_t oldSz = fuaBuffer_.size();
+                    fuaBuffer_.resize(oldSz + fragBytes);
+                    std::memcpy(fuaBuffer_.data() + oldSz, pktData + 2, fragBytes);
                 }
             } else {
-                // Missing FU-A start fragment
                 internalGap = true;
                 continue;
             }
@@ -438,7 +530,6 @@ void H264RtpDepacketizer::flushFrame(PendingFrame& pf, bool hadGap) {
     }
 
     if (fuaActive_) {
-        // Incomplete FU-A at end of access unit
         fuaActive_ = false;
         fuaBuffer_.clear();
         internalGap = true;
@@ -473,10 +564,7 @@ void H264RtpDepacketizer::flushFrame(PendingFrame& pf, bool hadGap) {
     };
 
     if (frame.annexBData.empty()) {
-        {
-            std::lock_guard<std::mutex> lock(metricsMutex_);
-            metrics_.framesDropped++;
-        }
+        framesDropped_.fetch_add(1, std::memory_order_relaxed);
         awaitingKeyframe_ = true;
         maybeRequestKeyframe();
         return;
@@ -488,10 +576,7 @@ void H264RtpDepacketizer::flushFrame(PendingFrame& pf, bool hadGap) {
     }
 
     if (frame.hadPacketLoss) {
-        {
-            std::lock_guard<std::mutex> lock(metricsMutex_);
-            metrics_.framesDropped++;
-        }
+        framesDropped_.fetch_add(1, std::memory_order_relaxed);
         awaitingKeyframe_ = true;
         maybeRequestKeyframe();
         return;
@@ -500,18 +585,12 @@ void H264RtpDepacketizer::flushFrame(PendingFrame& pf, bool hadGap) {
     if (frame.isKeyframe) {
         awaitingKeyframe_ = false;
     } else if (awaitingKeyframe_) {
-        {
-            std::lock_guard<std::mutex> lock(metricsMutex_);
-            metrics_.framesDropped++;
-        }
+        framesDropped_.fetch_add(1, std::memory_order_relaxed);
         maybeRequestKeyframe();
         return;
     }
 
-    {
-        std::lock_guard<std::mutex> lock(metricsMutex_);
-        metrics_.framesAssembled++;
-    }
+    framesAssembled_.fetch_add(1, std::memory_order_relaxed);
     if (onFrame_) {
         onFrame_(std::move(frame));
     }

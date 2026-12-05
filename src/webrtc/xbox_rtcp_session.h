@@ -74,11 +74,14 @@ private:
     uint32_t lastRtpTs_ = 0;
     double jitter90k_ = 0.0;
 
-    // SR / REMB timing
+    // SR / REMB timing & turbo startup ramp + dynamic loss-aware congestion guard
     bool hasSr_ = false;
     double lastSrRecvMs_ = 0.0;
+    double firstPacketMs_ = 0.0;
     double lastPeriodicFeedbackMs_ = 0.0;
     bool initialRembSent_ = false;
+    double rembScale_ = 1.0;          // 0.50..1.00 dynamic congestion protection multiplier
+    uint32_t cleanIntervals_ = 0;     // Consecutive low-loss 1s intervals for smooth ramp-back
 
     // Missing sequence numbers awaiting NACK recovery
     std::map<uint16_t, MissingPacket> missingSeqs_;

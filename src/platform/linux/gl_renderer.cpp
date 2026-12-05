@@ -52,6 +52,12 @@ struct GlProcs {
     decltype(&::glFramebufferTexture2D) FramebufferTexture2D = nullptr;
     decltype(&::glCheckFramebufferStatus) CheckFramebufferStatus = nullptr;
     decltype(&::glDeleteFramebuffers) DeleteFramebuffers = nullptr;
+    decltype(&::glGenBuffers) GenBuffers = nullptr;
+    decltype(&::glDeleteBuffers) DeleteBuffers = nullptr;
+    decltype(&::glBindBuffer) BindBuffer = nullptr;
+    decltype(&::glBufferData) BufferData = nullptr;
+    decltype(&::glMapBufferRange) MapBufferRange = nullptr;
+    decltype(&::glUnmapBuffer) UnmapBuffer = nullptr;
 };
 #else
 struct GlProcs {
@@ -80,6 +86,12 @@ struct GlProcs {
     PFNGLFRAMEBUFFERTEXTURE2DPROC FramebufferTexture2D = nullptr;
     PFNGLCHECKFRAMEBUFFERSTATUSPROC CheckFramebufferStatus = nullptr;
     PFNGLDELETEFRAMEBUFFERSPROC DeleteFramebuffers = nullptr;
+    PFNGLGENBUFFERSPROC GenBuffers = nullptr;
+    PFNGLDELETEBUFFERSPROC DeleteBuffers = nullptr;
+    PFNGLBINDBUFFERPROC BindBuffer = nullptr;
+    PFNGLBUFFERDATAPROC BufferData = nullptr;
+    PFNGLMAPBUFFERRANGEPROC MapBufferRange = nullptr;
+    PFNGLUNMAPBUFFERPROC UnmapBuffer = nullptr;
 };
 #endif
 
@@ -94,6 +106,12 @@ bool loadGlSym(Fn& outFn, const char* name) {
         return false;
     }
     return true;
+}
+
+template <typename Fn>
+bool loadOptionalGlSym(Fn& outFn, const char* name) {
+    outFn = reinterpret_cast<Fn>(SDL_GL_GetProcAddress(name));
+    return outFn != nullptr;
 }
 #endif
 
@@ -390,33 +408,52 @@ bool GlRenderer::loadGlFunctions() {
     g_gl.FramebufferTexture2D = &::glFramebufferTexture2D;
     g_gl.CheckFramebufferStatus = &::glCheckFramebufferStatus;
     g_gl.DeleteFramebuffers = &::glDeleteFramebuffers;
+    g_gl.GenBuffers = &::glGenBuffers;
+    g_gl.DeleteBuffers = &::glDeleteBuffers;
+    g_gl.BindBuffer = &::glBindBuffer;
+    g_gl.BufferData = &::glBufferData;
+    g_gl.MapBufferRange = &::glMapBufferRange;
+    g_gl.UnmapBuffer = &::glUnmapBuffer;
+    pboSupported_ = true;
     return true;
 #else
-    return loadGlSym(g_gl.ActiveTexture, "glActiveTexture") &&
-           loadGlSym(g_gl.CreateShader, "glCreateShader") &&
-           loadGlSym(g_gl.ShaderSource, "glShaderSource") &&
-           loadGlSym(g_gl.CompileShader, "glCompileShader") &&
-           loadGlSym(g_gl.GetShaderiv, "glGetShaderiv") &&
-           loadGlSym(g_gl.GetShaderInfoLog, "glGetShaderInfoLog") &&
-           loadGlSym(g_gl.DeleteShader, "glDeleteShader") &&
-           loadGlSym(g_gl.CreateProgram, "glCreateProgram") &&
-           loadGlSym(g_gl.AttachShader, "glAttachShader") &&
-           loadGlSym(g_gl.LinkProgram, "glLinkProgram") &&
-           loadGlSym(g_gl.GetProgramiv, "glGetProgramiv") &&
-           loadGlSym(g_gl.GetProgramInfoLog, "glGetProgramInfoLog") &&
-           loadGlSym(g_gl.DeleteProgram, "glDeleteProgram") &&
-           loadGlSym(g_gl.UseProgram, "glUseProgram") &&
-           loadGlSym(g_gl.GetUniformLocation, "glGetUniformLocation") &&
-           loadGlSym(g_gl.Uniform1i, "glUniform1i") &&
-           loadGlSym(g_gl.Uniform4f, "glUniform4f") &&
-           loadGlSym(g_gl.GenVertexArrays, "glGenVertexArrays") &&
-           loadGlSym(g_gl.BindVertexArray, "glBindVertexArray") &&
-           loadGlSym(g_gl.DeleteVertexArrays, "glDeleteVertexArrays") &&
-           loadGlSym(g_gl.GenFramebuffers, "glGenFramebuffers") &&
-           loadGlSym(g_gl.BindFramebuffer, "glBindFramebuffer") &&
-           loadGlSym(g_gl.FramebufferTexture2D, "glFramebufferTexture2D") &&
-           loadGlSym(g_gl.CheckFramebufferStatus, "glCheckFramebufferStatus") &&
-           loadGlSym(g_gl.DeleteFramebuffers, "glDeleteFramebuffers");
+    const bool coreOk =
+        loadGlSym(g_gl.ActiveTexture, "glActiveTexture") &&
+        loadGlSym(g_gl.CreateShader, "glCreateShader") &&
+        loadGlSym(g_gl.ShaderSource, "glShaderSource") &&
+        loadGlSym(g_gl.CompileShader, "glCompileShader") &&
+        loadGlSym(g_gl.GetShaderiv, "glGetShaderiv") &&
+        loadGlSym(g_gl.GetShaderInfoLog, "glGetShaderInfoLog") &&
+        loadGlSym(g_gl.DeleteShader, "glDeleteShader") &&
+        loadGlSym(g_gl.CreateProgram, "glCreateProgram") &&
+        loadGlSym(g_gl.AttachShader, "glAttachShader") &&
+        loadGlSym(g_gl.LinkProgram, "glLinkProgram") &&
+        loadGlSym(g_gl.GetProgramiv, "glGetProgramiv") &&
+        loadGlSym(g_gl.GetProgramInfoLog, "glGetProgramInfoLog") &&
+        loadGlSym(g_gl.DeleteProgram, "glDeleteProgram") &&
+        loadGlSym(g_gl.UseProgram, "glUseProgram") &&
+        loadGlSym(g_gl.GetUniformLocation, "glGetUniformLocation") &&
+        loadGlSym(g_gl.Uniform1i, "glUniform1i") &&
+        loadGlSym(g_gl.Uniform4f, "glUniform4f") &&
+        loadGlSym(g_gl.GenVertexArrays, "glGenVertexArrays") &&
+        loadGlSym(g_gl.BindVertexArray, "glBindVertexArray") &&
+        loadGlSym(g_gl.DeleteVertexArrays, "glDeleteVertexArrays") &&
+        loadGlSym(g_gl.GenFramebuffers, "glGenFramebuffers") &&
+        loadGlSym(g_gl.BindFramebuffer, "glBindFramebuffer") &&
+        loadGlSym(g_gl.FramebufferTexture2D, "glFramebufferTexture2D") &&
+        loadGlSym(g_gl.CheckFramebufferStatus, "glCheckFramebufferStatus") &&
+        loadGlSym(g_gl.DeleteFramebuffers, "glDeleteFramebuffers");
+    if (!coreOk) {
+        return false;
+    }
+    pboSupported_ =
+        loadOptionalGlSym(g_gl.GenBuffers, "glGenBuffers") &&
+        loadOptionalGlSym(g_gl.DeleteBuffers, "glDeleteBuffers") &&
+        loadOptionalGlSym(g_gl.BindBuffer, "glBindBuffer") &&
+        loadOptionalGlSym(g_gl.BufferData, "glBufferData") &&
+        loadOptionalGlSym(g_gl.MapBufferRange, "glMapBufferRange") &&
+        loadOptionalGlSym(g_gl.UnmapBuffer, "glUnmapBuffer");
+    return true;
 #endif
 }
 
@@ -577,6 +614,13 @@ bool GlRenderer::init(uint32_t width, uint32_t height, bool startFullscreen, con
     createPlaneTex(texV_);
     glBindTexture(GL_TEXTURE_2D, 0);
 
+    if (pboSupported_) {
+        g_gl.GenBuffers(2, pboY_);
+        g_gl.GenBuffers(2, pboUV_);
+        g_gl.GenBuffers(2, pboV_);
+        pboIdx_ = 0;
+    }
+
     if (!compileShaders()) {
         shutdown();
         return false;
@@ -591,7 +635,8 @@ bool GlRenderer::init(uint32_t width, uint32_t height, bool startFullscreen, con
              "Initialized OpenGL 3.3 Core renderer on '" + adapterName_ +
              "' (" + std::to_string(backbufferW_) + "x" + std::to_string(backbufferH_) +
              " @ " + std::to_string(displayRefreshHz()) + " Hz, immediate=" +
-             (tearingSupported_ ? "true" : "false") + ")");
+             (tearingSupported_ ? "true" : "false") +
+             ", pbo=" + (pboSupported_ ? "async-2x" : "direct") + ")");
     return true;
 }
 
@@ -599,6 +644,7 @@ void GlRenderer::shutdown() {
     {
         std::lock_guard<std::mutex> lock(frameMutex_);
         pendingFrame_ = LinuxDecodedFrame{};
+        framePool_.clear();
         hasNewFrame_ = false;
         hasUploadedFrame_ = false;
         videoW_ = 0;
@@ -613,6 +659,14 @@ void GlRenderer::shutdown() {
         destroyProgram(progCas_);
         destroyProgram(progLanczos_);
         destroyProgram(progBilinear_);
+
+        if (g_gl.DeleteBuffers) {
+            if (pboY_[0] || pboY_[1]) { g_gl.DeleteBuffers(2, pboY_); pboY_[0] = pboY_[1] = 0; }
+            if (pboUV_[0] || pboUV_[1]) { g_gl.DeleteBuffers(2, pboUV_); pboUV_[0] = pboUV_[1] = 0; }
+            if (pboV_[0] || pboV_[1]) { g_gl.DeleteBuffers(2, pboV_); pboV_[0] = pboV_[1] = 0; }
+        }
+        pboSupported_ = false;
+        pboIdx_ = 0;
 
         if (captureFbo_ != 0 && g_gl.DeleteFramebuffers) {
             g_gl.DeleteFramebuffers(1, &captureFbo_);
@@ -684,12 +738,40 @@ void GlRenderer::toggleFullscreen() {
     setFullscreen(!isFullscreen_);
 }
 
+LinuxDecodedFrame GlRenderer::acquireFrameBuffer() {
+    std::lock_guard<std::mutex> lock(frameMutex_);
+    if (!framePool_.empty()) {
+        LinuxDecodedFrame recycled = std::move(framePool_.back());
+        framePool_.pop_back();
+        return recycled;
+    }
+    return LinuxDecodedFrame{};
+}
+
+void GlRenderer::recycleFrameBuffer(LinuxDecodedFrame&& frame) {
+    if (frame.yPlane.capacity() == 0) {
+        return;
+    }
+    frame.width = 0;
+    frame.height = 0;
+    std::lock_guard<std::mutex> lock(frameMutex_);
+    if (framePool_.size() < 3) {
+        framePool_.push_back(std::move(frame));
+    }
+}
+
 void GlRenderer::submitDecodedFrame(LinuxDecodedFrame&& frame) {
     if (frame.width == 0 || frame.height == 0 || frame.yPlane.empty()) {
+        recycleFrameBuffer(std::move(frame));
         return;
     }
     {
         std::lock_guard<std::mutex> lock(frameMutex_);
+        if (hasNewFrame_ && pendingFrame_.yPlane.capacity() > 0 && framePool_.size() < 3) {
+            pendingFrame_.width = 0;
+            pendingFrame_.height = 0;
+            framePool_.push_back(std::move(pendingFrame_));
+        }
         pendingFrame_ = std::move(frame);
         hasNewFrame_ = true;
     }
@@ -731,6 +813,52 @@ void GlRenderer::waitForFrameOrInput(uint32_t timeoutMs) {
     }
 }
 
+void GlRenderer::uploadPlaneTexture(uint32_t tex,
+                                    uint32_t pbo,
+                                    bool reallocTex,
+                                    uint32_t internalFmt,
+                                    uint32_t format,
+                                    uint32_t w,
+                                    uint32_t h,
+                                    const uint8_t* srcData,
+                                    size_t srcBytes) {
+    glBindTexture(GL_TEXTURE_2D, tex);
+    if (reallocTex) {
+        if (pboSupported_) {
+            g_gl.BindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+        }
+        glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(internalFmt),
+                     static_cast<GLsizei>(w), static_cast<GLsizei>(h),
+                     0, format, GL_UNSIGNED_BYTE, srcData);
+        return;
+    }
+
+    if (pboSupported_ && pbo != 0 && srcBytes > 0) {
+        g_gl.BindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo);
+        // Orphan the staging PBO so the GPU driver never stalls waiting on the previous frame's DMA transfer.
+        g_gl.BufferData(GL_PIXEL_UNPACK_BUFFER, static_cast<GLsizeiptr>(srcBytes), nullptr, GL_STREAM_DRAW);
+        void* mapped = g_gl.MapBufferRange(
+            GL_PIXEL_UNPACK_BUFFER,
+            0,
+            static_cast<GLsizeiptr>(srcBytes),
+            GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
+        if (mapped) {
+            std::memcpy(mapped, srcData, srcBytes);
+            g_gl.UnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
+                            static_cast<GLsizei>(w), static_cast<GLsizei>(h),
+                            format, GL_UNSIGNED_BYTE, nullptr);
+            g_gl.BindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+            return;
+        }
+        g_gl.BindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    }
+
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
+                    static_cast<GLsizei>(w), static_cast<GLsizei>(h),
+                    format, GL_UNSIGNED_BYTE, srcData);
+}
+
 void GlRenderer::uploadPendingFrame() {
     LinuxDecodedFrame frame;
     {
@@ -744,6 +872,7 @@ void GlRenderer::uploadPendingFrame() {
     hasNewFrameAtomic_.store(false, std::memory_order_release);
 
     if (frame.width == 0 || frame.height == 0 || frame.yPlane.empty()) {
+        recycleFrameBuffer(std::move(frame));
         return;
     }
 
@@ -751,70 +880,58 @@ void GlRenderer::uploadPendingFrame() {
     const uint32_t h = frame.height;
     const uint32_t uvW = (w + 1u) / 2u;
     const uint32_t uvH = (h + 1u) / 2u;
+    const uint32_t slot = pboIdx_ & 1u;
 
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 
-    // Upload Y plane (GL_R8)
-    glBindTexture(GL_TEXTURE_2D, texY_);
+    // Upload Y plane (GL_R8) via double-buffered async PBO
     glPixelStorei(GL_UNPACK_ROW_LENGTH, static_cast<GLint>(frame.yStride));
-    if (texYWidth_ != w || texYHeight_ != h) {
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, static_cast<GLsizei>(w), static_cast<GLsizei>(h),
-                     0, GL_RED, GL_UNSIGNED_BYTE, frame.yPlane.data());
+    const bool reallocY = (texYWidth_ != w || texYHeight_ != h);
+    const size_t yBytes = std::min(frame.yPlane.size(), static_cast<size_t>(frame.yStride) * h);
+    uploadPlaneTexture(texY_, pboY_[slot], reallocY, GL_R8, GL_RED, w, h, frame.yPlane.data(), yBytes);
+    if (reallocY) {
         texYWidth_ = w;
         texYHeight_ = h;
-    } else {
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(w), static_cast<GLsizei>(h),
-                        GL_RED, GL_UNSIGNED_BYTE, frame.yPlane.data());
     }
 
     if (frame.isNv12 && !frame.uvPlane.empty()) {
         // Upload interleaved UV plane (GL_RG8)
-        glBindTexture(GL_TEXTURE_2D, texUV_);
         const uint32_t uvRowPixels = frame.uvStride / 2u;
         glPixelStorei(GL_UNPACK_ROW_LENGTH, static_cast<GLint>(uvRowPixels));
-        if (!texIsNv12_ || texUvWidth_ != uvW || texUvHeight_ != uvH) {
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RG8, static_cast<GLsizei>(uvW), static_cast<GLsizei>(uvH),
-                         0, GL_RG, GL_UNSIGNED_BYTE, frame.uvPlane.data());
+        const bool reallocUv = (!texIsNv12_ || texUvWidth_ != uvW || texUvHeight_ != uvH);
+        const size_t uvBytes = std::min(frame.uvPlane.size(), static_cast<size_t>(frame.uvStride) * uvH);
+        uploadPlaneTexture(texUV_, pboUV_[slot], reallocUv, GL_RG8, GL_RG, uvW, uvH, frame.uvPlane.data(), uvBytes);
+        if (reallocUv) {
             texUvWidth_ = uvW;
             texUvHeight_ = uvH;
             texIsNv12_ = true;
-        } else {
-            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(uvW), static_cast<GLsizei>(uvH),
-                            GL_RG, GL_UNSIGNED_BYTE, frame.uvPlane.data());
         }
     } else if (!frame.isNv12 && !frame.uPlane.empty() && !frame.vPlane.empty()) {
         // Upload planar U (texUV_) and V (texV_) as GL_R8
         glPixelStorei(GL_UNPACK_ROW_LENGTH, static_cast<GLint>(frame.uvStride));
         const bool reallocChroma = texIsNv12_ || texUvWidth_ != uvW || texUvHeight_ != uvH;
+        const size_t uBytes = std::min(frame.uPlane.size(), static_cast<size_t>(frame.uvStride) * uvH);
+        const size_t vBytes = std::min(frame.vPlane.size(), static_cast<size_t>(frame.uvStride) * uvH);
 
-        glBindTexture(GL_TEXTURE_2D, texUV_);
+        uploadPlaneTexture(texUV_, pboUV_[slot], reallocChroma, GL_R8, GL_RED, uvW, uvH, frame.uPlane.data(), uBytes);
+        uploadPlaneTexture(texV_, pboV_[slot], reallocChroma, GL_R8, GL_RED, uvW, uvH, frame.vPlane.data(), vBytes);
         if (reallocChroma) {
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, static_cast<GLsizei>(uvW), static_cast<GLsizei>(uvH),
-                         0, GL_RED, GL_UNSIGNED_BYTE, frame.uPlane.data());
-        } else {
-            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(uvW), static_cast<GLsizei>(uvH),
-                            GL_RED, GL_UNSIGNED_BYTE, frame.uPlane.data());
-        }
-
-        glBindTexture(GL_TEXTURE_2D, texV_);
-        if (reallocChroma) {
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, static_cast<GLsizei>(uvW), static_cast<GLsizei>(uvH),
-                         0, GL_RED, GL_UNSIGNED_BYTE, frame.vPlane.data());
             texUvWidth_ = uvW;
             texUvHeight_ = uvH;
             texIsNv12_ = false;
-        } else {
-            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(uvW), static_cast<GLsizei>(uvH),
-                            GL_RED, GL_UNSIGNED_BYTE, frame.vPlane.data());
         }
     }
 
     glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
     glBindTexture(GL_TEXTURE_2D, 0);
+    pboIdx_ ^= 1u;
 
     videoW_ = w;
     videoH_ = h;
     hasUploadedFrame_ = true;
+
+    // Return backing YUV plane memory to the pool for the decode thread (zero per-frame malloc/free)
+    recycleFrameBuffer(std::move(frame));
 }
 
 void GlRenderer::bindVideoTextures() {

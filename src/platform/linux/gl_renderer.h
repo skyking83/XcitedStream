@@ -31,6 +31,10 @@ public:
     void toggleFullscreen();
     bool isFullscreen() const { return isFullscreen_; }
 
+    // Thread-safe: acquire a recycled frame buffer (zero per-frame heap churn on decode thread)
+    LinuxDecodedFrame acquireFrameBuffer();
+    void recycleFrameBuffer(LinuxDecodedFrame&& frame);
+
     // Thread-safe: called from video decode thread to submit latest decoded YUV frame.
     // Pushes a custom SDL wake event so waitForFrameOrInput() wakes in <0.1 ms.
     void submitDecodedFrame(LinuxDecodedFrame&& frame);
@@ -73,6 +77,15 @@ private:
     bool loadGlFunctions();
     bool compileShaders();
     void uploadPendingFrame();
+    void uploadPlaneTexture(uint32_t tex,
+                            uint32_t pbo,
+                            bool reallocTex,
+                            uint32_t internalFmt,
+                            uint32_t format,
+                            uint32_t w,
+                            uint32_t h,
+                            const uint8_t* srcData,
+                            size_t srcBytes);
     void drawVideoQuad(uint32_t targetW, uint32_t targetH, const VideoSettings& settings, bool flipVertical = false);
     void bindVideoTextures();
 
@@ -116,6 +129,13 @@ private:
     uint32_t texUvHeight_ = 0;
     bool texIsNv12_ = true;
 
+    // Double-buffered async Pixel Buffer Objects (PBOs) for non-stalling DMA plane uploads
+    bool pboSupported_ = false;
+    uint32_t pboY_[2] = {0, 0};
+    uint32_t pboUV_[2] = {0, 0};
+    uint32_t pboV_[2] = {0, 0};
+    uint32_t pboIdx_ = 0;
+
     // Offscreen FBO for native-resolution screenshot capture
     uint32_t captureFbo_ = 0;
     uint32_t captureTex_ = 0;
@@ -126,9 +146,10 @@ private:
     ShaderProgram progLanczos_;
     ShaderProgram progCas_;
 
-    // Thread-safe latest decoded frame
+    // Thread-safe latest decoded frame & recycled buffer pool
     std::mutex frameMutex_;
     LinuxDecodedFrame pendingFrame_;
+    std::vector<LinuxDecodedFrame> framePool_;
     bool hasNewFrame_ = false;
     bool hasUploadedFrame_ = false;
     uint32_t videoW_ = 0;

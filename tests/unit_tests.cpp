@@ -20,6 +20,8 @@
 #include "platform/linux/gl_renderer.h"
 #endif
 
+#include <algorithm>
+#include <chrono>
 #include <iostream>
 #include <filesystem>
 #include <fstream>
@@ -246,6 +248,71 @@ void testH264RtpDepacketizer() {
     EXPECT_EQ(emitted[0].annexBData[1], 0x00);
     EXPECT_EQ(emitted[0].annexBData[2], 0x00);
     EXPECT_EQ(emitted[0].annexBData[3], 0x01);
+
+    // Test out-of-order FU-A reassembly (seq 10, 12(M), 11 -> must assemble cleanly in seq order 10, 11, 12)
+    // Wait: marker on 12 arrives before 11, so push 10, 11 out-of-order (11 then 10 then 12(M))
+    std::vector<uint8_t> oooStart = { 0x7C, 0x81, 0x11, 0x22 }; // non-IDR slice (type 1), Start
+    std::vector<uint8_t> oooMid   = { 0x7C, 0x01, 0x33, 0x44 }; // Middle
+    std::vector<uint8_t> oooEnd   = { 0x7C, 0x41, 0x55, 0x66 }; // End
+    auto o1 = makeRtp(10, 91500, false, oooStart);
+    auto o2 = makeRtp(11, 91500, false, oooMid);
+    auto o3 = makeRtp(12, 91500, true,  oooEnd);
+    dep.pushRtpPacket(o2.data(), o2.size()); // arrive 11 first
+    dep.pushRtpPacket(o1.data(), o1.size()); // then 10
+    dep.pushRtpPacket(o3.data(), o3.size()); // then 12 with marker
+
+    EXPECT_EQ(emitted.size(), 2u);
+    EXPECT_TRUE(!emitted[1].isKeyframe);
+    const std::vector<uint8_t> expectedOoo = { 0x00, 0x00, 0x00, 0x01, 0x61, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 };
+    EXPECT_EQ(emitted[1].annexBData.size(), expectedOoo.size());
+    if (emitted[1].annexBData.size() == expectedOoo.size()) {
+        EXPECT_TRUE(std::memcmp(emitted[1].annexBData.data(), expectedOoo.data(), expectedOoo.size()) == 0);
+    }
+
+    // High-throughput arena pool stress test: 300 frames x 40 packets (12,000 RTP packets, ~14 MB)
+    uint64_t benchFrames = 0;
+    size_t benchBytes = 0;
+    H264RtpDepacketizer benchDep;
+    benchDep.setLowLatencyMode(true, 1);
+    benchDep.setFrameCallback([&](AssembledVideoFrame&& f) {
+        ++benchFrames;
+        benchBytes += f.annexBData.size();
+    });
+    std::vector<uint8_t> idrStart(1200, 0x5A);
+    idrStart[0] = 0x7C; idrStart[1] = 0x85;
+    std::vector<uint8_t> idrMid(1200, 0xA5);
+    idrMid[0] = 0x7C; idrMid[1] = 0x05;
+    std::vector<uint8_t> idrEnd(1200, 0x3C);
+    idrEnd[0] = 0x7C; idrEnd[1] = 0x45;
+
+    std::vector<uint8_t> pktStart(1200, 0x5A);
+    pktStart[0] = 0x7C; pktStart[1] = 0x81;
+    std::vector<uint8_t> pktMid(1200, 0xA5);
+    pktMid[0] = 0x7C; pktMid[1] = 0x01;
+    std::vector<uint8_t> pktEnd(1200, 0x3C);
+    pktEnd[0] = 0x7C; pktEnd[1] = 0x41;
+
+    uint16_t seq = 100;
+    uint32_t ts = 180000;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int f = 0; f < 300; ++f) {
+        for (int k = 0; k < 40; ++k) {
+            const auto& pl = (f == 0)
+                                 ? ((k == 0) ? idrStart : ((k == 39) ? idrEnd : idrMid))
+                                 : ((k == 0) ? pktStart : ((k == 39) ? pktEnd : pktMid));
+            auto rtp = makeRtp(seq++, ts, k == 39, pl);
+            benchDep.pushRtpPacket(rtp.data(), rtp.size());
+        }
+        ts += 1500;
+    }
+    const double benchMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const auto m = benchDep.getMetrics();
+    EXPECT_EQ(benchFrames, 300u);
+    EXPECT_EQ(m.packetsReceived, 12000u);
+    EXPECT_EQ(m.packetsLost, 0u);
+    EXPECT_TRUE(benchBytes > 14'000'000u);
+    std::cout << "[BENCH] H264RtpDepacketizer arena pool: 12,000 RTP pkts (300 frames) in "
+              << benchMs << " ms (" << (12000.0 / std::max(benchMs, 0.001)) << " kpps)\n";
     ++gPassed;
 }
 
