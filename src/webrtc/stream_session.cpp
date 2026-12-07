@@ -1076,10 +1076,24 @@ void StreamSession::handleMessageChannelText(const std::string& text) {
     } else if (type == "TransactionStart") {
         const std::string id = j.value("id", "");
         const std::string target = j.value("target", "");
-        LOG_INFO("MessageDC", "TransactionStart target=" + target);
+        const std::string content = j.contains("content")
+                                        ? (j["content"].is_string() ? j["content"].get<std::string>() : j["content"].dump())
+                                        : std::string{};
+        LOG_INFO("MessageDC", "TransactionStart target=" + target +
+                                  (content.empty() ? "" : (" content=" + content)));
 
         auto dc = messageDc_;
         if (target.find("serverInitiatedDisconnect") != std::string::npos) {
+            std::string reason;
+            if (!content.empty()) {
+                try {
+                    const auto cj = nlohmann::json::parse(content);
+                    if (cj.is_object()) {
+                        reason = cj.value("reason", "");
+                    }
+                } catch (...) {
+                }
+            }
             if (dc && dc->isOpen()) {
                 nlohmann::json ack = {
                     {"type", "TransactionComplete"},
@@ -1092,7 +1106,10 @@ void StreamSession::handleMessageChannelText(const std::string& text) {
                 }
             }
             stopRequested_.store(true);
-            setState(SessionState::Disconnected, "Disconnected by Xbox console");
+            const std::string msg = reason.empty()
+                                        ? "Disconnected by Xbox console"
+                                        : ("Disconnected by Xbox console (" + reason + ")");
+            setState(SessionState::Disconnected, msg);
         } else if (dc && dc->isOpen()) {
             nlohmann::json ack = {
                 {"type", "TransactionComplete"},
@@ -1150,7 +1167,7 @@ void StreamSession::sendGamepadChanged(uint8_t index, bool added) {
 
 void StreamSession::inputLoopThread(uint32_t pollingRateHz) {
 #ifdef _WIN32
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 #elif defined(__APPLE__)
     pthread_setname_np("xcited-input");
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);

@@ -292,7 +292,6 @@ void D3D11Renderer::shutdown() {
     psBilinear_.Reset();
     quadVs_.Reset();
 
-    vpInputViewCache_.clear();
     cpuUploadNv12_.Reset();
     cpuUploadW_ = 0;
     cpuUploadH_ = 0;
@@ -303,8 +302,6 @@ void D3D11Renderer::shutdown() {
     rgbW_ = 0;
     rgbH_ = 0;
 
-    vpInputViewCache_.clear();
-    vpCacheResetPending_.store(false);
     videoProcessor_.Reset();
     vpEnum_.Reset();
     videoContext_.Reset();
@@ -490,7 +487,6 @@ bool D3D11Renderer::ensureStagingNv12(uint32_t w, uint32_t h) {
         return true;
     }
 
-    vpInputViewCache_.clear();
     cpuUploadNv12_.Reset();
 
     D3D11_TEXTURE2D_DESC desc{};
@@ -566,7 +562,6 @@ bool D3D11Renderer::ensureVideoProcessor(uint32_t srcW,
                               vpDstW_ != dstW || vpDstH_ != dstH;
 
     if (needRecreate) {
-        vpInputViewCache_.clear();
         rgbIntermediateVpov_.Reset();
         videoProcessor_.Reset();
         vpEnum_.Reset();
@@ -711,36 +706,18 @@ void D3D11Renderer::convertNv12ViaVideoProcessor(ID3D11Texture2D* srcTex,
         return;
     }
 
-    if (vpCacheResetPending_.exchange(false, std::memory_order_acq_rel)) {
-        vpInputViewCache_.clear();
-    }
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivDesc{};
+    ivDesc.FourCC = 0;
+    ivDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+    ivDesc.Texture2D.MipSlice = 0;
+    ivDesc.Texture2D.ArraySlice = subresource;
 
-    ID3D11VideoProcessorInputView* inputViewPtr = nullptr;
-    for (const auto& entry : vpInputViewCache_) {
-        if (entry.tex == srcTex && entry.subresource == subresource && entry.view) {
-            inputViewPtr = entry.view.Get();
-            break;
-        }
-    }
-
-    if (!inputViewPtr) {
-        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivDesc{};
-        ivDesc.FourCC = 0;
-        ivDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-        ivDesc.Texture2D.MipSlice = 0;
-        ivDesc.Texture2D.ArraySlice = subresource;
-
-        ComPtr<ID3D11VideoProcessorInputView> newView;
-        HRESULT hr = videoDevice_->CreateVideoProcessorInputView(srcTex, vpEnum_.Get(), &ivDesc, &newView);
-        if (FAILED(hr) || !newView) {
-            LOG_WARN("D3D11Renderer", "CreateVideoProcessorInputView failed: " + hrToHex(hr));
-            return;
-        }
-        inputViewPtr = newView.Get();
-        if (vpInputViewCache_.size() >= 32) {
-            vpInputViewCache_.clear();
-        }
-        vpInputViewCache_.push_back(CachedVpInputView{srcTex, subresource, std::move(newView)});
+    // Use a transient view so we never hold D3D11 COM references on Media Foundation's DXVA surface pool across frames
+    ComPtr<ID3D11VideoProcessorInputView> inputView;
+    HRESULT hr = videoDevice_->CreateVideoProcessorInputView(srcTex, vpEnum_.Get(), &ivDesc, &inputView);
+    if (FAILED(hr) || !inputView) {
+        LOG_WARN("D3D11Renderer", "CreateVideoProcessorInputView failed: " + hrToHex(hr));
+        return;
     }
 
     RECT srcRect{ 0, 0, static_cast<LONG>(srcW), static_cast<LONG>(srcH) };
@@ -753,9 +730,9 @@ void D3D11Renderer::convertNv12ViaVideoProcessor(ID3D11Texture2D* srcTex,
     stream.Enable = TRUE;
     stream.OutputIndex = 0;
     stream.InputFrameOrField = 0;
-    stream.pInputSurface = inputViewPtr;
+    stream.pInputSurface = inputView.Get();
 
-    HRESULT hr = videoContext_->VideoProcessorBlt(videoProcessor_.Get(), rgbIntermediateVpov_.Get(), 0, 1, &stream);
+    hr = videoContext_->VideoProcessorBlt(videoProcessor_.Get(), rgbIntermediateVpov_.Get(), 0, 1, &stream);
     if (FAILED(hr)) {
         LOG_WARN("D3D11Renderer", "VideoProcessorBlt failed: " + hrToHex(hr));
     }
@@ -887,13 +864,10 @@ void D3D11Renderer::submitDecodedFrame(const DecodedFrame& frame) {
 }
 
 void D3D11Renderer::clearFrame() {
-    {
-        std::lock_guard<std::mutex> lock(frameMutex_);
-        latestFrame_ = DecodedFrame{};
-        hasNewFrame_ = false;
-        hasAnyFrame_ = false;
-    }
-    vpCacheResetPending_.store(true, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(frameMutex_);
+    latestFrame_ = DecodedFrame{};
+    hasNewFrame_ = false;
+    hasAnyFrame_ = false;
 }
 
 void D3D11Renderer::waitForFrameOrInput(uint32_t timeoutMs) {

@@ -19,11 +19,11 @@ inline int16_t seqDiff(uint16_t a, uint16_t b) {
 }
 
 constexpr double kPeriodicFeedbackIntervalMs = 1000.0;
-constexpr double kStartupRembBurstDurationMs = 3000.0; // Ramp Xbox encoder to full bitrate in <1s
-constexpr double kStartupFeedbackIntervalMs = 300.0;   // Frequent REMB nudges during first 3s
-constexpr double kNackInitialDelayMs = 1.2;            // Sub-2ms LAN recovery while avoiding micro-reordering
-constexpr double kNackRetransmitGapMs = 9.0;           // Fast retry well inside 16.6ms 60fps frame window
-constexpr double kNackMaxAgeMs = 100.0;                // Stop NACKing stale frames
+constexpr double kStartupRembBurstDurationMs = 2000.0; // Gentle paired RR+REMB warmup during first 2s
+constexpr double kStartupFeedbackIntervalMs = 500.0;   // Paired RR+REMB every 500ms at startup
+constexpr double kNackInitialDelayMs = 2.0;            // Avoid NACKing sub-2ms NIC coalescing/reordering
+constexpr double kNackRetransmitGapMs = 15.0;          // Clean LAN retransmit spacing
+constexpr double kNackMaxAgeMs = 120.0;                // Stop NACKing stale frames
 constexpr uint8_t kNackMaxRetries = 3;
 constexpr size_t kMaxMissingTracked = 128;
 constexpr size_t kMaxNackSeqsPerPacket = 32;
@@ -67,8 +67,6 @@ void XboxRtcpSession::reset() {
     firstPacketMs_ = 0.0;
     lastPeriodicFeedbackMs_ = 0.0;
     initialRembSent_ = false;
-    rembScale_ = 1.0;
-    cleanIntervals_ = 0;
     missingSeqs_.clear();
     nacksSent_ = 0;
     packetsRecovered_ = 0;
@@ -149,8 +147,6 @@ void XboxRtcpSession::incoming(rtc::message_vector& messages, const rtc::message
                 mSsrc = ssrc;
                 initialRembSent_ = false;
                 firstPacketMs_ = nowMs;
-                rembScale_ = 1.0;
-                cleanIntervals_ = 0;
             }
             if (firstPacketMs_ == 0.0) {
                 firstPacketMs_ = nowMs;
@@ -242,17 +238,15 @@ void XboxRtcpSession::incoming(rtc::message_vector& messages, const rtc::message
         }
     }
 
-    // Turbo startup REMB ramp (every 300ms for first 3s) -> steady-state 1.0s RR + REMB heartbeat
+    // Paired RR + REMB heartbeat (500ms during first 2s warmup, then steady 1.0s)
+    // Always pair RR with full requested REMB so Xbox's encoder never oscillates bitrate.
     const bool inStartupRamp = (firstPacketMs_ > 0.0) && ((nowMs - firstPacketMs_) < kStartupRembBurstDurationMs);
     const double feedbackInterval = inStartupRamp ? kStartupFeedbackIntervalMs : kPeriodicFeedbackIntervalMs;
     if (mSsrc != 0 && hasSeq_ && (nowMs - lastPeriodicFeedbackMs_) >= feedbackInterval) {
-        if (!inStartupRamp) {
-            sendAccurateRr(send, nowMs);
-        }
-        const uint32_t baseBr = mRequestedBitrate.load();
-        if (baseBr > 0) {
-            const uint32_t effBr = static_cast<uint32_t>(std::max(2'000'000.0, static_cast<double>(baseBr) * rembScale_));
-            sendRembNow(send, effBr);
+        sendAccurateRr(send, nowMs);
+        const uint32_t br = mRequestedBitrate.load();
+        if (br > 0) {
+            sendRembNow(send, br);
             initialRembSent_ = true;
         }
         lastPeriodicFeedbackMs_ = nowMs;
@@ -302,22 +296,6 @@ void XboxRtcpSession::sendAccurateRr(const rtc::message_callback& send, double n
     uint8_t fractionLost = 0;
     if (expectedInterval > 0 && lostInterval > 0) {
         fractionLost = static_cast<uint8_t>(std::min<uint64_t>(255u, (lostInterval * 256u) / expectedInterval));
-    }
-    // Dynamic loss-aware REMB guard: temporarily trim bitrate on Wi-Fi congestion spikes (>4% loss)
-    // and smoothly ramp right back to 100% ceiling on clean intervals.
-    if (expectedInterval >= 20) {
-        if (fractionLost >= 11) { // >= ~4.3% interval loss
-            rembScale_ = std::max(0.50, rembScale_ * 0.85);
-            cleanIntervals_ = 0;
-        } else if (fractionLost <= 2) { // <= ~0.8% loss
-            ++cleanIntervals_;
-            if (rembScale_ < 1.0 && cleanIntervals_ >= 2) {
-                rembScale_ = std::min(1.0, rembScale_ + 0.10);
-                cleanIntervals_ = 0;
-            }
-        } else {
-            cleanIntervals_ = 0;
-        }
     }
     lastRrExpected_ = expectedTotal;
     lastRrReceived_ = totalReceived_;

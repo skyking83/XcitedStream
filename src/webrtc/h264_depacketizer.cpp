@@ -36,8 +36,8 @@ inline double bitsToDouble(uint64_t bits) {
 }
 
 constexpr uint8_t kAnnexBStartCode[4] = {0x00, 0x00, 0x00, 0x01};
-constexpr double kKeyframeRequestMinIntervalMs = 400.0;
-constexpr double kLowLatencyGapWaitMs = 15.0; // Allows 1-2ms RTCP NACK retransmission to arrive over LAN
+constexpr double kKeyframeRequestMinIntervalMs = 500.0;
+constexpr double kLowLatencyGapWaitMs = 18.0; // Allows 2ms RTCP NACK retransmission to arrive over LAN
 constexpr double kBufferedMaxFrameWaitMs = 50.0;
 constexpr size_t kMaxPooledPendingFrames = 4;
 

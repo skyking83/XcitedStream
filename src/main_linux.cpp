@@ -946,6 +946,11 @@ struct LinuxAppContext {
                         appliedSessionState == SessionState::Error)) {
                 viewState.showInStreamDrawer = false;
                 stopStreamMedia();
+                // Cleanly close PeerConnection & release GSSV session immediately on console-initiated disconnect
+                session.disconnect();
+                if (!viewState.sessionStatusText.empty() && viewState.sessionStatusText != "Disconnected") {
+                    showToastOnUiThread(viewState.sessionStatusText, 6.0);
+                }
             }
         }
     }

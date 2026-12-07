@@ -6,7 +6,6 @@
 #include <d3d11_4.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
-#include <atomic>
 #include <mutex>
 #include <string>
 #include <functional>
@@ -83,16 +82,6 @@ private:
     Microsoft::WRL::ComPtr<ID3D11VideoProcessorEnumerator> vpEnum_;
     Microsoft::WRL::ComPtr<ID3D11VideoProcessor> videoProcessor_;
     uint32_t vpSrcW_ = 0, vpSrcH_ = 0, vpDstW_ = 0, vpDstH_ = 0;
-
-    // Cache of (ID3D11Texture2D*, subresource) -> ID3D11VideoProcessorInputView
-    // Eliminates 60+ COM driver view allocations/destructions per second on Media Foundation's DXVA surface ring.
-    struct CachedVpInputView {
-        ID3D11Texture2D* tex = nullptr;
-        UINT subresource = 0;
-        Microsoft::WRL::ComPtr<ID3D11VideoProcessorInputView> view;
-    };
-    std::vector<CachedVpInputView> vpInputViewCache_;
-    std::atomic<bool> vpCacheResetPending_{false};
 
     // Intermediate RGBA texture (output of NV12->RGBA, input to Lanczos/CAS shader)
     Microsoft::WRL::ComPtr<ID3D11Texture2D> rgbIntermediate_;
