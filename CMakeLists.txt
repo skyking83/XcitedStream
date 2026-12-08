@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.24)
+cmake_minimum_required(VERSION 3.22)
 project(XcitedStream VERSION 1.0.0 LANGUAGES C CXX)
 
 # Embed build version & Git commit SHA for automatic GitHub update detection
@@ -39,6 +39,9 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 if(WIN32)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+if(ANDROID)
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 endif()
 
 if(MSVC)
@@ -167,6 +170,20 @@ if(WIN32)
         ${imgui_SOURCE_DIR}
         ${imgui_SOURCE_DIR}/backends
     )
+elseif(ANDROID)
+    add_library(imgui_lib STATIC
+        ${imgui_SOURCE_DIR}/imgui.cpp
+        ${imgui_SOURCE_DIR}/imgui_draw.cpp
+        ${imgui_SOURCE_DIR}/imgui_tables.cpp
+        ${imgui_SOURCE_DIR}/imgui_widgets.cpp
+        ${imgui_SOURCE_DIR}/backends/imgui_impl_opengl3.cpp
+    )
+    target_include_directories(imgui_lib PUBLIC
+        ${imgui_SOURCE_DIR}
+        ${imgui_SOURCE_DIR}/backends
+    )
+    target_compile_definitions(imgui_lib PUBLIC IMGUI_IMPL_OPENGL_ES3)
+    target_link_libraries(imgui_lib PUBLIC GLESv3 EGL)
 else()
     find_package(PkgConfig REQUIRED)
     find_package(OpenGL REQUIRED)
@@ -221,6 +238,15 @@ if(WIN32)
         src/input/input_manager.cpp
         src/capture/media_capture.cpp
     )
+elseif(ANDROID)
+    add_library(xcited_core STATIC
+        ${XCITED_COMMON_SOURCES}
+        src/platform/android/android_bridge.cpp
+        src/platform/android/android_mediacodec_decoder.cpp
+        src/platform/android/android_gl_renderer.cpp
+        src/platform/android/android_audio_engine.cpp
+        src/platform/android/android_input_manager.cpp
+    )
 else()
     add_library(xcited_core STATIC
         ${XCITED_COMMON_SOURCES}
@@ -272,6 +298,23 @@ if(WIN32)
         src/main.cpp
         resources/xcitedstream.rc
     )
+    target_link_libraries(XcitedStream PRIVATE xcited_core)
+elseif(ANDROID)
+    target_link_libraries(xcited_core PUBLIC
+        android
+        log
+        EGL
+        GLESv3
+        mediandk
+        aaudio
+        z
+    )
+
+    # Native Android JNI shared library loaded by com.skyking83.xcitedstream.NativeBridge
+    add_library(xcitedstream SHARED
+        src/platform/android/android_main.cpp
+    )
+    target_link_libraries(xcitedstream PRIVATE xcited_core)
 else()
     target_link_libraries(xcited_core PUBLIC
         PkgConfig::SDL2
@@ -289,15 +332,16 @@ else()
     add_executable(XcitedStream
         src/main_linux.cpp
     )
+    target_link_libraries(XcitedStream PRIVATE xcited_core)
 endif()
 
-target_link_libraries(XcitedStream PRIVATE xcited_core)
+if(NOT ANDROID)
+    # Unit & Hardware Smoke Test Executable
+    add_executable(XcitedStreamTests
+        tests/unit_tests.cpp
+    )
+    target_link_libraries(XcitedStreamTests PRIVATE xcited_core)
 
-# Unit & Hardware Smoke Test Executable
-add_executable(XcitedStreamTests
-    tests/unit_tests.cpp
-)
-target_link_libraries(XcitedStreamTests PRIVATE xcited_core)
-
-enable_testing()
-add_test(NAME XcitedStreamUnitTests COMMAND XcitedStreamTests)
+    enable_testing()
+    add_test(NAME XcitedStreamUnitTests COMMAND XcitedStreamTests)
+endif()

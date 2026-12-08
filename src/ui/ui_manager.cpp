@@ -9,6 +9,10 @@
 #include <imgui_impl_dx11.h>
 #include <shellapi.h>
 #include <wincodec.h>
+#elif defined(__ANDROID__)
+#include "platform/android/android_bridge.h"
+#include <imgui_impl_opengl3.h>
+#include <cstdlib>
 #else
 #include <imgui_impl_sdl2.h>
 #include <imgui_impl_opengl3.h>
@@ -78,6 +82,8 @@ void openUrlOrPath(const std::string& target) {
     if (target.empty()) return;
 #ifdef _WIN32
     ShellExecuteA(nullptr, "open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+#elif defined(__ANDROID__)
+    androidOpenUrl(target);
 #elif defined(__APPLE__)
     std::string cmd = "open '" + target + "' >/dev/null 2>&1 &";
     int rc = std::system(cmd.c_str());
@@ -119,7 +125,7 @@ ImU32 toU32(const ImVec4& c, float alphaMul = 1.0f) {
 }
 
 bool detectSteamDeckHandheld() {
-#if !defined(_WIN32) && !defined(__APPLE__)
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(__ANDROID__)
     auto envTruthy = [](const char* name) {
         const char* v = std::getenv(name);
         return v && *v && std::string(v) != "0";
@@ -881,7 +887,27 @@ void UiManager::loadFonts() {
     ImGuiIO& io = ImGui::GetIO();
     io.Fonts->Clear();
 
-#ifdef _WIN32
+#ifdef __ANDROID__
+    const char* regCandidates[] = {
+        "/system/fonts/Roboto-Regular.ttf",
+        "/system/fonts/DroidSans.ttf",
+    };
+    const char* semiCandidates[] = {
+        "/system/fonts/Roboto-Medium.ttf",
+        "/system/fonts/Roboto-Bold.ttf",
+        "/system/fonts/Roboto-Regular.ttf",
+    };
+    const char* boldCandidates[] = {
+        "/system/fonts/Roboto-Bold.ttf",
+        "/system/fonts/Roboto-Medium.ttf",
+        "/system/fonts/Roboto-Regular.ttf",
+    };
+    const char* monoCandidates[] = {
+        "/system/fonts/DroidSansMono.ttf",
+        "/system/fonts/RobotoMono-Regular.ttf",
+        "/system/fonts/Roboto-Regular.ttf",
+    };
+#elif defined(_WIN32)
     const char* regCandidates[]  = { "C:\\Windows\\Fonts\\segoeui.ttf" };
     const char* semiCandidates[] = { "C:\\Windows\\Fonts\\seguisb.ttf" };
     const char* boldCandidates[] = { "C:\\Windows\\Fonts\\segoeuib.ttf" };
@@ -1125,6 +1151,87 @@ bool UiManager::handleWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     if (!initialized_) return false;
     return ImGui_ImplWin32_WndProcHandler(hwnd, msg, wParam, lParam) != 0;
 }
+#elif defined(__ANDROID__)
+bool UiManager::initAndroid(uint32_t width, uint32_t height, float density) {
+    if (initialized_) return true;
+
+    androidViewportW_ = std::max(width, 320u);
+    androidViewportH_ = std::max(height, 240u);
+    androidDensity_ = std::clamp(density, 1.0f, 4.5f);
+
+    handheldMode_ = true;
+    // Scale UI cleanly for high-DPI OLED phones & foldables (e.g. Pixel 9 Pro Fold ~2.6x-3.0x density)
+    uiScale_ = std::clamp(androidDensity_ * 0.56f, 1.15f, 1.60f);
+    focusContentNextFrame_ = true;
+
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+
+    ImGuiIO& io = ImGui::GetIO();
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
+    io.ConfigFlags |= ImGuiConfigFlags_IsTouchScreen;
+    io.IniFilename = nullptr;
+    io.DisplaySize = ImVec2(static_cast<float>(androidViewportW_), static_cast<float>(androidViewportH_));
+    ImGui::GetPlatformIO().Platform_SetClipboardTextFn = [](ImGuiContext*, const char* text) {
+        if (text) androidSetClipboardText(text);
+    };
+
+    loadFonts();
+    applyFluentDarkTheme();
+
+    if (!ImGui_ImplOpenGL3_Init("#version 300 es")) {
+        LOG_ERROR("UI", "ImGui_ImplOpenGL3_Init(#version 300 es) failed on Android.");
+        ImGui::DestroyContext();
+        return false;
+    }
+
+    lastRenderTimeSec_ = monotonicNowSec();
+    initialized_ = true;
+    LOG_INFO("UI", "Fluent Dark UI Manager initialized (Android GLES3 + Touch + Gamepad Nav, scale=" +
+                       std::to_string(uiScale_) + ").");
+    return true;
+}
+
+void UiManager::setAndroidViewport(uint32_t width, uint32_t height, float density) {
+    androidViewportW_ = std::max(width, 1u);
+    androidViewportH_ = std::max(height, 1u);
+    if (density > 0.5f) {
+        androidDensity_ = std::clamp(density, 1.0f, 4.5f);
+    }
+    if (initialized_) {
+        ImGuiIO& io = ImGui::GetIO();
+        io.DisplaySize = ImVec2(static_cast<float>(androidViewportW_), static_cast<float>(androidViewportH_));
+    }
+}
+
+void UiManager::feedAndroidTouch(float x, float y, bool down) {
+    if (!initialized_) return;
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
+    io.AddMousePosEvent(x, y);
+    io.AddMouseButtonEvent(0, down);
+}
+
+void UiManager::feedAndroidGamepadNav(const GamepadState& gp) {
+    if (!initialized_) return;
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddKeyEvent(ImGuiKey_GamepadFaceDown, gp.a);
+    io.AddKeyEvent(ImGuiKey_GamepadFaceRight, gp.b);
+    io.AddKeyEvent(ImGuiKey_GamepadFaceLeft, gp.x);
+    io.AddKeyEvent(ImGuiKey_GamepadFaceUp, gp.y);
+    io.AddKeyEvent(ImGuiKey_GamepadDpadUp, gp.dpadUp);
+    io.AddKeyEvent(ImGuiKey_GamepadDpadDown, gp.dpadDown);
+    io.AddKeyEvent(ImGuiKey_GamepadDpadLeft, gp.dpadLeft);
+    io.AddKeyEvent(ImGuiKey_GamepadDpadRight, gp.dpadRight);
+    io.AddKeyEvent(ImGuiKey_GamepadL1, gp.leftShoulder);
+    io.AddKeyEvent(ImGuiKey_GamepadR1, gp.rightShoulder);
+    io.AddKeyEvent(ImGuiKey_GamepadBack, gp.view);
+    io.AddKeyEvent(ImGuiKey_GamepadStart, gp.menu);
+    io.AddKeyAnalogEvent(ImGuiKey_GamepadLStickLeft,  gp.leftThumbX < -0.25f, std::clamp(-gp.leftThumbX, 0.0f, 1.0f));
+    io.AddKeyAnalogEvent(ImGuiKey_GamepadLStickRight, gp.leftThumbX >  0.25f, std::clamp( gp.leftThumbX, 0.0f, 1.0f));
+    io.AddKeyAnalogEvent(ImGuiKey_GamepadLStickUp,    gp.leftThumbY >  0.25f, std::clamp( gp.leftThumbY, 0.0f, 1.0f));
+    io.AddKeyAnalogEvent(ImGuiKey_GamepadLStickDown,  gp.leftThumbY < -0.25f, std::clamp(-gp.leftThumbY, 0.0f, 1.0f));
+}
 #else
 bool UiManager::initLinux(SDL_Window* window, void* glContext) {
     if (initialized_) return true;
@@ -1191,6 +1298,9 @@ void UiManager::shutdown() {
     logoSrv_.Reset();
     ImGui_ImplDX11_Shutdown();
     ImGui_ImplWin32_Shutdown();
+#elif defined(__ANDROID__)
+    glLogoTex_ = 0;
+    ImGui_ImplOpenGL3_Shutdown();
 #else
     glLogoTex_ = 0;
     ImGui_ImplOpenGL3_Shutdown();
@@ -1319,6 +1429,11 @@ void UiManager::render(AppConfig& config, UiViewState& viewState, const UiCallba
 #ifdef _WIN32
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplWin32_NewFrame();
+#elif defined(__ANDROID__)
+    io.DisplaySize = ImVec2(static_cast<float>(androidViewportW_), static_cast<float>(androidViewportH_));
+    io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
+    io.DeltaTime = dt;
+    ImGui_ImplOpenGL3_NewFrame();
 #else
     ImGui_ImplOpenGL3_NewFrame();
     ImGui_ImplSDL2_NewFrame();

@@ -11,6 +11,8 @@
 #include <windows.h>
 #include <shlobj.h>
 #include <shellapi.h>
+#elif defined(__ANDROID__)
+#include "platform/android/android_bridge.h"
 #elif defined(__APPLE__)
 #include <limits.h>
 #include <mach-o/dyld.h>
@@ -101,6 +103,14 @@ std::string ConfigManager::getAppDataDir() {
     std::error_code ec;
     std::filesystem::create_directories(result, ec);
     return result;
+#elif defined(__ANDROID__)
+    std::string result = androidGetFilesDir();
+    if (result.empty()) {
+        result = "./XcitedStreamData";
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(result, ec);
+    return result;
 #elif defined(__APPLE__)
     const char* home = std::getenv("HOME");
     std::string result = (home && *home)
@@ -150,6 +160,11 @@ std::string ConfigManager::getDefaultCaptureDir() {
     } else {
         result = getAppDataDir() + "\\captures";
     }
+    std::error_code ec;
+    std::filesystem::create_directories(result, ec);
+    return result;
+#elif defined(__ANDROID__)
+    std::string result = getAppDataDir() + "/captures";
     std::error_code ec;
     std::filesystem::create_directories(result, ec);
     return result;

@@ -12,6 +12,8 @@
 #include <sys/stat.h>
 #ifdef __APPLE__
 #include <unistd.h>
+#elif defined(__ANDROID__)
+#include "platform/android/android_bridge.h"
 #endif
 #include <cstdio>
 #include <cstdlib>
@@ -40,7 +42,7 @@ constexpr size_t kVaultIvSize = 12;
 constexpr size_t kVaultTagSize = 16;
 constexpr size_t kVaultHeaderSize = sizeof(kVaultMagic) + kVaultIvSize + kVaultTagSize;
 
-#if !defined(_WIN32) && !defined(__APPLE__)
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(__ANDROID__)
 std::string readTrimmedFirstLine(const char* path) {
     std::ifstream ifs(path);
     if (!ifs.is_open()) return {};
@@ -67,6 +69,8 @@ bool deriveVaultKey(uint8_t outKey[32]) {
             machineId.push_back(kHex[b & 0x0F]);
         }
     }
+#elif defined(__ANDROID__)
+    machineId = androidGetDeviceSeed();
 #else
     machineId = readTrimmedFirstLine("/etc/machine-id");
     if (machineId.empty()) {

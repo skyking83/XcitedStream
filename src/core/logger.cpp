@@ -9,6 +9,8 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#elif defined(__ANDROID__)
+#include <android/log.h>
 #endif
 
 namespace xcited {
@@ -79,6 +81,15 @@ void Logger::log(LogLevel level, const std::string& category, const std::string&
     if (level != LogLevel::Debug) {
         OutputDebugStringA(formatted.c_str());
     }
+#elif defined(__ANDROID__)
+    int prio = ANDROID_LOG_INFO;
+    switch (level) {
+        case LogLevel::Debug: prio = ANDROID_LOG_DEBUG; break;
+        case LogLevel::Info:  prio = ANDROID_LOG_INFO; break;
+        case LogLevel::Warn:  prio = ANDROID_LOG_WARN; break;
+        case LogLevel::Error: prio = ANDROID_LOG_ERROR; break;
+    }
+    __android_log_print(prio, "XcitedStream", "[%s] %s", category.c_str(), message.c_str());
 #endif
 }
 

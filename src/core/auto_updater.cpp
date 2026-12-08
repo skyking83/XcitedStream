@@ -204,6 +204,8 @@ std::string AutoUpdater::defaultRepo() {
 UpdateTarget AutoUpdater::currentTarget() {
 #ifdef _WIN32
     return UpdateTarget::WindowsX64;
+#elif defined(__ANDROID__)
+    return UpdateTarget::AndroidArm64Apk;
 #elif defined(__APPLE__)
 #if defined(__aarch64__) || defined(__arm64__)
     return UpdateTarget::MacOsArm64;
@@ -235,6 +237,7 @@ std::string AutoUpdater::assetNameForTarget(UpdateTarget target) {
         case UpdateTarget::LinuxArm64AppImage: return "XcitedStream-linux-aarch64.AppImage";
         case UpdateTarget::MacOsArm64:         return "XcitedStream-macos-arm64.tar.gz";
         case UpdateTarget::MacOsX64:           return "XcitedStream-macos-x86_64.tar.gz";
+        case UpdateTarget::AndroidArm64Apk:    return "XcitedStream-android-arm64.apk";
     }
     return "XcitedStream-linux-x86_64.tar.gz";
 }
@@ -384,6 +387,10 @@ bool AutoUpdater::parseManifestJson(const std::string& jsonBody, UpdateTarget ta
             case UpdateTarget::MacOsX64:
                 assetKey = "macosX64Asset";
                 shaKey = "macosX64Sha256";
+                break;
+            case UpdateTarget::AndroidArm64Apk:
+                assetKey = "androidArm64Asset";
+                shaKey = "androidArm64Sha256";
                 break;
         }
 
@@ -683,6 +690,11 @@ bool AutoUpdater::applyStagedUpdate(
     recordAppliedCommit(info.shortCommit);
     LOG_INFO("Updater", "Windows binary atomically replaced with commit " + info.shortCommit + ".");
     return true;
+#elif defined(__ANDROID__)
+    (void)stagedPath;
+    (void)info;
+    outError = "Android APK updates are installed by opening the latest APK from GitHub Releases.";
+    return false;
 #elif defined(__APPLE__)
     std::error_code ec;
     const std::filesystem::path currentApp = detectMacAppBundlePath(exePath);

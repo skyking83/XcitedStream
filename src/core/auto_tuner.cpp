@@ -7,6 +7,12 @@
 #include <iphlpapi.h>
 #include <winhttp.h>
 #include <windows.h>
+#elif defined(__ANDROID__)
+#include "core/http_client.h"
+#include "platform/android/android_bridge.h"
+#include <cstdlib>
+#include <filesystem>
+#include <limits>
 #elif defined(__APPLE__)
 #include "core/http_client.h"
 #include <cstdlib>
@@ -77,7 +83,7 @@ std::wstring extractHostFromUrl(const std::string& url) {
     MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), wlen);
     return out;
 }
-#elif !defined(__APPLE__)
+#elif !defined(__APPLE__) && !defined(__ANDROID__)
 std::string readTrimmedSysfs(const std::string& path) {
     try {
         std::ifstream ifs(path, std::ios::binary);
@@ -269,6 +275,8 @@ ClientProbeResult AutoTuner::probeClient(const AutoTuneInputs& inputs) {
     ClientProbeResult client{};
 #ifdef __APPLE__
     client.gpuName = inputs.gpuAdapterName.empty() ? "Apple GPU (VideoToolbox / OpenGL)" : inputs.gpuAdapterName;
+#elif defined(__ANDROID__)
+    client.gpuName = inputs.gpuAdapterName.empty() ? ("Android GPU (" + androidGetDeviceModel() + ")") : inputs.gpuAdapterName;
 #elif defined(__aarch64__) || defined(__arm64__)
     client.gpuName = inputs.gpuAdapterName.empty() ? "Linux ARM64 V4L2 / OpenGL GPU" : inputs.gpuAdapterName;
 #else
@@ -284,7 +292,7 @@ ClientProbeResult AutoTuner::probeClient(const AutoTuneInputs& inputs) {
     client.isNvidiaRtx = (gpuLower.find("nvidia") != std::string::npos &&
                           gpuLower.find("rtx") != std::string::npos);
 
-#ifndef __APPLE__
+#if !defined(__APPLE__) && !defined(__ANDROID__)
     // Detect Valve Steam Deck via DMI product name (Jupiter = LCD 60Hz, Galileo = OLED 90Hz)
     // and Valve Steam Frame (Snapdragon 8 Gen 3 ARM64 SteamOS VR/Theater) via device-tree / DMI.
     const std::string productLower = toLowerCopy(readTrimmedSysfs("/sys/class/dmi/id/product_name"));
@@ -513,6 +521,15 @@ NetworkProbeResult AutoTuner::probeNetwork(const AutoTuneInputs& inputs) {
                 net.isWiredEthernet = (bestIface != "en0");
             }
         }
+    }
+#elif defined(__ANDROID__)
+    {
+        const AndroidNetworkInfo aNet = androidProbeNetwork();
+        net.adapterName = aNet.adapterName.empty() ? "Android Network" : aNet.adapterName;
+        net.isWifi = aNet.isWifi;
+        net.isWiredEthernet = aNet.isEthernet;
+        net.linkSpeedMbps = aNet.linkSpeedMbps;
+        net.wifiSignalDbm = aNet.wifiSignalDbm;
     }
 #else
     // 1. Inspect active default-route interface via /proc/net/route + /sys/class/net/<if>/

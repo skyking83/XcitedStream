@@ -10,6 +10,8 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <winhttp.h>
+#elif defined(__ANDROID__)
+#include "platform/android/android_bridge.h"
 #else
 #include <curl/curl.h>
 #include <mutex>
@@ -435,6 +437,38 @@ HttpDownloadResult HttpClient::downloadToFile(
 
     res.error = "Too many HTTP redirects";
     return res;
+}
+
+#elif defined(__ANDROID__)
+
+HttpClient::HttpClient() = default;
+HttpClient::~HttpClient() = default;
+
+HttpResponse HttpClient::request(
+    const std::string& method,
+    const std::string& url,
+    const std::string& body,
+    const std::map<std::string, std::string>& headers,
+    uint32_t timeoutMs,
+    bool followRedirects) {
+    std::map<std::string, std::string> merged = defaultHeaders_;
+    for (const auto& [k, v] : headers) {
+        merged[k] = v;
+    }
+    return androidHttpRequest(method, url, body, merged, timeoutMs, followRedirects);
+}
+
+HttpDownloadResult HttpClient::downloadToFile(
+    const std::string& url,
+    const std::string& destPath,
+    const std::map<std::string, std::string>& headers,
+    std::function<bool(uint64_t downloaded, uint64_t total)> progressCb,
+    uint32_t timeoutMs) {
+    std::map<std::string, std::string> merged = defaultHeaders_;
+    for (const auto& [k, v] : headers) {
+        merged[k] = v;
+    }
+    return androidHttpDownload(url, destPath, merged, std::move(progressCb), timeoutMs);
 }
 
 #else

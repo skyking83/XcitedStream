@@ -10,7 +10,7 @@
 #include <d3d11.h>
 #include <wrl/client.h>
 #include <windows.h>
-#else
+#elif !defined(__ANDROID__)
 struct SDL_Window;
 union SDL_Event;
 #endif
@@ -82,6 +82,11 @@ public:
 #ifdef _WIN32
     bool init(HWND hwnd, ID3D11Device* device, ID3D11DeviceContext* context);
     bool handleWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+#elif defined(__ANDROID__)
+    bool initAndroid(uint32_t width, uint32_t height, float density);
+    void setAndroidViewport(uint32_t width, uint32_t height, float density);
+    void feedAndroidTouch(float x, float y, bool down);
+    void feedAndroidGamepadNav(const GamepadState& gp);
 #else
     bool initLinux(SDL_Window* window, void* glContext);
     bool handleSdlEvent(const SDL_Event* event);
@@ -172,6 +177,11 @@ private:
 #endif
     uint32_t logoW_ = 0;
     uint32_t logoH_ = 0;
+#ifdef __ANDROID__
+    uint32_t androidViewportW_ = 1280;
+    uint32_t androidViewportH_ = 720;
+    float androidDensity_ = 2.5f;
+#endif
 };
 
 } // namespace xcited

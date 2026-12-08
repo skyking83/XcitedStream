@@ -14,6 +14,7 @@ enum class UpdateTarget {
     LinuxArm64AppImage,
     MacOsArm64,
     MacOsX64,
+    AndroidArm64Apk,
 };
 
 enum class UpdatePhase {
