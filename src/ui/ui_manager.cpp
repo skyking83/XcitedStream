@@ -1013,18 +1013,28 @@ void UiManager::loadFonts() {
     const char* monoPath = findFirst(monoCandidates);
 
 #ifdef __ANDROID__
-    // Rasterize Roboto at high OLED pixel density, then scale back via FontGlobalScale
-    // alongside DisplayFramebufferScale so text is razor-sharp while fitting a 2048px GLES3 atlas.
-    const float s = std::clamp(androidLogicalScale_, 1.5f, 2.5f);
+    // Rasterize Roboto at 3.0x native OLED density so fonts remain razor-sharp across
+    // both phone cover screens (~3.1x) and unfolded 8" foldable displays (~3.6x).
+    const float s = 3.0f;
     io.Fonts->TexDesiredWidth = 2048;
+    const float szBody = 17.5f;
+    const float szSmall = 15.0f;
+    const float szHeading = 22.5f;
+    const float szTitle = 27.5f;
+    const float szMono = 15.0f;
 #else
     const float s = std::clamp(uiScale_, 1.0f, 1.6f);
+    const float szBody = 16.5f;
+    const float szSmall = 14.0f;
+    const float szHeading = 21.5f;
+    const float szTitle = 27.0f;
+    const float szMono = 14.5f;
 #endif
 
     bool loadedTtf = false;
     if (regPath) {
-        fontBody_  = io.Fonts->AddFontFromFileTTF(regPath, 16.5f * s);
-        fontSmall_ = io.Fonts->AddFontFromFileTTF(regPath, 14.0f * s);
+        fontBody_  = io.Fonts->AddFontFromFileTTF(regPath, szBody * s);
+        fontSmall_ = io.Fonts->AddFontFromFileTTF(regPath, szSmall * s);
         loadedTtf = (fontBody_ != nullptr && fontSmall_ != nullptr);
     }
 
@@ -1049,19 +1059,19 @@ void UiManager::loadFonts() {
 #endif
 
     if (semiPath) {
-        fontSemibold_ = io.Fonts->AddFontFromFileTTF(semiPath, 16.5f * s);
-        fontHeading_  = io.Fonts->AddFontFromFileTTF(semiPath, 21.5f * s);
+        fontSemibold_ = io.Fonts->AddFontFromFileTTF(semiPath, szBody * s);
+        fontHeading_  = io.Fonts->AddFontFromFileTTF(semiPath, szHeading * s);
     }
     if (!fontSemibold_) fontSemibold_ = fontBody_;
     if (!fontHeading_)  fontHeading_  = fontBody_;
 
     if (boldPath) {
-        fontTitle_ = io.Fonts->AddFontFromFileTTF(boldPath, 27.0f * s);
+        fontTitle_ = io.Fonts->AddFontFromFileTTF(boldPath, szTitle * s);
     }
     if (!fontTitle_) fontTitle_ = fontHeading_;
 
     if (monoPath) {
-        fontMono_ = io.Fonts->AddFontFromFileTTF(monoPath, 14.5f * s);
+        fontMono_ = io.Fonts->AddFontFromFileTTF(monoPath, szMono * s);
     }
     if (!fontMono_) fontMono_ = fontSmall_;
 
@@ -1186,14 +1196,27 @@ bool UiManager::handleWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     return ImGui_ImplWin32_WndProcHandler(hwnd, msg, wParam, lParam) != 0;
 }
 #elif defined(__ANDROID__)
+namespace {
+float computeAndroidLogicalScale(uint32_t widthPx, uint32_t heightPx, float density) {
+    // Android density = dpi / 160, whereas ImGui desktop 1.0x = 96 dpi (1.667x ratio).
+    // Multiply by 1.42x for crisp mobile/foldable legibility, then bound the logical short
+    // side to [340, 560] dp so narrow cover screens never clip and 8" foldables stay big & crisp.
+    const float clampedDens = std::clamp(density, 1.0f, 4.5f);
+    const float shortPx = static_cast<float>(std::min(std::max(widthPx, 320u), std::max(heightPx, 240u)));
+    const float desired = clampedDens * 1.42f;
+    const float minScaleForShort = shortPx / 560.0f;
+    const float maxScaleForShort = std::max(1.5f, shortPx / 340.0f);
+    return std::clamp(std::max(desired, minScaleForShort), 1.5f, std::min(4.25f, maxScaleForShort));
+}
+} // namespace
+
 bool UiManager::initAndroid(uint32_t width, uint32_t height, float density) {
     if (initialized_) return true;
 
     androidViewportW_ = std::max(width, 320u);
     androidViewportH_ = std::max(height, 240u);
     androidDensity_ = std::clamp(density, 1.0f, 4.5f);
-    // Use true HiDPI DisplayFramebufferScale so Android phones & foldables get native ~16dp legibility
-    androidLogicalScale_ = std::clamp(androidDensity_ * 0.90f, 1.5f, 2.85f);
+    androidLogicalScale_ = computeAndroidLogicalScale(androidViewportW_, androidViewportH_, androidDensity_);
 
     handheldMode_ = true;
     uiScale_ = 1.0f; // DisplayFramebufferScale handles full DPI scaling uniformly
@@ -1225,8 +1248,10 @@ bool UiManager::initAndroid(uint32_t width, uint32_t height, float density) {
 
     lastRenderTimeSec_ = monotonicNowSec();
     initialized_ = true;
-    LOG_INFO("UI", "Fluent Dark UI Manager initialized (Android GLES3 HiDPI scale=" +
-                       std::to_string(androidLogicalScale_) + ", logical=" +
+    LOG_INFO("UI", "Fluent Dark UI Manager initialized (Android GLES3 HiDPI phys=" +
+                       std::to_string(androidViewportW_) + "x" + std::to_string(androidViewportH_) +
+                       ", density=" + std::to_string(androidDensity_) +
+                       ", scale=" + std::to_string(androidLogicalScale_) + ", logical=" +
                        std::to_string(static_cast<int>(io.DisplaySize.x)) + "x" +
                        std::to_string(static_cast<int>(io.DisplaySize.y)) + ").");
     return true;
@@ -1238,6 +1263,7 @@ void UiManager::setAndroidViewport(uint32_t width, uint32_t height, float densit
     if (density > 0.5f) {
         androidDensity_ = std::clamp(density, 1.0f, 4.5f);
     }
+    androidLogicalScale_ = computeAndroidLogicalScale(androidViewportW_, androidViewportH_, androidDensity_);
     if (initialized_) {
         ImGuiIO& io = ImGui::GetIO();
         io.DisplaySize = ImVec2(
@@ -2392,23 +2418,23 @@ void UiManager::renderConsolesView(AppConfig& config, UiViewState& viewState, co
                 toU32(kColEmerald, 0.0f), toU32(kColEmeraldHi, 0.15f));
 
             // Left Console Emblem Tile
-            const float emSz = 64.0f * uiScale_;
+            const float emSz = (narrow ? 46.0f : 64.0f) * uiScale_;
             const ImVec2 emPos = ImGui::GetCursorScreenPos();
-            dl->AddRectFilled(emPos, ImVec2(emPos.x + emSz, emPos.y + emSz), toU32(kColSurface), 14.0f);
+            dl->AddRectFilled(emPos, ImVec2(emPos.x + emSz, emPos.y + emSz), toU32(kColSurface), 12.0f);
             dl->AddRect(emPos, ImVec2(emPos.x + emSz, emPos.y + emSz),
-                        toU32(ImVec4(0.133f, 0.820f, 0.392f, 0.25f)), 14.0f, 0, 1.0f);
-            drawIconConsole(dl, ImVec2(emPos.x + emSz * 0.5f, emPos.y + emSz * 0.5f), 17.0f * uiScale_, toU32(kColEmeraldHi));
+                        toU32(ImVec4(0.133f, 0.820f, 0.392f, 0.25f)), 12.0f, 0, 1.0f);
+            drawIconConsole(dl, ImVec2(emPos.x + emSz * 0.5f, emPos.y + emSz * 0.5f), (narrow ? 13.0f : 17.0f) * uiScale_, toU32(kColEmeraldHi));
             ImGui::Dummy(ImVec2(emSz, emSz));
 
             // Console Metadata Column
-            ImGui::SameLine(0.0f, 18.0f * uiScale_);
+            ImGui::SameLine(0.0f, (narrow ? 12.0f : 18.0f) * uiScale_);
             ImGui::BeginGroup();
             {
                 ImGui::PushFont(fontHeading_);
                 ImGui::TextUnformatted(c.deviceName.empty() ? "Xbox Console" : c.deviceName.c_str());
                 ImGui::PopFont();
 
-                if (!config.lastConsoleId.empty() && config.lastConsoleId == c.serverId) {
+                if (!narrow && !config.lastConsoleId.empty() && config.lastConsoleId == c.serverId) {
                     ImGui::SameLine(0.0f, 10.0f);
                     ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 2.0f);
                     ImGui::PushFont(fontSmall_);
@@ -2418,12 +2444,47 @@ void UiManager::renderConsolesView(AppConfig& config, UiViewState& viewState, co
                 }
 
                 ImGui::PushFont(fontSmall_);
-                ImGui::TextColored(kColTextMuted, "%s  ·  ID %s", c.consoleType.c_str(), c.serverId.c_str());
+                if (narrow) {
+                    ImGui::TextColored(kColTextMuted, "%s", c.consoleType.c_str());
+                } else {
+                    ImGui::TextColored(kColTextMuted, "%s  ·  ID %s", c.consoleType.c_str(), c.serverId.c_str());
+                }
                 ImGui::PopFont();
 
-                ImGui::Dummy(ImVec2(0.0f, 6.0f * uiScale_));
+                if (!narrow) {
+                    ImGui::Dummy(ImVec2(0.0f, 6.0f * uiScale_));
+                    ImGui::PushFont(fontSmall_);
+                    const bool isOn = (c.powerState == "On");
+                    const bool isStandby = (c.powerState == "ConnectedStandby");
+                    const ImVec4 pBg = isOn ? ImVec4(0.086f, 0.639f, 0.290f, 0.20f)
+                                            : (isStandby ? ImVec4(0.961f, 0.698f, 0.212f, 0.16f) : kColControlBg);
+                    const ImVec4 pTx = isOn ? kColEmeraldHi : (isStandby ? kColWarn : kColTextMuted);
+                    const ImVec4 pBd = isOn ? ImVec4(0.133f, 0.820f, 0.392f, 0.42f) : kColBorder;
+                    drawPillBadge(c.powerState.empty() ? "Unknown" : c.powerState.c_str(), pBg, pTx, &pBd);
 
-                // Status & Active Spec Chips
+                    if (c.outOfHomeWarning) {
+                        ImGui::SameLine(0.0f, 6.0f);
+                        drawPillBadge("Remote WAN", ImVec4(0.22f, 0.74f, 0.97f, 0.14f), kColInfo);
+                    }
+                    if (c.isDevKit) {
+                        ImGui::SameLine(0.0f, 6.0f);
+                        drawPillBadge("DevKit", ImVec4(0.66f, 0.48f, 0.97f, 0.16f), kColPurple);
+                    }
+
+                    char specPill[64];
+                    std::snprintf(specPill, sizeof(specPill), "%s · %u Mbps · %s",
+                                  resolutionShortName(config.video.resolution),
+                                  config.video.maxBitrateKbps / 1000,
+                                  upscalerShortName(config.video.upscaler));
+                    ImGui::SameLine(0.0f, 6.0f);
+                    drawPillBadge(specPill, kColSurface, kColTextMuted, &kColBorder);
+                    ImGui::PopFont();
+                }
+            }
+            ImGui::EndGroup();
+
+            if (narrow) {
+                ImGui::Dummy(ImVec2(0.0f, 6.0f));
                 ImGui::PushFont(fontSmall_);
                 const bool isOn = (c.powerState == "On");
                 const bool isStandby = (c.powerState == "ConnectedStandby");
@@ -2431,27 +2492,17 @@ void UiManager::renderConsolesView(AppConfig& config, UiViewState& viewState, co
                                         : (isStandby ? ImVec4(0.961f, 0.698f, 0.212f, 0.16f) : kColControlBg);
                 const ImVec4 pTx = isOn ? kColEmeraldHi : (isStandby ? kColWarn : kColTextMuted);
                 const ImVec4 pBd = isOn ? ImVec4(0.133f, 0.820f, 0.392f, 0.42f) : kColBorder;
-                drawPillBadge(c.powerState.empty() ? "Unknown" : c.powerState.c_str(), pBg, pTx, &pBd);
-
-                if (c.outOfHomeWarning) {
-                    ImGui::SameLine(0.0f, 6.0f);
-                    drawPillBadge("Remote WAN", ImVec4(0.22f, 0.74f, 0.97f, 0.14f), kColInfo);
-                }
-                if (c.isDevKit) {
-                    ImGui::SameLine(0.0f, 6.0f);
-                    drawPillBadge("DevKit", ImVec4(0.66f, 0.48f, 0.97f, 0.16f), kColPurple);
-                }
+                const char* pLabel = isStandby ? "Standby" : (c.powerState.empty() ? "Unknown" : c.powerState.c_str());
+                drawPillBadge(pLabel, pBg, pTx, &pBd);
 
                 char specPill[64];
-                std::snprintf(specPill, sizeof(specPill), "%s · %u Mbps · %s",
+                std::snprintf(specPill, sizeof(specPill), "%s · %u Mbps",
                               resolutionShortName(config.video.resolution),
-                              config.video.maxBitrateKbps / 1000,
-                              upscalerShortName(config.video.upscaler));
+                              config.video.maxBitrateKbps / 1000);
                 ImGui::SameLine(0.0f, 6.0f);
                 drawPillBadge(specPill, kColSurface, kColTextMuted, &kColBorder);
                 ImGui::PopFont();
             }
-            ImGui::EndGroup();
 
             // Stream CTA (full-width stacked on phones; right-aligned on tablets/desktops)
             const float ctaH = 48.0f * uiScale_;
@@ -2750,9 +2801,10 @@ void UiManager::renderSettingsView(AppConfig& config, UiViewState& viewState, co
 }
 
 void UiManager::renderVideoSettingsCards(AppConfig& config, bool compact, bool& changed) {
+    const bool narrowCards = compact || (ImGui::GetContentRegionAvail().x < 560.0f);
     auto beginCard = [&](const char* id, const char* title) {
         ImGui::PushStyleColor(ImGuiCol_ChildBg, kColCard);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(compact ? 14.0f : 20.0f, compact ? 12.0f : 16.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(narrowCards ? 14.0f : 20.0f, compact ? 12.0f : 16.0f));
         ImGui::BeginChild(id, ImVec2(0.0f, 0.0f),
                           ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding);
         ImGui::PushFont(fontSemibold_);
@@ -2803,9 +2855,10 @@ void UiManager::renderVideoSettingsCards(AppConfig& config, bool compact, bool& 
         ImGui::PushFont(fontSmall_);
         ImGui::TextColored(kColTextMuted, "Resolution Tier");
         ImGui::PopFont();
-        const char* resItems[] = { "720p", "1080p", "1080p HQ", "1440p" };
+        const char* resItemsWide[] = { "720p", "1080p", "1080p HQ", "1440p" };
+        const char* resItemsNarrow[] = { "720p", "1080p", "1080 HQ", "1440p" };
         int resIdx = static_cast<int>(config.video.resolution);
-        if (fluentSegmentedControl("##res_seg", &resIdx, resItems, 4, 0.0f, segH, true)) {
+        if (fluentSegmentedControl("##res_seg", &resIdx, (cardW < 360.0f) ? resItemsNarrow : resItemsWide, 4, 0.0f, segH, true)) {
             config.video.resolution = static_cast<ResolutionTier>(resIdx);
             changed = true;
         }
@@ -3553,7 +3606,10 @@ void UiManager::renderLogsView(UiViewState& viewState, bool embedded) {
     auto drawLogBody = [&]() {
         const float logAvailW = ImGui::GetContentRegionAvail().x;
         const bool narrowLog = (logAvailW < 540.0f);
-        const char* lvlLabels[] = { "All", "Info+", "Warn+", "Errors" };
+        const bool ultraNarrowLog = (logAvailW < 380.0f);
+        const char* lvlLabelsWide[] = { "All", "Info+", "Warn+", "Errors" };
+        const char* lvlLabelsCompact[] = { "All", "Info", "Warn", "Err" };
+        const char** lvlLabels = ultraNarrowLog ? lvlLabelsCompact : lvlLabelsWide;
         const float barStartY = ImGui::GetCursorPosY();
         const float segH = 34.0f * uiScale_;
         const bool showBumpers = !narrowLog && (handheldMode_ || (viewState.connectedGamepads > 0));
@@ -3563,7 +3619,7 @@ void UiManager::renderLogsView(UiViewState& viewState, bool embedded) {
             ImGui::SameLine(0.0f, 6.0f);
             ImGui::SetCursorPosY(barStartY);
         }
-        const float clearW = (narrowLog ? 74.0f : 92.0f) * uiScale_;
+        const float clearW = (ultraNarrowLog ? 62.0f : (narrowLog ? 74.0f : 92.0f)) * uiScale_;
         const float segW = narrowLog ? std::max(180.0f, logAvailW - clearW - 8.0f) : (300.0f * uiScale_);
         ImGui::PushFont(fontSmall_);
         fluentSegmentedControl("##log_lvl", &logFilterLevel_, lvlLabels, 4, segW, segH, false);

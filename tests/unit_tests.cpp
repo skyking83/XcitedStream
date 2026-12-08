@@ -591,7 +591,9 @@ void testAutoUpdaterManifestAndSha256() {
       "macosArm64Asset": "XcitedStream-macos-arm64.tar.gz",
       "macosArm64Sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
       "macosX64Asset": "XcitedStream-macos-x86_64.tar.gz",
-      "macosX64Sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      "macosX64Sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "androidArm64Asset": "XcitedStream-android-arm64.apk",
+      "androidArm64Sha256": "9999999999999999999999999999999999999999999999999999999999999999"
     })";
 
     UpdateInfo winInfo;
@@ -630,8 +632,15 @@ void testAutoUpdaterManifestAndSha256() {
     EXPECT_EQ(macX64Info.assetName, std::string("XcitedStream-macos-x86_64.tar.gz"));
     EXPECT_EQ(macX64Info.expectedSha256, std::string("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"));
 
+    UpdateInfo androidInfo;
+    EXPECT_TRUE(AutoUpdater::parseManifestJson(manifest, UpdateTarget::AndroidArm64Apk, androidInfo));
+    EXPECT_EQ(androidInfo.assetName, std::string("XcitedStream-android-arm64.apk"));
+    EXPECT_EQ(androidInfo.expectedSha256, std::string("9999999999999999999999999999999999999999999999999999999999999999"));
+
     EXPECT_TRUE(!AutoUpdater::isDifferentCommit("abcdef1", "ABCDEF1234567890"));
     EXPECT_TRUE(AutoUpdater::isDifferentCommit("58b0a81", "abcdef1234567890"));
+    EXPECT_TRUE(!AutoUpdater::isDifferentCommit("abcdef1", "latest"));
+    EXPECT_TRUE(!AutoUpdater::isDifferentCommit("abcdef1", "main"));
 
     // Verify MbedTLS SHA-256 on known test vector ("abc")
     auto tmpFile = (std::filesystem::temp_directory_path() / "xcited_sha256_test.bin").string();

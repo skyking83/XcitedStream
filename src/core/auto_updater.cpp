@@ -71,6 +71,27 @@ std::string shortSha(const std::string& sha) {
     return clean;
 }
 
+bool isHexCommitString(const std::string& s) {
+    if (s.size() < 7 || s.size() > 40) return false;
+    for (char c : s) {
+        if (!std::isxdigit(static_cast<unsigned char>(c))) return false;
+    }
+    return true;
+}
+
+// Extract commit SHA from release titles like "XcitedStream latest (40904cc06fdb...)"
+std::string extractShaFromReleaseName(const std::string& name) {
+    const size_t openPos = name.rfind('(');
+    const size_t closePos = name.rfind(')');
+    if (openPos != std::string::npos && closePos != std::string::npos && closePos > openPos + 7) {
+        const std::string candidate = trimCopy(name.substr(openPos + 1, closePos - openPos - 1));
+        if (isHexCommitString(candidate)) {
+            return candidate;
+        }
+    }
+    return {};
+}
+
 std::string getCurrentExecutablePath() {
 #ifdef _WIN32
     wchar_t buf[MAX_PATH]{};
@@ -337,7 +358,7 @@ std::string AutoUpdater::computeFileSha256Hex(const std::string& filePath) {
 bool AutoUpdater::isDifferentCommit(const std::string& localCommit, const std::string& remoteCommit) {
     const std::string loc = shortSha(localCommit);
     const std::string rem = shortSha(remoteCommit);
-    if (rem.empty()) return false;
+    if (rem.empty() || rem == "latest" || rem == "main" || rem == "master") return false;
     if (loc.empty() || loc == "dev" || loc == "local" || loc == "unknown") {
         return true;
     }
@@ -457,18 +478,27 @@ UpdateCheckResult AutoUpdater::checkForUpdates(const std::string& repo, const st
             }
         }
 
+        bool manifestOk = false;
         if (!manifestApiUrl.empty() || !manifestBrowserUrl.empty()) {
             const bool useApi = !token.empty() && !manifestApiUrl.empty();
             const std::string mUrl = useApi ? manifestApiUrl : manifestBrowserUrl;
-            const auto mResp = http.get(mUrl, makeGitHubApiHeaders(token, useApi), 15000, true);
+            const auto mHeaders = useApi ? makeGitHubApiHeaders(token, true) : std::map<std::string, std::string>{};
+            const auto mResp = http.get(mUrl, mHeaders, 15000, true);
             if (mResp.ok()) {
-                parseManifestJson(mResp.body, target, info);
+                manifestOk = parseManifestJson(mResp.body, target, info);
+            } else {
+                LOG_WARN("Updater", "Manifest fetch failed (HTTP " + std::to_string(mResp.statusCode) +
+                                        "): " + mResp.error);
             }
         }
 
         if (info.shortCommit.empty()) {
+            const std::string titleSha = extractShaFromReleaseName(rel.value("name", std::string()));
             const std::string targetCommitish = rel.value("target_commitish", std::string());
-            if (targetCommitish.size() >= 7 && targetCommitish != "main" && targetCommitish != "master") {
+            if (!titleSha.empty()) {
+                info.commit = titleSha;
+                info.shortCommit = shortSha(titleSha);
+            } else if (isHexCommitString(targetCommitish)) {
                 info.commit = targetCommitish;
                 info.shortCommit = shortSha(targetCommitish);
             } else if (!info.tag.empty()) {
@@ -503,6 +533,9 @@ UpdateCheckResult AutoUpdater::checkForUpdates(const std::string& repo, const st
         } else {
             result.updateAvailable = isDifferentCommit(localSha, info.shortCommit);
         }
+        LOG_INFO("Updater", "Check result: local=" + localSha + " remote=" + info.shortCommit +
+                                " manifestOk=" + (manifestOk ? "yes" : "no") +
+                                " updateAvailable=" + (result.updateAvailable ? "yes" : "no"));
         return result;
     } catch (const std::exception& ex) {
         result.error = std::string("Failed parsing GitHub release JSON: ") + ex.what();

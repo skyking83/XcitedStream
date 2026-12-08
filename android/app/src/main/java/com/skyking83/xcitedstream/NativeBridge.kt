@@ -123,8 +123,13 @@ class NativeBridge(private val context: Context) {
                     if (loc.isNullOrEmpty()) {
                         return arrayOf(status, ByteArray(0), "Redirect missing Location header")
                     }
+                    val resolvedUrl = try {
+                        URL(URL(currentUrl), loc).toString()
+                    } catch (_: Exception) {
+                        loc
+                    }
                     val prevHost = extractHost(currentUrl)
-                    val nextHost = extractHost(loc)
+                    val nextHost = extractHost(resolvedUrl)
                     if (nextHost.isNotEmpty() && nextHost != prevHost) {
                         currentHeaders.keys.removeAll {
                             it.equals("Authorization", ignoreCase = true) ||
@@ -132,7 +137,7 @@ class NativeBridge(private val context: Context) {
                                 it.equals("X-GitHub-Api-Version", ignoreCase = true)
                         }
                     }
-                    currentUrl = loc
+                    currentUrl = resolvedUrl
                     continue
                 }
 
@@ -199,8 +204,13 @@ class NativeBridge(private val context: Context) {
                     if (loc.isNullOrEmpty()) {
                         return arrayOf(status, 0L, "Redirect missing Location header")
                     }
+                    val resolvedUrl = try {
+                        URL(URL(currentUrl), loc).toString()
+                    } catch (_: Exception) {
+                        loc
+                    }
                     val prevHost = extractHost(currentUrl)
-                    val nextHost = extractHost(loc)
+                    val nextHost = extractHost(resolvedUrl)
                     if (nextHost.isNotEmpty() && nextHost != prevHost) {
                         currentHeaders.keys.removeAll {
                             it.equals("Authorization", ignoreCase = true) ||
@@ -208,7 +218,7 @@ class NativeBridge(private val context: Context) {
                                 it.equals("X-GitHub-Api-Version", ignoreCase = true)
                         }
                     }
-                    currentUrl = loc
+                    currentUrl = resolvedUrl
                     continue
                 }
                 if (status !in 200..299) {
