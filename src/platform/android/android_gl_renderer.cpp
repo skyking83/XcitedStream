@@ -405,8 +405,16 @@ bool AndroidGlRenderer::attachSurface(ANativeWindow* window, uint32_t width, uin
     }
 
     eglSwapInterval(display_, 1);
-    backbufferW_ = std::max(width, 1u);
-    backbufferH_ = std::max(height, 1u);
+    EGLint eglW = 0, eglH = 0;
+    if (eglQuerySurface(display_, windowSurface_, EGL_WIDTH, &eglW) &&
+        eglQuerySurface(display_, windowSurface_, EGL_HEIGHT, &eglH) &&
+        eglW > 0 && eglH > 0) {
+        backbufferW_ = static_cast<uint32_t>(eglW);
+        backbufferH_ = static_cast<uint32_t>(eglH);
+    } else {
+        backbufferW_ = std::max(width, 1u);
+        backbufferH_ = std::max(height, 1u);
+    }
     hasWindowSurface_ = true;
     return true;
 }
@@ -596,6 +604,14 @@ void AndroidGlRenderer::renderFrame(const VideoSettings& settings,
     }
 
     const auto t0 = std::chrono::steady_clock::now();
+
+    EGLint eglW = 0, eglH = 0;
+    if (eglQuerySurface(display_, windowSurface_, EGL_WIDTH, &eglW) &&
+        eglQuerySurface(display_, windowSurface_, EGL_HEIGHT, &eglH) &&
+        eglW > 0 && eglH > 0) {
+        backbufferW_ = static_cast<uint32_t>(eglW);
+        backbufferH_ = static_cast<uint32_t>(eglH);
+    }
 
     if (videoFramePending_.exchange(false, std::memory_order_acq_rel)) {
         if (androidUpdateVideoTexImage(texMatrix_)) {

@@ -889,22 +889,33 @@ void UiManager::loadFonts() {
 
 #ifdef __ANDROID__
     const char* regCandidates[] = {
+        "/system/fonts/RobotoStatic-Regular.ttf",
         "/system/fonts/Roboto-Regular.ttf",
+        "/system/fonts/RobotoFlex-Regular.ttf",
+        "/system/fonts/NotoSans-Regular.ttf",
         "/system/fonts/DroidSans.ttf",
     };
     const char* semiCandidates[] = {
+        "/system/fonts/RobotoStatic-Medium.ttf",
         "/system/fonts/Roboto-Medium.ttf",
+        "/system/fonts/RobotoStatic-Bold.ttf",
         "/system/fonts/Roboto-Bold.ttf",
+        "/system/fonts/RobotoStatic-Regular.ttf",
         "/system/fonts/Roboto-Regular.ttf",
     };
     const char* boldCandidates[] = {
+        "/system/fonts/RobotoStatic-Bold.ttf",
         "/system/fonts/Roboto-Bold.ttf",
+        "/system/fonts/RobotoStatic-Medium.ttf",
         "/system/fonts/Roboto-Medium.ttf",
+        "/system/fonts/RobotoStatic-Regular.ttf",
         "/system/fonts/Roboto-Regular.ttf",
     };
     const char* monoCandidates[] = {
         "/system/fonts/DroidSansMono.ttf",
         "/system/fonts/RobotoMono-Regular.ttf",
+        "/system/fonts/CutiveMono.ttf",
+        "/system/fonts/RobotoStatic-Regular.ttf",
         "/system/fonts/Roboto-Regular.ttf",
     };
 #elif defined(_WIN32)
@@ -1001,35 +1012,58 @@ void UiManager::loadFonts() {
     const char* boldPath = findFirst(boldCandidates);
     const char* monoPath = findFirst(monoCandidates);
 
+#ifdef __ANDROID__
+    // Rasterize Roboto at high OLED pixel density, then scale back via FontGlobalScale
+    // alongside DisplayFramebufferScale so text is razor-sharp while fitting a 2048px GLES3 atlas.
+    const float s = std::clamp(androidLogicalScale_, 1.5f, 2.5f);
+    io.Fonts->TexDesiredWidth = 2048;
+#else
     const float s = std::clamp(uiScale_, 1.0f, 1.6f);
+#endif
 
+    bool loadedTtf = false;
     if (regPath) {
         fontBody_  = io.Fonts->AddFontFromFileTTF(regPath, 16.5f * s);
         fontSmall_ = io.Fonts->AddFontFromFileTTF(regPath, 14.0f * s);
-    } else {
+        loadedTtf = (fontBody_ != nullptr && fontSmall_ != nullptr);
+    }
+
+    if (!loadedTtf) {
+        io.Fonts->Clear();
         fontBody_  = io.Fonts->AddFontDefault();
         fontSmall_ = fontBody_;
+        fontSemibold_ = fontBody_;
+        fontHeading_  = fontBody_;
+        fontTitle_    = fontBody_;
+        fontMono_     = fontBody_;
+        io.FontGlobalScale = 1.0f;
+        io.FontDefault = fontBody_;
+        LOG_WARN("UI", "System TTF font unavailable; using crisp ImGui default font.");
+        return;
     }
+
+#ifdef __ANDROID__
+    io.FontGlobalScale = 1.0f / s;
+    LOG_INFO("UI", std::string("Loaded Android TTF font: ") + regPath +
+                       " (rasterScale=" + std::to_string(s) + ")");
+#endif
 
     if (semiPath) {
         fontSemibold_ = io.Fonts->AddFontFromFileTTF(semiPath, 16.5f * s);
         fontHeading_  = io.Fonts->AddFontFromFileTTF(semiPath, 21.5f * s);
-    } else {
-        fontSemibold_ = fontBody_;
-        fontHeading_  = fontBody_;
     }
+    if (!fontSemibold_) fontSemibold_ = fontBody_;
+    if (!fontHeading_)  fontHeading_  = fontBody_;
 
     if (boldPath) {
         fontTitle_ = io.Fonts->AddFontFromFileTTF(boldPath, 27.0f * s);
-    } else {
-        fontTitle_ = fontHeading_;
     }
+    if (!fontTitle_) fontTitle_ = fontHeading_;
 
     if (monoPath) {
         fontMono_ = io.Fonts->AddFontFromFileTTF(monoPath, 14.5f * s);
-    } else {
-        fontMono_ = fontSmall_;
     }
+    if (!fontMono_) fontMono_ = fontSmall_;
 
     io.FontDefault = fontBody_;
 }
@@ -1158,10 +1192,11 @@ bool UiManager::initAndroid(uint32_t width, uint32_t height, float density) {
     androidViewportW_ = std::max(width, 320u);
     androidViewportH_ = std::max(height, 240u);
     androidDensity_ = std::clamp(density, 1.0f, 4.5f);
+    // Use true HiDPI DisplayFramebufferScale so Android phones & foldables get native ~16dp legibility
+    androidLogicalScale_ = std::clamp(androidDensity_ * 0.90f, 1.5f, 2.85f);
 
     handheldMode_ = true;
-    // Scale UI cleanly for high-DPI OLED phones & foldables (e.g. Pixel 9 Pro Fold ~2.6x-3.0x density)
-    uiScale_ = std::clamp(androidDensity_ * 0.56f, 1.15f, 1.60f);
+    uiScale_ = 1.0f; // DisplayFramebufferScale handles full DPI scaling uniformly
     focusContentNextFrame_ = true;
 
     IMGUI_CHECKVERSION();
@@ -1171,7 +1206,10 @@ bool UiManager::initAndroid(uint32_t width, uint32_t height, float density) {
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
     io.ConfigFlags |= ImGuiConfigFlags_IsTouchScreen;
     io.IniFilename = nullptr;
-    io.DisplaySize = ImVec2(static_cast<float>(androidViewportW_), static_cast<float>(androidViewportH_));
+    io.DisplaySize = ImVec2(
+        static_cast<float>(androidViewportW_) / androidLogicalScale_,
+        static_cast<float>(androidViewportH_) / androidLogicalScale_);
+    io.DisplayFramebufferScale = ImVec2(androidLogicalScale_, androidLogicalScale_);
     ImGui::GetPlatformIO().Platform_SetClipboardTextFn = [](ImGuiContext*, const char* text) {
         if (text) androidSetClipboardText(text);
     };
@@ -1187,8 +1225,10 @@ bool UiManager::initAndroid(uint32_t width, uint32_t height, float density) {
 
     lastRenderTimeSec_ = monotonicNowSec();
     initialized_ = true;
-    LOG_INFO("UI", "Fluent Dark UI Manager initialized (Android GLES3 + Touch + Gamepad Nav, scale=" +
-                       std::to_string(uiScale_) + ").");
+    LOG_INFO("UI", "Fluent Dark UI Manager initialized (Android GLES3 HiDPI scale=" +
+                       std::to_string(androidLogicalScale_) + ", logical=" +
+                       std::to_string(static_cast<int>(io.DisplaySize.x)) + "x" +
+                       std::to_string(static_cast<int>(io.DisplaySize.y)) + ").");
     return true;
 }
 
@@ -1200,7 +1240,10 @@ void UiManager::setAndroidViewport(uint32_t width, uint32_t height, float densit
     }
     if (initialized_) {
         ImGuiIO& io = ImGui::GetIO();
-        io.DisplaySize = ImVec2(static_cast<float>(androidViewportW_), static_cast<float>(androidViewportH_));
+        io.DisplaySize = ImVec2(
+            static_cast<float>(androidViewportW_) / androidLogicalScale_,
+            static_cast<float>(androidViewportH_) / androidLogicalScale_);
+        io.DisplayFramebufferScale = ImVec2(androidLogicalScale_, androidLogicalScale_);
     }
 }
 
@@ -1208,7 +1251,7 @@ void UiManager::feedAndroidTouch(float x, float y, bool down) {
     if (!initialized_) return;
     ImGuiIO& io = ImGui::GetIO();
     io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
-    io.AddMousePosEvent(x, y);
+    io.AddMousePosEvent(x / androidLogicalScale_, y / androidLogicalScale_);
     io.AddMouseButtonEvent(0, down);
 }
 
@@ -1430,8 +1473,10 @@ void UiManager::render(AppConfig& config, UiViewState& viewState, const UiCallba
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplWin32_NewFrame();
 #elif defined(__ANDROID__)
-    io.DisplaySize = ImVec2(static_cast<float>(androidViewportW_), static_cast<float>(androidViewportH_));
-    io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
+    io.DisplaySize = ImVec2(
+        static_cast<float>(androidViewportW_) / androidLogicalScale_,
+        static_cast<float>(androidViewportH_) / androidLogicalScale_);
+    io.DisplayFramebufferScale = ImVec2(androidLogicalScale_, androidLogicalScale_);
     io.DeltaTime = dt;
     ImGui_ImplOpenGL3_NewFrame();
 #else
@@ -1538,36 +1583,30 @@ void UiManager::handleLauncherGamepadShortcuts(AppConfig& /*config*/, UiViewStat
 }
 
 void UiManager::renderHandheldTopBar(UiViewState& viewState, const UiCallbacks& callbacks) {
-    const float barH = 60.0f * uiScale_;
+    const float availRootW = ImGui::GetContentRegionAvail().x;
+    const bool narrowHeader = (availRootW < 760.0f);
+#ifdef __ANDROID__
+    const float safeTopPad = 22.0f;
+#else
+    const float safeTopPad = 0.0f;
+#endif
+    const float barH = (narrowHeader ? 104.0f : 60.0f) * uiScale_ + safeTopPad;
     ImGui::PushStyleColor(ImGuiCol_ChildBg, kColSidebar);
     ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 0.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18.0f * uiScale_, 10.0f * uiScale_));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
+                        ImVec2((narrowHeader ? 14.0f : 18.0f) * uiScale_, 10.0f * uiScale_));
     ImGui::BeginChild("##HandheldTopBar", ImVec2(0.0f, barH),
                       ImGuiChildFlags_AlwaysUseWindowPadding,
                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     {
-        const float winW = ImGui::GetWindowWidth();
-        const float contentH = barH - 20.0f * uiScale_;
-
-        // Left: Compact Brand Emblem + Name
-        const ImVec2 p = ImGui::GetCursorScreenPos();
-        const float logoSz = 34.0f * uiScale_;
-        if (void* texId = logoImGuiTextureId()) {
-            ImGui::Image(reinterpret_cast<ImTextureID>(texId), ImVec2(logoSz, logoSz));
-        } else {
-            ImDrawList* dl = ImGui::GetWindowDrawList();
-            dl->AddRectFilled(p, ImVec2(p.x + logoSz, p.y + logoSz), toU32(kColEmeraldDeep), 8.0f);
-            drawIconGuide(dl, ImVec2(p.x + logoSz * 0.5f, p.y + logoSz * 0.5f), 10.0f * uiScale_, IM_COL32(255, 255, 255, 255));
-            ImGui::Dummy(ImVec2(logoSz, logoSz));
+        if (safeTopPad > 0.0f) {
+            ImGui::Dummy(ImVec2(0.0f, safeTopPad));
         }
-        ImGui::SameLine(0.0f, 10.0f);
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 4.0f * uiScale_);
-        ImGui::PushFont(fontSemibold_);
-        ImGui::TextColored(kColTextPrimary, "XcitedStream");
-        ImGui::PopFont();
 
-        // Center: [L1]  Consoles | Settings | Logs  [R1]
+        const float winW = ImGui::GetWindowWidth();
+        const float padX = (narrowHeader ? 14.0f : 18.0f) * uiScale_;
+
         char consolesLbl[32];
         if (!viewState.consoles.empty()) {
             std::snprintf(consolesLbl, sizeof(consolesLbl), "Consoles (%zu)", viewState.consoles.size());
@@ -1575,51 +1614,117 @@ void UiManager::renderHandheldTopBar(UiViewState& viewState, const UiCallbacks& 
             std::snprintf(consolesLbl, sizeof(consolesLbl), "Consoles");
         }
         const char* navLabels[] = { consolesLbl, "Settings", "Logs" };
-        const float segW = std::clamp(winW * 0.40f, 340.0f * uiScale_, 500.0f * uiScale_);
-        const float bumperW = 46.0f * uiScale_;
-        const float groupW = segW + bumperW * 2.0f + 16.0f;
-        const float centerStartX = std::max(210.0f * uiScale_, (winW - groupW) * 0.5f);
 
-        ImGui::SameLine(centerStartX);
-        ImGui::SetCursorPosY((barH - 28.0f * uiScale_) * 0.5f);
-        drawBumperChip("L1", fontSmall_);
-
-        ImGui::SameLine(0.0f, 8.0f);
-        ImGui::SetCursorPosY((barH - std::min(contentH, 40.0f * uiScale_)) * 0.5f);
-        ImGui::PushFont(fontSemibold_);
-        if (fluentSegmentedControl("##handheld_nav", &activeNav_, navLabels, 3, segW, std::min(contentH, 40.0f * uiScale_), true)) {
-            focusContentNextFrame_ = true;
-        }
-        ImGui::PopFont();
-
-        ImGui::SameLine(0.0f, 8.0f);
-        ImGui::SetCursorPosY((barH - 28.0f * uiScale_) * 0.5f);
-        drawBumperChip("R1", fontSmall_);
-
-        // Right: Gamertag + Sign Out
-        const float signOutW = 92.0f * uiScale_;
-        const std::string gt = viewState.auth.gamertag;
-        ImGui::PushFont(fontSmall_);
-        const float gtW = ImGui::CalcTextSize(gt.c_str()).x;
-        ImGui::PopFont();
-
-        const float rightX = winW - 18.0f * uiScale_ - signOutW - (gt.empty() ? 0.0f : (gtW + 14.0f));
-        if (rightX > centerStartX + groupW + 12.0f && !gt.empty()) {
-            ImGui::SameLine(rightX);
-            ImGui::SetCursorPosY((barH - 20.0f * uiScale_) * 0.5f);
-            ImGui::PushFont(fontSmall_);
-            ImGui::TextColored(kColEmeraldHi, "%s", gt.c_str());
+        if (narrowHeader) {
+            // Compact 2-row header for phones & narrow cover screens (fits down to 320px logical width)
+            const float row1Y = ImGui::GetCursorPosY();
+            const float logoSz = 28.0f * uiScale_;
+            const ImVec2 p = ImGui::GetCursorScreenPos();
+            if (void* texId = logoImGuiTextureId()) {
+                ImGui::Image(reinterpret_cast<ImTextureID>(texId), ImVec2(logoSz, logoSz));
+            } else {
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+                dl->AddRectFilled(p, ImVec2(p.x + logoSz, p.y + logoSz), toU32(kColEmeraldDeep), 7.0f);
+                drawIconGuide(dl, ImVec2(p.x + logoSz * 0.5f, p.y + logoSz * 0.5f), 8.5f * uiScale_, IM_COL32(255, 255, 255, 255));
+                ImGui::Dummy(ImVec2(logoSz, logoSz));
+            }
+            ImGui::SameLine(0.0f, 8.0f);
+            ImGui::SetCursorPosY(row1Y + 3.0f);
+            ImGui::PushFont(fontSemibold_);
+            ImGui::TextColored(kColTextPrimary, "XcitedStream");
             ImGui::PopFont();
-            ImGui::SameLine(0.0f, 12.0f);
+
+            const float signOutW = 84.0f * uiScale_;
+            ImGui::SameLine(std::max(165.0f, winW - padX - signOutW));
+            ImGui::SetCursorPosY(row1Y);
+            ImGui::PushFont(fontSmall_);
+            if (fluentSecondaryButton("Sign Out", ImVec2(signOutW, 30.0f * uiScale_), false)) {
+                if (callbacks.onSignOut) callbacks.onSignOut();
+            }
+            ImGui::PopFont();
+
+            ImGui::SetCursorPosY(row1Y + 38.0f * uiScale_);
+            ImGui::PushFont(fontSemibold_);
+            if (fluentSegmentedControl("##handheld_nav", &activeNav_, navLabels, 3,
+                                       ImGui::GetContentRegionAvail().x, 38.0f * uiScale_, true)) {
+                focusContentNextFrame_ = true;
+            }
+            ImGui::PopFont();
         } else {
-            ImGui::SameLine(winW - 18.0f * uiScale_ - signOutW);
+            const float rowMidY = safeTopPad + 30.0f * uiScale_;
+            const float contentH = 40.0f * uiScale_;
+
+            // Left: Compact Brand Emblem + Name
+            const ImVec2 p = ImGui::GetCursorScreenPos();
+            const float logoSz = 34.0f * uiScale_;
+            if (void* texId = logoImGuiTextureId()) {
+                ImGui::Image(reinterpret_cast<ImTextureID>(texId), ImVec2(logoSz, logoSz));
+            } else {
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+                dl->AddRectFilled(p, ImVec2(p.x + logoSz, p.y + logoSz), toU32(kColEmeraldDeep), 8.0f);
+                drawIconGuide(dl, ImVec2(p.x + logoSz * 0.5f, p.y + logoSz * 0.5f), 10.0f * uiScale_, IM_COL32(255, 255, 255, 255));
+                ImGui::Dummy(ImVec2(logoSz, logoSz));
+            }
+            ImGui::SameLine(0.0f, 10.0f);
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 4.0f * uiScale_);
+            ImGui::PushFont(fontSemibold_);
+            ImGui::TextColored(kColTextPrimary, "XcitedStream");
+            ImGui::PopFont();
+
+            // Center: [L1]  Consoles | Settings | Logs  [R1]
+            const bool showBumpers = (winW >= 860.0f);
+            const float bumperW = showBumpers ? (46.0f * uiScale_) : 0.0f;
+            const float maxSegAvail = std::max(240.0f, winW - (showBumpers ? 440.0f : 330.0f) * uiScale_);
+            const float segW = std::clamp(winW * 0.40f, 240.0f * uiScale_, std::min(500.0f * uiScale_, maxSegAvail));
+            const float groupW = segW + (showBumpers ? (bumperW * 2.0f + 16.0f) : 0.0f);
+            const float centerStartX = std::max(185.0f * uiScale_, (winW - groupW) * 0.5f);
+
+            if (showBumpers) {
+                ImGui::SameLine(centerStartX);
+                ImGui::SetCursorPosY(rowMidY - 14.0f * uiScale_);
+                drawBumperChip("L1", fontSmall_);
+                ImGui::SameLine(0.0f, 8.0f);
+            } else {
+                ImGui::SameLine(centerStartX);
+            }
+            ImGui::SetCursorPosY(rowMidY - contentH * 0.5f);
+            ImGui::PushFont(fontSemibold_);
+            if (fluentSegmentedControl("##handheld_nav", &activeNav_, navLabels, 3, segW, contentH, true)) {
+                focusContentNextFrame_ = true;
+            }
+            ImGui::PopFont();
+
+            if (showBumpers) {
+                ImGui::SameLine(0.0f, 8.0f);
+                ImGui::SetCursorPosY(rowMidY - 14.0f * uiScale_);
+                drawBumperChip("R1", fontSmall_);
+            }
+
+            // Right: Gamertag + Sign Out
+            const float signOutW = 92.0f * uiScale_;
+            const std::string gt = viewState.auth.gamertag;
+            ImGui::PushFont(fontSmall_);
+            const float gtW = ImGui::CalcTextSize(gt.c_str()).x;
+            ImGui::PopFont();
+
+            const float rightX = winW - padX - signOutW - (gt.empty() ? 0.0f : (gtW + 14.0f));
+            if (rightX > centerStartX + groupW + 12.0f && !gt.empty()) {
+                ImGui::SameLine(rightX);
+                ImGui::SetCursorPosY(rowMidY - 10.0f * uiScale_);
+                ImGui::PushFont(fontSmall_);
+                ImGui::TextColored(kColEmeraldHi, "%s", gt.c_str());
+                ImGui::PopFont();
+                ImGui::SameLine(0.0f, 12.0f);
+            } else {
+                ImGui::SameLine(winW - padX - signOutW);
+            }
+            ImGui::SetCursorPosY(rowMidY - 17.0f * uiScale_);
+            ImGui::PushFont(fontSmall_);
+            if (fluentSecondaryButton("Sign Out", ImVec2(signOutW, 34.0f * uiScale_), false)) {
+                if (callbacks.onSignOut) callbacks.onSignOut();
+            }
+            ImGui::PopFont();
         }
-        ImGui::SetCursorPosY((barH - 34.0f * uiScale_) * 0.5f);
-        ImGui::PushFont(fontSmall_);
-        if (fluentSecondaryButton("Sign Out", ImVec2(signOutW, 34.0f * uiScale_), false)) {
-            if (callbacks.onSignOut) callbacks.onSignOut();
-        }
-        ImGui::PopFont();
     }
     ImGui::EndChild();
     ImGui::PopStyleVar(3);
@@ -1717,12 +1822,18 @@ void UiManager::renderLauncher(AppConfig& config, UiViewState& viewState, const 
 
     handleLauncherGamepadShortcuts(config, viewState, callbacks);
 
-    const bool showControllerBar = handheldMode_ || (viewState.connectedGamepads > 0);
+    const bool showControllerBar =
+        (vp->Size.x >= 720.0f) &&
+#ifdef __ANDROID__
+        (viewState.connectedGamepads > 0);
+#else
+        (handheldMode_ || (viewState.connectedGamepads > 0));
+#endif
     const float footerBarH = showControllerBar ? (42.0f * uiScale_) : 0.0f;
 
     if (!viewState.auth.signedIn) {
         ImGui::PushStyleColor(ImGuiCol_ChildBg, kColCanvas);
-        ImGui::BeginChild("##SignInArea", ImVec2(0.0f, -footerBarH), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
+        ImGui::BeginChild("##SignInArea", ImVec2(0.0f, -footerBarH), ImGuiChildFlags_None);
         renderSignInView(viewState, callbacks);
         ImGui::EndChild();
         ImGui::PopStyleColor();
@@ -1739,10 +1850,10 @@ void UiManager::renderLauncher(AppConfig& config, UiViewState& viewState, const 
     ImDrawList* rootDl = ImGui::GetWindowDrawList();
 
     if (handheldMode_) {
-        // Full-width Steam Deck / SteamOS Console Top Bar
+        // Full-width Mobile / Handheld Console Top Bar
         renderHandheldTopBar(viewState, callbacks);
-        const float topY = vp->Pos.y + 60.0f * uiScale_;
-        rootDl->AddLine(ImVec2(vp->Pos.x, topY), ImVec2(vp->Pos.x + vp->Size.x, topY), toU32(kColBorder), 1.0f);
+        const float topLineY = ImGui::GetCursorScreenPos().y;
+        rootDl->AddLine(ImVec2(vp->Pos.x, topLineY), ImVec2(vp->Pos.x + vp->Size.x, topLineY), toU32(kColBorder), 1.0f);
     } else {
         const float sidebarW = 232.0f;
 
@@ -1765,11 +1876,13 @@ void UiManager::renderLauncher(AppConfig& config, UiViewState& viewState, const 
     }
 
     // Main Content Canvas
+    const bool narrowCanvas = (vp->Size.x < 640.0f);
     ImGui::PushStyleColor(ImGuiCol_ChildBg, kColCanvas);
     ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 0.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
-                        ImVec2(handheldMode_ ? 24.0f * uiScale_ : 28.0f, handheldMode_ ? 18.0f * uiScale_ : 24.0f));
+                        ImVec2(narrowCanvas ? 14.0f : (handheldMode_ ? 24.0f * uiScale_ : 28.0f),
+                               narrowCanvas ? 14.0f : (handheldMode_ ? 18.0f * uiScale_ : 24.0f)));
     ImGui::BeginChild("##MainCanvas", ImVec2(0.0f, -footerBarH), ImGuiChildFlags_AlwaysUseWindowPadding);
     {
         // Active Connection / Error Banner at top of canvas
@@ -1967,21 +2080,30 @@ void UiManager::renderSidebar(UiViewState& viewState, const UiCallbacks& callbac
 // ============================================================================
 void UiManager::renderSignInView(UiViewState& viewState, const UiCallbacks& callbacks) {
     const ImVec2 avail = ImGui::GetContentRegionAvail();
-    const float cardW = std::min(viewState.deviceCodeActive ? 620.0f : 500.0f, avail.x - 48.0f);
-    const float cardH = viewState.deviceCodeActive ? 430.0f : 310.0f;
+    const bool narrow = (avail.x < 560.0f);
+    const float marginX = narrow ? 16.0f : 24.0f;
+    const float cardW = std::min(viewState.deviceCodeActive ? 620.0f : 500.0f,
+                                 std::max(260.0f, avail.x - marginX * 2.0f));
+    const float estH = viewState.deviceCodeActive ? 410.0f : 310.0f;
+#ifdef __ANDROID__
+    const float minTopY = 44.0f;
+#else
+    const float minTopY = 24.0f;
+#endif
 
     ImGui::SetCursorPos(ImVec2(
-        std::max(24.0f, (avail.x - cardW) * 0.5f),
-        std::max(24.0f, (avail.y - cardH) * 0.44f)));
+        std::max(marginX, (avail.x - cardW) * 0.5f),
+        std::max(minTopY, (avail.y - estH) * 0.42f)));
 
     ImGui::PushStyleColor(ImGuiCol_ChildBg, kColCard);
     ImGui::PushStyleColor(ImGuiCol_Border, kColBorderStrong);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(32.0f, 26.0f));
-    ImGui::BeginChild("##SignInCard", ImVec2(cardW, cardH), ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(narrow ? 20.0f : 32.0f, narrow ? 22.0f : 26.0f));
+    ImGui::BeginChild("##SignInCard", ImVec2(cardW, 0.0f),
+                      ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding);
     {
         const float innerW = ImGui::GetContentRegionAvail().x;
         // Centered 64x64 Logo
-        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (innerW - 64.0f) * 0.5f);
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, (innerW - 64.0f) * 0.5f));
         if (void* texId = logoImGuiTextureId()) {
             ImGui::Image(reinterpret_cast<ImTextureID>(texId), ImVec2(64.0f, 64.0f));
         } else {
@@ -2001,14 +2123,20 @@ void UiManager::renderSignInView(UiViewState& viewState, const UiCallbacks& call
 
         ImGui::PushFont(fontSmall_);
         const char* sub = "Connect your Xbox account for native 1440p Remote Play.";
-        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, (innerW - ImGui::CalcTextSize(sub).x) * 0.5f));
-        ImGui::TextColored(kColTextMuted, "%s", sub);
+        if (ImGui::CalcTextSize(sub).x < innerW) {
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (innerW - ImGui::CalcTextSize(sub).x) * 0.5f);
+            ImGui::TextColored(kColTextMuted, "%s", sub);
+        } else {
+            ImGui::PushStyleColor(ImGuiCol_Text, kColTextMuted);
+            ImGui::TextWrapped("%s", sub);
+            ImGui::PopStyleColor();
+        }
         ImGui::PopFont();
 
         ImGui::Dummy(ImVec2(0.0f, 14.0f));
 
         if (!viewState.deviceCodeActive) {
-            if (fluentPrimaryButton("Sign In with Microsoft", ImVec2(-1.0f, 44.0f), false)) {
+            if (fluentPrimaryButton("Sign In with Microsoft", ImVec2(-1.0f, 46.0f), false)) {
                 if (callbacks.onStartSignIn) callbacks.onStartSignIn();
             }
         } else {
@@ -2020,22 +2148,29 @@ void UiManager::renderSignInView(UiViewState& viewState, const UiCallbacks& call
                 cachedQr_ = QrCode::encode(verifyUrl);
             }
 
-            // Left: Scannable QR code for instant phone sign-in (ideal on Steam Deck!)
-            if (cachedQr_.valid()) {
+            // Show side-by-side QR on desktop/handhelds; on phones or narrow screens go full-width one-tap browser flow
+#ifdef __ANDROID__
+            const bool showSideQr = false;
+#else
+            const bool showSideQr = (!narrow && cachedQr_.valid());
+#endif
+            if (showSideQr) {
                 drawQrCodeWidget(cachedQr_, 144.0f);
                 ImGui::SameLine(0.0f, 20.0f);
             }
 
-            // Right: Device code box + browser button
+            // Device code box + browser button
             ImGui::BeginGroup();
             {
                 const float rightW = ImGui::GetContentRegionAvail().x;
                 ImGui::PushFont(fontSmall_);
-                ImGui::TextColored(kColTextMuted, "Scan QR with your phone or visit");
+                ImGui::PushStyleColor(ImGuiCol_Text, kColTextMuted);
+                ImGui::TextWrapped("%s", showSideQr ? "Scan QR with your phone or visit:" : "Tap below to copy your code and open:");
+                ImGui::PopStyleColor();
                 ImGui::TextColored(kColInfo, "%s", verifyUrl.c_str());
                 ImGui::PopFont();
 
-                ImGui::Dummy(ImVec2(0.0f, 4.0f));
+                ImGui::Dummy(ImVec2(0.0f, 6.0f));
                 ImGui::PushStyleColor(ImGuiCol_ChildBg, kColSurface);
                 ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.133f, 0.820f, 0.392f, 0.40f));
                 ImGui::BeginChild("##CodeBox", ImVec2(rightW, 56.0f), ImGuiChildFlags_Borders);
@@ -2051,8 +2186,8 @@ void UiManager::renderSignInView(UiViewState& viewState, const UiCallbacks& call
                 ImGui::EndChild();
                 ImGui::PopStyleColor(2);
 
-                ImGui::Dummy(ImVec2(0.0f, 6.0f));
-                if (fluentPrimaryButton("Open Browser & Copy Code", ImVec2(rightW, 38.0f), false)) {
+                ImGui::Dummy(ImVec2(0.0f, 8.0f));
+                if (fluentPrimaryButton("Open Browser & Copy Code", ImVec2(rightW, 44.0f), false)) {
                     ImGui::SetClipboardText(viewState.deviceCode.userCode.c_str());
                     openUrlOrPath(verifyUrl);
                 }
@@ -2063,10 +2198,14 @@ void UiManager::renderSignInView(UiViewState& viewState, const UiCallbacks& call
         ImGui::Spacing();
         ImGui::PushFont(fontSmall_);
         if (!viewState.authStatusText.empty()) {
-            ImGui::TextColored(kColTextMuted, "%s", viewState.authStatusText.c_str());
+            ImGui::PushStyleColor(ImGuiCol_Text, kColTextMuted);
+            ImGui::TextWrapped("%s", viewState.authStatusText.c_str());
+            ImGui::PopStyleColor();
         }
         if (!viewState.auth.lastError.empty()) {
-            ImGui::TextColored(kColDanger, "%s", viewState.auth.lastError.c_str());
+            ImGui::PushStyleColor(ImGuiCol_Text, kColDanger);
+            ImGui::TextWrapped("%s", viewState.auth.lastError.c_str());
+            ImGui::PopStyleColor();
         }
         ImGui::PopFont();
     }
@@ -2079,44 +2218,72 @@ void UiManager::renderSignInView(UiViewState& viewState, const UiCallbacks& call
 // Consoles / Home View (Quick Presets + Hero Console Card)
 // ============================================================================
 void UiManager::renderConsolesView(AppConfig& config, UiViewState& viewState, const UiCallbacks& callbacks) {
+    const float availW = ImGui::GetContentRegionAvail().x;
+    const bool narrow = (availW < 600.0f);
+
     // Page Header
     ImGui::PushFont(fontTitle_);
     ImGui::TextUnformatted("Consoles");
     ImGui::PopFont();
 
-    const float autoW = 152.0f * uiScale_;
-    const float refW = 120.0f * uiScale_;
     const float btnH = 38.0f * uiScale_;
-    const float rightStart = std::max(220.0f * uiScale_, ImGui::GetContentRegionAvail().x - (autoW + refW + 10.0f));
-    ImGui::SameLine(rightStart);
-    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 2.0f);
-    if (fluentPrimaryButton(viewState.autoTuneRunning ? "Probing..." : "Auto-Tune", ImVec2(autoW, btnH), false)) {
-        if (!viewState.autoTuneRunning && callbacks.onRunAutoTune) {
-            callbacks.onRunAutoTune(true);
+    if (narrow) {
+        ImGui::PushFont(fontSmall_);
+        ImGui::PushStyleColor(ImGuiCol_Text, kColTextMuted);
+#ifdef __ANDROID__
+        ImGui::TextWrapped("Zero-copy MediaCodec H.264 & GLES 3.0 Remote Play.");
+#else
+        ImGui::TextWrapped("Stream directly from your Xbox over LAN.");
+#endif
+        ImGui::PopStyleColor();
+        ImGui::PopFont();
+        ImGui::Dummy(ImVec2(0.0f, 6.0f));
+        const float halfW = (availW - 10.0f) * 0.5f;
+        if (fluentPrimaryButton(viewState.autoTuneRunning ? "Probing..." : "Auto-Tune", ImVec2(halfW, btnH), false)) {
+            if (!viewState.autoTuneRunning && callbacks.onRunAutoTune) {
+                callbacks.onRunAutoTune(true);
+            }
         }
-    }
-    ImGui::SameLine(0.0f, 10.0f);
-    if (fluentSecondaryButton(viewState.loadingConsoles ? "Scanning..." : "Refresh", ImVec2(refW, btnH))) {
-        if (!viewState.loadingConsoles && callbacks.onRefreshConsoles) {
-            callbacks.onRefreshConsoles();
+        ImGui::SameLine(0.0f, 10.0f);
+        if (fluentSecondaryButton(viewState.loadingConsoles ? "Scanning..." : "Refresh", ImVec2(halfW, btnH))) {
+            if (!viewState.loadingConsoles && callbacks.onRefreshConsoles) {
+                callbacks.onRefreshConsoles();
+            }
         }
-    }
+    } else {
+        const float autoW = 152.0f * uiScale_;
+        const float refW = 120.0f * uiScale_;
+        const float rightStart = std::max(220.0f * uiScale_, availW - (autoW + refW + 10.0f));
+        ImGui::SameLine(rightStart);
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 2.0f);
+        if (fluentPrimaryButton(viewState.autoTuneRunning ? "Probing..." : "Auto-Tune", ImVec2(autoW, btnH), false)) {
+            if (!viewState.autoTuneRunning && callbacks.onRunAutoTune) {
+                callbacks.onRunAutoTune(true);
+            }
+        }
+        ImGui::SameLine(0.0f, 10.0f);
+        if (fluentSecondaryButton(viewState.loadingConsoles ? "Scanning..." : "Refresh", ImVec2(refW, btnH))) {
+            if (!viewState.loadingConsoles && callbacks.onRefreshConsoles) {
+                callbacks.onRefreshConsoles();
+            }
+        }
 
-    ImGui::PushFont(fontSmall_);
+        ImGui::PushFont(fontSmall_);
+        ImGui::PushStyleColor(ImGuiCol_Text, kColTextMuted);
 #ifdef _WIN32
-    ImGui::TextColored(kColTextMuted, "Stream directly from your Xbox over LAN with zero-copy NVDEC & Flip Model VRR.");
+        ImGui::TextWrapped("Stream directly from your Xbox over LAN with zero-copy NVDEC & Flip Model VRR.");
+#elif defined(__ANDROID__)
+        ImGui::TextWrapped("Stream directly from your Xbox over LAN with zero-copy MediaCodec H.264 & GLES 3.0.");
 #elif defined(__APPLE__)
-    ImGui::TextColored(kColTextMuted, "Stream directly from your Xbox over LAN with Apple VideoToolbox hardware decode.");
-#else
-#ifdef __APPLE__
-    ImGui::TextColored(kColTextMuted, "Stream directly from your Xbox over LAN with Apple VideoToolbox hardware decode & GPU CAS sharpening.");
+        ImGui::TextWrapped("Stream directly from your Xbox over LAN with Apple VideoToolbox hardware decode.");
 #elif defined(__aarch64__) || defined(__arm64__)
-    ImGui::TextColored(kColTextMuted, "Stream directly from your Xbox over LAN with V4L2 M2M hardware decode & SteamOS Gamescope.");
+        ImGui::TextWrapped("Stream directly from your Xbox over LAN with V4L2 M2M hardware decode & SteamOS Gamescope.");
 #else
-    ImGui::TextColored(kColTextMuted, "Stream directly from your Xbox over LAN with AMD VA-API hardware decode & Gamescope VRR.");
+        ImGui::TextWrapped("Stream directly from your Xbox over LAN with AMD VA-API hardware decode & Gamescope VRR.");
 #endif
-#endif
-    ImGui::PopFont();
+        ImGui::PopStyleColor();
+        ImGui::PopFont();
+    }
     ImGui::Dummy(ImVec2(0.0f, 8.0f * uiScale_));
 
     if (viewState.showAutoTuneCard) {
@@ -2124,11 +2291,11 @@ void UiManager::renderConsolesView(AppConfig& config, UiViewState& viewState, co
         ImGui::Dummy(ImVec2(0.0f, 6.0f));
     }
 
-    // Quick Stream Presets Strip
+    // Quick Stream Presets Strip (3-column on wide screens, stacked full-width on narrow phones)
     {
-        const float gap = 12.0f * uiScale_;
-        const float tileW = (ImGui::GetContentRegionAvail().x - gap * 2.0f) / 3.0f;
-        const float tileH = 68.0f * uiScale_;
+        const float gap = 10.0f * uiScale_;
+        const float tileW = narrow ? availW : ((availW - gap * 2.0f) / 3.0f);
+        const float tileH = (narrow ? 56.0f : 68.0f) * uiScale_;
 
         const bool isMaxQual = (config.video.resolution == ResolutionTier::Res1440p &&
                                 config.video.aspectMode == AspectRatioMode::Pillarbox16x9 &&
@@ -2148,7 +2315,7 @@ void UiManager::renderConsolesView(AppConfig& config, UiViewState& viewState, co
             config.video.forceLowLatencyJitter = true;
             presetApplied = true;
         }
-        ImGui::SameLine(0.0f, gap);
+        if (!narrow) ImGui::SameLine(0.0f, gap);
         if (fluentPresetTile("##p_lat", "Ultra-Low Latency", "1080p HQ · VRR · 0-Frame LAN", isUltraLow,
                              ImVec2(tileW, tileH), fontSemibold_, fontSmall_)) {
             config.video.resolution = ResolutionTier::Res1080pHQ;
@@ -2160,8 +2327,8 @@ void UiManager::renderConsolesView(AppConfig& config, UiViewState& viewState, co
             config.video.forceLowLatencyJitter = true;
             presetApplied = true;
         }
-        ImGui::SameLine(0.0f, gap);
-        if (fluentPresetTile("##p_uw", handheldMode_ ? "16:10 Full Fill" : "21:9 Ultrawide Fill",
+        if (!narrow) ImGui::SameLine(0.0f, gap);
+        if (fluentPresetTile("##p_uw", handheldMode_ ? "Full Screen Fill" : "21:9 Ultrawide Fill",
                              handheldMode_ ? "1080p HQ · Zoom Crop · Fill" : "1440p · Zoom Crop · Full Screen", isUltrawide,
                              ImVec2(tileW, tileH), fontSemibold_, fontSmall_)) {
             config.video.resolution = handheldMode_ ? ResolutionTier::Res1080pHQ : ResolutionTier::Res1440p;
@@ -2204,11 +2371,14 @@ void UiManager::renderConsolesView(AppConfig& config, UiViewState& viewState, co
         const auto& c = viewState.consoles[i];
         ImGui::PushID(static_cast<int>(i));
 
-        const float cardH = 152.0f * uiScale_;
+        const float cardH = narrow ? 0.0f : (152.0f * uiScale_);
         ImGui::PushStyleColor(ImGuiCol_ChildBg, kColCard);
         ImGui::PushStyleColor(ImGuiCol_Border, kColBorderStrong);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20.0f * uiScale_, 18.0f * uiScale_));
-        ImGui::BeginChild("##HeroConsoleCard", ImVec2(0.0f, cardH), ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
+                            ImVec2((narrow ? 16.0f : 20.0f) * uiScale_, (narrow ? 16.0f : 18.0f) * uiScale_));
+        ImGui::BeginChild("##HeroConsoleCard", ImVec2(0.0f, cardH),
+                          ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding |
+                              (narrow ? ImGuiChildFlags_AutoResizeY : ImGuiChildFlags_None));
         {
             ImDrawList* dl = ImGui::GetWindowDrawList();
             const ImVec2 winPos = ImGui::GetWindowPos();
@@ -2283,18 +2453,25 @@ void UiManager::renderConsolesView(AppConfig& config, UiViewState& viewState, co
             }
             ImGui::EndGroup();
 
-            // Right-Aligned Prominent Stream CTA (receives default gamepad focus on Consoles tab)
-            const float ctaW = 190.0f * uiScale_;
+            // Stream CTA (full-width stacked on phones; right-aligned on tablets/desktops)
             const float ctaH = 48.0f * uiScale_;
-            ImGui::SetCursorPos(ImVec2(winSz.x - ctaW - 20.0f * uiScale_, (cardH - ctaH) * 0.5f));
             const char* btnLabel = (c.powerState == "ConnectedStandby") ? "Wake & Stream" : "Stream Now";
             ImGui::PushFont(fontSemibold_);
             if (i == 0 && focusContentNextFrame_) {
                 ImGui::SetKeyboardFocusHere();
                 focusContentNextFrame_ = false;
             }
-            if (fluentPrimaryButton(btnLabel, ImVec2(ctaW, ctaH), true)) {
-                if (callbacks.onConnectConsole) callbacks.onConnectConsole(c);
+            if (narrow) {
+                ImGui::Dummy(ImVec2(0.0f, 10.0f));
+                if (fluentPrimaryButton(btnLabel, ImVec2(-1.0f, ctaH), true)) {
+                    if (callbacks.onConnectConsole) callbacks.onConnectConsole(c);
+                }
+            } else {
+                const float ctaW = 190.0f * uiScale_;
+                ImGui::SetCursorPos(ImVec2(winSz.x - ctaW - 20.0f * uiScale_, (cardH - ctaH) * 0.5f));
+                if (fluentPrimaryButton(btnLabel, ImVec2(ctaW, ctaH), true)) {
+                    if (callbacks.onConnectConsole) callbacks.onConnectConsole(c);
+                }
             }
             ImGui::PopFont();
         }
@@ -2341,31 +2518,50 @@ void UiManager::renderAutoTuneCard(UiViewState& viewState, const UiCallbacks& ca
             drawPillBadge(scorePill, ImVec4(0.086f, 0.639f, 0.290f, 0.20f), kColEmeraldHi, &emBd);
             ImGui::PopFont();
 
-            const float applyW = 148.0f * uiScale_;
-            const float rerunW = 90.0f * uiScale_;
-            const float hideW = 72.0f * uiScale_;
+            const float cardInnerW = ImGui::GetContentRegionAvail().x;
+            const bool narrowCard = (cardInnerW < 620.0f);
             const float atBtnH = 34.0f * uiScale_;
-            const float totalBtnW = applyW + rerunW + hideW + 16.0f;
-            ImGui::SameLine(std::max(380.0f * uiScale_, ImGui::GetWindowWidth() - totalBtnW - 20.0f * uiScale_));
-            ImGui::SetCursorPosY(14.0f * uiScale_);
-            if (fluentPrimaryButton("Apply Optimal", ImVec2(applyW, atBtnH), false)) {
-                if (callbacks.onApplyAutoTune) callbacks.onApplyAutoTune();
-            }
-            ImGui::SameLine(0.0f, 8.0f);
-            if (fluentSecondaryButton("Re-Run", ImVec2(rerunW, atBtnH))) {
-                if (callbacks.onRunAutoTune) callbacks.onRunAutoTune(false);
-            }
-            ImGui::SameLine(0.0f, 8.0f);
-            if (fluentSecondaryButton("Hide", ImVec2(hideW, atBtnH))) {
-                viewState.showAutoTuneCard = false;
+            if (narrowCard) {
+                ImGui::Dummy(ImVec2(0.0f, 6.0f));
+                const float wApply = cardInnerW * 0.48f;
+                const float wOther = (cardInnerW - wApply - 12.0f) * 0.5f;
+                if (fluentPrimaryButton("Apply Optimal", ImVec2(wApply, atBtnH), false)) {
+                    if (callbacks.onApplyAutoTune) callbacks.onApplyAutoTune();
+                }
+                ImGui::SameLine(0.0f, 6.0f);
+                if (fluentSecondaryButton("Re-Run", ImVec2(wOther, atBtnH))) {
+                    if (callbacks.onRunAutoTune) callbacks.onRunAutoTune(false);
+                }
+                ImGui::SameLine(0.0f, 6.0f);
+                if (fluentSecondaryButton("Hide", ImVec2(wOther, atBtnH))) {
+                    viewState.showAutoTuneCard = false;
+                }
+            } else {
+                const float applyW = 148.0f * uiScale_;
+                const float rerunW = 90.0f * uiScale_;
+                const float hideW = 72.0f * uiScale_;
+                const float totalBtnW = applyW + rerunW + hideW + 16.0f;
+                ImGui::SameLine(std::max(380.0f * uiScale_, ImGui::GetWindowWidth() - totalBtnW - 20.0f * uiScale_));
+                ImGui::SetCursorPosY(14.0f * uiScale_);
+                if (fluentPrimaryButton("Apply Optimal", ImVec2(applyW, atBtnH), false)) {
+                    if (callbacks.onApplyAutoTune) callbacks.onApplyAutoTune();
+                }
+                ImGui::SameLine(0.0f, 8.0f);
+                if (fluentSecondaryButton("Re-Run", ImVec2(rerunW, atBtnH))) {
+                    if (callbacks.onRunAutoTune) callbacks.onRunAutoTune(false);
+                }
+                ImGui::SameLine(0.0f, 8.0f);
+                if (fluentSecondaryButton("Hide", ImVec2(hideW, atBtnH))) {
+                    viewState.showAutoTuneCard = false;
+                }
             }
 
             drawHairlineDivider();
 
             // 3 Probe Summary Tiles (Host | Client | Network)
             const float gap = 10.0f * uiScale_;
-            const float colW = (ImGui::GetContentRegionAvail().x - gap * 2.0f) / 3.0f;
-            const float tileH = 82.0f * uiScale_;
+            const float colW = narrowCard ? cardInnerW : ((cardInnerW - gap * 2.0f) / 3.0f);
+            const float tileH = (narrowCard ? 72.0f : 82.0f) * uiScale_;
 
             auto drawProbeTile = [&](const char* id, const char* title, const std::string& line1, const std::string& line2, const ImVec4& accent) {
                 ImGui::PushStyleColor(ImGuiCol_ChildBg, kColSurface);
@@ -2387,7 +2583,7 @@ void UiManager::renderAutoTuneCard(UiViewState& viewState, const UiCallbacks& ca
             const std::string hostL2 = rep.host.outOfHomeWan ? "Remote WAN Path" : "Local Home LAN";
             drawProbeTile("##probe_host", "HOST CONSOLE", hostL1, hostL2, kColEmeraldHi);
 
-            ImGui::SameLine(0.0f, gap);
+            if (!narrowCard) ImGui::SameLine(0.0f, gap);
             std::string gpuShort = rep.client.isSteamFrame
                                        ? std::string("Steam Frame (VR Theater)")
                                        : (rep.client.isSteamDeck && !rep.client.steamDeckModel.empty()
@@ -2396,6 +2592,8 @@ void UiManager::renderAutoTuneCard(UiViewState& viewState, const UiCallbacks& ca
             if (gpuShort.rfind("NVIDIA GeForce ", 0) == 0) gpuShort = gpuShort.substr(15);
 #ifdef _WIN32
             const char* hwTag = rep.client.hardwareNvdec ? " · NVDEC" : " · SW";
+#elif defined(__ANDROID__)
+            const char* hwTag = rep.client.hardwareNvdec ? " · MediaCodec" : " · SW";
 #elif defined(__APPLE__)
             const char* hwTag = rep.client.hardwareNvdec ? " · VideoToolbox" : " · SW";
 #elif defined(__aarch64__) || defined(__arm64__)
@@ -2408,9 +2606,9 @@ void UiManager::renderAutoTuneCard(UiViewState& viewState, const UiCallbacks& ca
                                       std::to_string(rep.client.displayHeight) + " @ " +
                                       std::to_string(rep.client.displayRefreshHz) + "Hz" +
                                       (rep.client.tearingSupported ? " · VRR" : "");
-            drawProbeTile("##probe_client", "CLIENT PC", cliL1, cliL2, kColInfo);
+            drawProbeTile("##probe_client", "CLIENT DEVICE", cliL1, cliL2, kColInfo);
 
-            ImGui::SameLine(0.0f, gap);
+            if (!narrowCard) ImGui::SameLine(0.0f, gap);
             std::string netL1 = rep.network.isWiredEthernet ? "Wired Ethernet"
                               : (rep.network.isWifi ? "Wi-Fi Wireless" : rep.network.adapterName);
             if (rep.network.linkSpeedMbps > 0) {
@@ -2432,6 +2630,7 @@ void UiManager::renderAutoTuneCard(UiViewState& viewState, const UiCallbacks& ca
             ImGui::Spacing();
 
             // Compact Recommendations List
+            ImGui::PushTextWrapPos(0.0f);
             for (const auto& d : rep.decisions) {
                 ImGui::PushFont(fontSemibold_);
                 ImGui::TextColored(kColTextPrimary, "%s:", d.setting.c_str());
@@ -2444,6 +2643,7 @@ void UiManager::renderAutoTuneCard(UiViewState& viewState, const UiCallbacks& ca
                 ImGui::TextColored(kColTextMuted, "    %s", d.reason.c_str());
                 ImGui::PopFont();
             }
+            ImGui::PopTextWrapPos();
         }
     }
     ImGui::EndChild();
@@ -2459,19 +2659,37 @@ void UiManager::renderSettingsView(AppConfig& config, UiViewState& viewState, co
     ImGui::TextUnformatted("Settings & Unlocks");
     ImGui::PopFont();
 
-    const float atW = 216.0f * uiScale_;
+    const float availW = ImGui::GetContentRegionAvail().x;
+    const bool narrow = (availW < 600.0f);
     const float atH = 38.0f * uiScale_;
-    ImGui::SameLine(std::max(300.0f * uiScale_, ImGui::GetContentRegionAvail().x - atW));
-    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 2.0f);
-    if (fluentPrimaryButton(viewState.autoTuneRunning ? "Running Suite..." : "Run Auto-Tune Suite", ImVec2(atW, atH), false)) {
-        if (!viewState.autoTuneRunning && callbacks.onRunAutoTune) {
-            callbacks.onRunAutoTune(false);
+    if (narrow) {
+        ImGui::PushFont(fontSmall_);
+        ImGui::PushStyleColor(ImGuiCol_Text, kColTextMuted);
+        ImGui::TextWrapped("Tune streaming unlocks, GPU upscaling, low-latency audio, and controller behavior.");
+        ImGui::PopStyleColor();
+        ImGui::PopFont();
+        ImGui::Dummy(ImVec2(0.0f, 6.0f));
+        if (fluentPrimaryButton(viewState.autoTuneRunning ? "Running Suite..." : "Run Auto-Tune Suite", ImVec2(-1.0f, atH), false)) {
+            if (!viewState.autoTuneRunning && callbacks.onRunAutoTune) {
+                callbacks.onRunAutoTune(false);
+            }
         }
-    }
+    } else {
+        const float atW = 216.0f * uiScale_;
+        ImGui::SameLine(std::max(300.0f * uiScale_, availW - atW));
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 2.0f);
+        if (fluentPrimaryButton(viewState.autoTuneRunning ? "Running Suite..." : "Run Auto-Tune Suite", ImVec2(atW, atH), false)) {
+            if (!viewState.autoTuneRunning && callbacks.onRunAutoTune) {
+                callbacks.onRunAutoTune(false);
+            }
+        }
 
-    ImGui::PushFont(fontSmall_);
-    ImGui::TextColored(kColTextMuted, "Tune streaming unlocks, GPU upscaling, low-latency audio, and controller behavior.");
-    ImGui::PopFont();
+        ImGui::PushFont(fontSmall_);
+        ImGui::PushStyleColor(ImGuiCol_Text, kColTextMuted);
+        ImGui::TextWrapped("Tune streaming unlocks, GPU upscaling, low-latency audio, and controller behavior.");
+        ImGui::PopStyleColor();
+        ImGui::PopFont();
+    }
     ImGui::Dummy(ImVec2(0.0f, 8.0f * uiScale_));
 
     if (viewState.showAutoTuneCard) {
@@ -2479,11 +2697,12 @@ void UiManager::renderSettingsView(AppConfig& config, UiViewState& viewState, co
         ImGui::Dummy(ImVec2(0.0f, 6.0f));
     }
 
-    const char* tabLabels[] = { "Video & Upscaling", "Audio & Mic", "Input & Controller", "Capture & App" };
-    const bool showBumpers = handheldMode_ || (viewState.connectedGamepads > 0);
+    const char* tabLabelsWide[] = { "Video & Upscaling", "Audio & Mic", "Input & Controller", "Capture & App" };
+    const char* tabLabelsNarrow[] = { "Video", "Audio", "Input", "App" };
+    const char** tabLabels = narrow ? tabLabelsNarrow : tabLabelsWide;
+    const bool showBumpers = !narrow && (handheldMode_ || (viewState.connectedGamepads > 0));
     const float segH = 40.0f * uiScale_;
     if (showBumpers) {
-        const float availW = ImGui::GetContentRegionAvail().x;
         const float bumperReserve = 108.0f * uiScale_;
         const float segW = std::min(760.0f * uiScale_, std::max(320.0f, availW - bumperReserve));
         const float startY = ImGui::GetCursorPosY();
@@ -2501,7 +2720,7 @@ void UiManager::renderSettingsView(AppConfig& config, UiViewState& viewState, co
     } else {
         ImGui::PushFont(fontSemibold_);
         fluentSegmentedControl("##settings_tabs", &activeSettingsTab_, tabLabels, 4,
-                               std::min(680.0f, ImGui::GetContentRegionAvail().x), segH, true);
+                               std::min(680.0f, availW), segH, true);
         ImGui::PopFont();
     }
     ImGui::Dummy(ImVec2(0.0f, 4.0f));
@@ -2578,6 +2797,9 @@ void UiManager::renderVideoSettingsCards(AppConfig& config, bool compact, bool& 
     const float segSmallH = 34.0f * uiScale_;
     beginCard("##card_stream_unlocks", "Stream Quality & Network Unlocks");
     {
+        const float cardW = ImGui::GetContentRegionAvail().x;
+        const bool stackSliders = compact || (cardW < 560.0f);
+
         ImGui::PushFont(fontSmall_);
         ImGui::TextColored(kColTextMuted, "Resolution Tier");
         ImGui::PopFont();
@@ -2602,23 +2824,24 @@ void UiManager::renderVideoSettingsCards(AppConfig& config, bool compact, bool& 
             ImGui::PushFont(fontSmall_);
             ImGui::TextColored(kColTextMuted, "Device Identity Profile");
             ImGui::PopFont();
-            const char* devItems[] = { "Windows Desktop", "Samsung TV (High Bitrate)", "Xbox App Native" };
+            const char* devItemsWide[] = { "Windows Desktop", "Samsung TV (High Bitrate)", "Xbox App Native" };
+            const char* devItemsNarrow[] = { "Windows", "Samsung TV", "Xbox App" };
             int devIdx = static_cast<int>(config.video.deviceProfile);
-            if (fluentSegmentedControl("##dev_seg", &devIdx, devItems, 3, 0.0f, segSmallH, false)) {
+            if (fluentSegmentedControl("##dev_seg", &devIdx, stackSliders ? devItemsNarrow : devItemsWide, 3, 0.0f, segSmallH, false)) {
                 config.video.deviceProfile = static_cast<DeviceProfile>(devIdx);
                 changed = true;
             }
         }
 
         drawHairlineDivider();
-        const float sliderW = compact ? (ImGui::GetContentRegionAvail().x) : std::min(340.0f * uiScale_, ImGui::GetContentRegionAvail().x * 0.55f);
+        const float sliderW = stackSliders ? ImGui::GetContentRegionAvail().x : std::min(340.0f * uiScale_, ImGui::GetContentRegionAvail().x * 0.55f);
 
         {
             const float startY = ImGui::GetCursorPosY();
             ImGui::PushFont(fontSemibold_);
             ImGui::TextUnformatted("Max Bitrate Ceiling");
             ImGui::PopFont();
-            if (!compact) {
+            if (!stackSliders) {
                 ImGui::SameLine();
                 ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - sliderW, startY));
             }
@@ -2635,8 +2858,10 @@ void UiManager::renderVideoSettingsCards(AppConfig& config, bool compact, bool& 
             ImGui::PushFont(fontSemibold_);
             ImGui::TextUnformatted("Keyframe Interval (0 = PLI Only)");
             ImGui::PopFont();
-            ImGui::SameLine();
-            ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - sliderW, startY));
+            if (!stackSliders) {
+                ImGui::SameLine();
+                ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - sliderW, startY));
+            }
             int kfSec = static_cast<int>(config.video.keyframeIntervalSec);
             if (fluentSliderInt("##kf_sec", &kfSec, 0, 30, "%d s", sliderW)) {
                 config.video.keyframeIntervalSec = static_cast<uint32_t>(kfSec);
@@ -2658,6 +2883,9 @@ void UiManager::renderVideoSettingsCards(AppConfig& config, bool compact, bool& 
     // Card 2: GPU Post-Processing, Upscaling & Aspect Ratio
     beginCard("##card_gpu_uw", handheldMode_ ? "GPU Upscaling & Display" : "GPU Upscaling, Display & 21:9 Ultrawide");
     {
+        const float cardW = ImGui::GetContentRegionAvail().x;
+        const bool stackSliders = compact || (cardW < 560.0f);
+
         ImGui::PushFont(fontSmall_);
         ImGui::TextColored(kColTextMuted, "Post-Process Upscaler");
         ImGui::PopFont();
@@ -2665,7 +2893,9 @@ void UiManager::renderVideoSettingsCards(AppConfig& config, bool compact, bool& 
         const char* upItems[] = { "Bilinear", "Lanczos3", "FidelityFX CAS", "RTX VSR" };
         const int upCount = 4;
 #else
-        const char* upItems[] = { "Bilinear", "Lanczos3", "FidelityFX CAS" };
+        const char* upItemsWide[] = { "Bilinear", "Lanczos3", "FidelityFX CAS" };
+        const char* upItemsNarrow[] = { "Bilinear", "Lanczos3", "CAS" };
+        const char** upItems = stackSliders ? upItemsNarrow : upItemsWide;
         const int upCount = 3;
 #endif
         int upIdx = std::clamp(static_cast<int>(config.video.upscaler), 0, upCount - 1);
@@ -2677,13 +2907,13 @@ void UiManager::renderVideoSettingsCards(AppConfig& config, bool compact, bool& 
             changed = true;
         }
 
-        const float sliderW = compact ? ImGui::GetContentRegionAvail().x : std::min(340.0f * uiScale_, ImGui::GetContentRegionAvail().x * 0.55f);
+        const float sliderW = stackSliders ? ImGui::GetContentRegionAvail().x : std::min(340.0f * uiScale_, ImGui::GetContentRegionAvail().x * 0.55f);
         if (config.video.upscaler == UpscalerMode::FidelityFXCAS || !compact) {
             const float startY = ImGui::GetCursorPosY();
             ImGui::PushFont(fontSemibold_);
             ImGui::TextUnformatted("CAS Sharpness");
             ImGui::PopFont();
-            if (!compact) {
+            if (!stackSliders) {
                 ImGui::SameLine();
                 ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - sliderW, startY));
             }
@@ -2703,7 +2933,7 @@ void UiManager::renderVideoSettingsCards(AppConfig& config, bool compact, bool& 
             ImGui::PushFont(fontSemibold_);
             ImGui::TextUnformatted("RTX VSR Quality Level");
             ImGui::PopFont();
-            if (!compact) {
+            if (!stackSliders) {
                 ImGui::SameLine();
                 ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - sliderW, startY));
             }
@@ -2721,7 +2951,7 @@ void UiManager::renderVideoSettingsCards(AppConfig& config, bool compact, bool& 
             ImGui::PushID("cinema_grade_presets");
             const float gap = 6.0f * uiScale_;
             const float btnW = (ImGui::GetContentRegionAvail().x - gap * 2.0f) / 3.0f;
-            const float btnH = compact ? 30.0f * uiScale_ : 28.0f;
+            const float btnH = compact ? 30.0f * uiScale_ : 32.0f;
             if (fluentSecondaryButton("Neutral", ImVec2(btnW, btnH))) {
                 config.video.vibrance = 0.0f;
                 config.video.contrastBoost = 0.0f;
@@ -2729,14 +2959,14 @@ void UiManager::renderVideoSettingsCards(AppConfig& config, bool compact, bool& 
                 changed = true;
             }
             ImGui::SameLine(0.0f, gap);
-            if (fluentSecondaryButton("VR LCD Punch", ImVec2(btnW, btnH))) {
+            if (fluentSecondaryButton(stackSliders ? "OLED Punch" : "VR LCD Punch", ImVec2(btnW, btnH))) {
                 config.video.vibrance = 0.14f;
                 config.video.contrastBoost = 0.08f;
                 config.video.theaterAmbientGlow = true;
                 changed = true;
             }
             ImGui::SameLine(0.0f, gap);
-            if (fluentSecondaryButton("Vivid Cinema", ImVec2(btnW, btnH))) {
+            if (fluentSecondaryButton(stackSliders ? "Vivid" : "Vivid Cinema", ImVec2(btnW, btnH))) {
                 config.video.vibrance = 0.28f;
                 config.video.contrastBoost = 0.14f;
                 config.video.theaterAmbientGlow = true;
@@ -2750,7 +2980,7 @@ void UiManager::renderVideoSettingsCards(AppConfig& config, bool compact, bool& 
             ImGui::PushFont(fontSemibold_);
             ImGui::TextUnformatted("Color Vibrance");
             ImGui::PopFont();
-            if (!compact) {
+            if (!stackSliders) {
                 ImGui::SameLine();
                 ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - sliderW, startY));
             }
@@ -2763,7 +2993,7 @@ void UiManager::renderVideoSettingsCards(AppConfig& config, bool compact, bool& 
             ImGui::PushFont(fontSemibold_);
             ImGui::TextUnformatted("Contrast / Black Punch");
             ImGui::PopFont();
-            if (!compact) {
+            if (!stackSliders) {
                 ImGui::SameLine();
                 ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - sliderW, startY));
             }
@@ -2777,9 +3007,9 @@ void UiManager::renderVideoSettingsCards(AppConfig& config, bool compact, bool& 
 
         drawHairlineDivider();
         ImGui::PushFont(fontSmall_);
-        ImGui::TextColored(kColTextMuted, handheldMode_ ? "Aspect Ratio Mode (SteamOS / VR Theater)" : "Aspect Ratio Mode (3440x1440 Ultrawide)");
+        ImGui::TextColored(kColTextMuted, handheldMode_ ? "Aspect Ratio Mode (Handheld / Mobile / VR)" : "Aspect Ratio Mode (3440x1440 Ultrawide)");
         ImGui::PopFont();
-        const char* aspectItems[] = { "16:9 Fit", "Stretch", handheldMode_ ? "16:10 Fill" : "21:9 Crop", "Custom" };
+        const char* aspectItems[] = { "16:9 Fit", "Stretch", handheldMode_ ? "Fill" : "21:9 Crop", "Custom" };
         int aspectIdx = static_cast<int>(config.video.aspectMode);
         if (fluentSegmentedControl("##aspect_seg", &aspectIdx, aspectItems, 4, 0.0f, segH, false)) {
             config.video.aspectMode = static_cast<AspectRatioMode>(aspectIdx);
@@ -2791,7 +3021,7 @@ void UiManager::renderVideoSettingsCards(AppConfig& config, bool compact, bool& 
             ImGui::PushFont(fontSemibold_);
             ImGui::TextUnformatted("Custom Zoom Factor");
             ImGui::PopFont();
-            if (!compact) {
+            if (!stackSliders) {
                 ImGui::SameLine();
                 ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - sliderW, startY));
             }
@@ -2842,7 +3072,7 @@ void UiManager::renderAudioSettingsCards(AppConfig& config, bool compact, bool& 
         ImGui::SetCursorPosY(std::max(groupEndY, startY + (compact ? 30.0f : 44.0f * uiScale_)));
     };
 
-    const float sliderW = compact ? ImGui::GetContentRegionAvail().x : std::min(320.0f, ImGui::GetContentRegionAvail().x * 0.55f);
+    const bool stackSliders = compact || (ImGui::GetContentRegionAvail().x < 560.0f);
 
     // Card 1: Playback
     ImGui::PushStyleColor(ImGuiCol_ChildBg, kColCard);
@@ -2850,9 +3080,12 @@ void UiManager::renderAudioSettingsCards(AppConfig& config, bool compact, bool& 
     ImGui::BeginChild("##card_audio_play", ImVec2(0.0f, 0.0f),
                       ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding);
     {
+        const float sliderW = stackSliders ? ImGui::GetContentRegionAvail().x : std::min(320.0f, ImGui::GetContentRegionAvail().x * 0.55f);
         ImGui::PushFont(fontSemibold_);
 #ifdef _WIN32
         ImGui::TextColored(kColEmeraldHi, "WASAPI Playback");
+#elif defined(__ANDROID__)
+        ImGui::TextColored(kColEmeraldHi, "AAudio / Opus Playback");
 #elif defined(__APPLE__)
         ImGui::TextColored(kColEmeraldHi, "CoreAudio / SDL2 Playback");
 #else
@@ -2863,6 +3096,8 @@ void UiManager::renderAudioSettingsCards(AppConfig& config, bool compact, bool& 
 
 #ifdef _WIN32
         toggleRow("##aud_en", "Audio Playback Enabled", "48 kHz stereo Opus decoding via low-latency WASAPI.", &config.audio.enabled);
+#elif defined(__ANDROID__)
+        toggleRow("##aud_en", "Audio Playback Enabled", "48 kHz stereo Opus decoding via low-latency AAudio.", &config.audio.enabled);
 #else
         toggleRow("##aud_en", "Audio Playback Enabled", "48 kHz stereo Opus decoding via low-latency PipeWire / SDL2.", &config.audio.enabled);
 #endif
@@ -2872,7 +3107,7 @@ void UiManager::renderAudioSettingsCards(AppConfig& config, bool compact, bool& 
         ImGui::PushFont(fontSemibold_);
         ImGui::TextUnformatted("Master Volume");
         ImGui::PopFont();
-        if (!compact) {
+        if (!stackSliders) {
             ImGui::SameLine();
             ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - sliderW, startY));
         }
@@ -2900,6 +3135,7 @@ void UiManager::renderAudioSettingsCards(AppConfig& config, bool compact, bool& 
     ImGui::BeginChild("##card_audio_mic", ImVec2(0.0f, 0.0f),
                       ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding);
     {
+        const float sliderW = stackSliders ? ImGui::GetContentRegionAvail().x : std::min(320.0f, ImGui::GetContentRegionAvail().x * 0.55f);
         ImGui::PushFont(fontSemibold_);
         ImGui::TextColored(kColEmeraldHi, "Voice Chat Microphone");
         ImGui::PopFont();
@@ -2914,7 +3150,7 @@ void UiManager::renderAudioSettingsCards(AppConfig& config, bool compact, bool& 
             ImGui::PushFont(fontSemibold_);
             ImGui::TextUnformatted("Microphone Gain");
             ImGui::PopFont();
-            if (!compact) {
+            if (!stackSliders) {
                 ImGui::SameLine();
                 ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - sliderW, startY));
             }
@@ -2954,14 +3190,15 @@ void UiManager::renderInputSettingsCards(AppConfig& config, bool compact, bool& 
         ImGui::SetCursorPosY(std::max(groupEndY, startY + (compact ? 30.0f : 44.0f * uiScale_)));
     };
 
-    const float sliderW = compact ? ImGui::GetContentRegionAvail().x : std::min(300.0f, ImGui::GetContentRegionAvail().x * 0.52f);
+    const bool stackSliders = compact || (ImGui::GetContentRegionAvail().x < 560.0f);
 
     auto sliderRow = [&](const char* id, const char* title, float* val, float mn, float mx, const char* fmt) {
+        const float sliderW = stackSliders ? ImGui::GetContentRegionAvail().x : std::min(300.0f, ImGui::GetContentRegionAvail().x * 0.52f);
         const float startY = ImGui::GetCursorPosY();
         ImGui::PushFont(fontSemibold_);
         ImGui::TextUnformatted(title);
         ImGui::PopFont();
-        if (!compact) {
+        if (!stackSliders) {
             ImGui::SameLine();
             ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - sliderW, startY));
         }
@@ -3045,14 +3282,18 @@ void UiManager::renderUpdateBanner(UiViewState& viewState, const UiCallbacks& ca
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.06f, 0.16f, 0.12f, 1.0f));
     ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.133f, 0.820f, 0.392f, 0.45f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16.0f, 12.0f));
-    ImGui::BeginChild("##UpdateBanner", ImVec2(0.0f, isBusy ? 68.0f : 56.0f),
-                      ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
+    ImGui::BeginChild("##UpdateBanner", ImVec2(0.0f, 0.0f),
+                      ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding);
     {
         const float winW = ImGui::GetWindowWidth();
+        const float availW = ImGui::GetContentRegionAvail().x;
+        const bool narrowBanner = (winW < 620.0f);
         ImGui::PushFont(fontSemibold_);
         if (st.phase == UpdatePhase::Available) {
             ImGui::TextColored(kColEmeraldHi, "Update Available (%s)", st.available.shortCommit.c_str());
-            ImGui::SameLine(0.0f, 10.0f);
+            if (!narrowBanner) {
+                ImGui::SameLine(0.0f, 10.0f);
+            }
             ImGui::PushFont(fontSmall_);
             ImGui::TextColored(kColTextMuted, "New build pushed to GitHub.");
             ImGui::PopFont();
@@ -3067,7 +3308,7 @@ void UiManager::renderUpdateBanner(UiViewState& viewState, const UiCallbacks& ca
             const float frac = (st.totalBytes > 0)
                                    ? std::clamp(static_cast<float>(st.downloadedBytes) / static_cast<float>(st.totalBytes), 0.0f, 1.0f)
                                    : 0.0f;
-            const float barW = std::max(120.0f, winW - 150.0f);
+            const float barW = narrowBanner ? availW : std::max(120.0f, winW - 150.0f);
             ImDrawList* dl = ImGui::GetWindowDrawList();
             const ImVec2 p = ImGui::GetCursorScreenPos();
             const float barH = 8.0f;
@@ -3083,22 +3324,41 @@ void UiManager::renderUpdateBanner(UiViewState& viewState, const UiCallbacks& ca
             ImGui::Dummy(ImVec2(barW, barH));
 
             if (st.phase == UpdatePhase::Downloading) {
-                ImGui::SameLine(winW - 114.0f);
-                ImGui::SetCursorPosY(16.0f);
-                if (fluentSecondaryButton("Cancel", ImVec2(96.0f, 32.0f), true)) {
+                if (!narrowBanner) {
+                    ImGui::SameLine(winW - 114.0f);
+                    ImGui::SetCursorPosY(16.0f);
+                } else {
+                    ImGui::Dummy(ImVec2(0.0f, 6.0f));
+                }
+                if (fluentSecondaryButton("Cancel", ImVec2(narrowBanner ? -1.0f : 96.0f, 32.0f), true)) {
                     if (callbacks.onCancelUpdate) callbacks.onCancelUpdate();
                 }
             }
         } else {
-            ImGui::SameLine(winW - 266.0f);
-            ImGui::SetCursorPosY(11.0f);
-            if (fluentPrimaryButton(st.phase == UpdatePhase::ReadyToRestart ? "Restart Now" : "Update & Restart",
-                                    ImVec2(158.0f, 32.0f), false)) {
-                if (callbacks.onInstallUpdate) callbacks.onInstallUpdate();
-            }
-            ImGui::SameLine(0.0f, 8.0f);
-            if (fluentSecondaryButton("Later", ImVec2(82.0f, 32.0f), false)) {
-                viewState.updateStatus.dismissed = true;
+            if (narrowBanner) {
+                ImGui::Dummy(ImVec2(0.0f, 6.0f));
+                const float gap = 8.0f;
+                const float laterW = 86.0f;
+                const float updW = std::max(120.0f, availW - laterW - gap);
+                if (fluentPrimaryButton(st.phase == UpdatePhase::ReadyToRestart ? "Restart Now" : "Update & Restart",
+                                        ImVec2(updW, 34.0f), false)) {
+                    if (callbacks.onInstallUpdate) callbacks.onInstallUpdate();
+                }
+                ImGui::SameLine(0.0f, gap);
+                if (fluentSecondaryButton("Later", ImVec2(laterW, 34.0f), false)) {
+                    viewState.updateStatus.dismissed = true;
+                }
+            } else {
+                ImGui::SameLine(winW - 266.0f);
+                ImGui::SetCursorPosY(11.0f);
+                if (fluentPrimaryButton(st.phase == UpdatePhase::ReadyToRestart ? "Restart Now" : "Update & Restart",
+                                        ImVec2(158.0f, 32.0f), false)) {
+                    if (callbacks.onInstallUpdate) callbacks.onInstallUpdate();
+                }
+                ImGui::SameLine(0.0f, 8.0f);
+                if (fluentSecondaryButton("Later", ImVec2(82.0f, 32.0f), false)) {
+                    viewState.updateStatus.dismissed = true;
+                }
             }
         }
     }
@@ -3134,14 +3394,15 @@ void UiManager::renderCaptureAppSettingsCards(AppConfig& config, UiViewState& vi
         ImGui::SetCursorPosY(std::max(groupEndY, startY + (compact ? 30.0f : 44.0f * uiScale_)));
     };
 
-    const float sliderW = std::min(320.0f, ImGui::GetContentRegionAvail().x * 0.55f);
+    const bool stackSliders = compact || (ImGui::GetContentRegionAvail().x < 560.0f);
 
     // Card 1: Hardware Clip Recording & Screenshots
     ImGui::PushStyleColor(ImGuiCol_ChildBg, kColCard);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20.0f, 16.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(stackSliders ? 14.0f : 20.0f, 16.0f));
     ImGui::BeginChild("##card_cap", ImVec2(0.0f, 0.0f),
                       ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding);
     {
+        const float sliderW = stackSliders ? ImGui::GetContentRegionAvail().x : std::min(320.0f, ImGui::GetContentRegionAvail().x * 0.55f);
         ImGui::PushFont(fontSemibold_);
         ImGui::TextColored(kColEmeraldHi, "Screenshots (F12) & Clip Recording (F10)");
         ImGui::PopFont();
@@ -3151,8 +3412,10 @@ void UiManager::renderCaptureAppSettingsCards(AppConfig& config, UiViewState& vi
         ImGui::PushFont(fontSemibold_);
         ImGui::TextUnformatted("Recording Bitrate");
         ImGui::PopFont();
-        ImGui::SameLine();
-        ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - sliderW, startY));
+        if (!stackSliders) {
+            ImGui::SameLine();
+            ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - sliderW, startY));
+        }
         int recMbps = static_cast<int>(config.capture.recordBitrateMbps);
         if (fluentSliderInt("##rec_br", &recMbps, 5, 60, "%d Mbps", sliderW)) {
             config.capture.recordBitrateMbps = static_cast<uint32_t>(recMbps);
@@ -3163,7 +3426,7 @@ void UiManager::renderCaptureAppSettingsCards(AppConfig& config, UiViewState& vi
         toggleRow("##rec_aud", "Record Audio in MP4 Clips", "Mux AAC stereo stream audio into hardware-encoded MP4 clips.", &config.capture.recordAudio);
         drawHairlineDivider();
 
-        if (fluentSecondaryButton("Open Captures Folder", ImVec2(190.0f, 36.0f))) {
+        if (fluentSecondaryButton("Open Captures Folder", ImVec2(stackSliders ? -1.0f : 190.0f, 36.0f))) {
             const std::string dir = config.capture.outputDir.empty()
                                         ? ConfigManager::getDefaultCaptureDir()
                                         : config.capture.outputDir;
@@ -3179,7 +3442,7 @@ void UiManager::renderCaptureAppSettingsCards(AppConfig& config, UiViewState& vi
 
     // Card 2: Application Behavior & Hotkey Reference
     ImGui::PushStyleColor(ImGuiCol_ChildBg, kColCard);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20.0f, 16.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(stackSliders ? 14.0f : 20.0f, 16.0f));
     ImGui::BeginChild("##card_app", ImVec2(0.0f, 0.0f),
                       ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding);
     {
@@ -3198,7 +3461,7 @@ void UiManager::renderCaptureAppSettingsCards(AppConfig& config, UiViewState& vi
         ImGui::PushFont(fontSmall_);
         ImGui::PushTextWrapPos(0.0f);
         ImGui::TextColored(kColTextMuted, "Controller Menus: L1/R1 Main Tabs · L2/R2 Sub-Tabs · D-Pad </> Sliders · X Auto-Tune · Y Refresh · R-Stick Scroll");
-        ImGui::TextColored(kColTextMuted, "Steam Deck In-Stream Chords: View+Menu Overlay · View+LB Guide · View+RB Perf HUD · View+Y Capture");
+        ImGui::TextColored(kColTextMuted, "Gamepad In-Stream Chords: View+Menu Overlay · View+LB Guide · View+RB Perf HUD · View+Y Capture");
         ImGui::TextColored(kColTextMuted, "Keyboard: F8 Overlay · F9 HUD · F10 Record · F11 Fullscreen · F12 Capture · Home Guide · F6 End");
         ImGui::PopTextWrapPos();
         ImGui::PopFont();
@@ -3210,7 +3473,7 @@ void UiManager::renderCaptureAppSettingsCards(AppConfig& config, UiViewState& vi
 
     // Card 3: Automatic GitHub Updates
     ImGui::PushStyleColor(ImGuiCol_ChildBg, kColCard);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20.0f, 16.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(stackSliders ? 14.0f : 20.0f, 16.0f));
     ImGui::BeginChild("##card_updates", ImVec2(0.0f, 0.0f),
                       ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding);
     {
@@ -3218,7 +3481,9 @@ void UiManager::renderCaptureAppSettingsCards(AppConfig& config, UiViewState& vi
         ImGui::TextColored(kColEmeraldHi, "Automatic Updates (GitHub)");
         ImGui::PopFont();
 
-        ImGui::SameLine(0.0f, 12.0f);
+        if (!stackSliders) {
+            ImGui::SameLine(0.0f, 12.0f);
+        }
         char verPill[64]{};
         std::snprintf(verPill, sizeof(verPill), "v%s · %s",
                       AutoUpdater::currentVersion().c_str(), AutoUpdater::currentCommit().c_str());
@@ -3242,21 +3507,30 @@ void UiManager::renderCaptureAppSettingsCards(AppConfig& config, UiViewState& vi
                              st.phase == UpdatePhase::Verifying ||
                              st.phase == UpdatePhase::Applying);
 
-        if (fluentSecondaryButton(isBusy ? "Checking..." : "Check for Updates", ImVec2(172.0f, 34.0f))) {
+        if (fluentSecondaryButton(isBusy ? "Checking..." : "Check for Updates", ImVec2(stackSliders ? -1.0f : 172.0f, 36.0f))) {
             if (!isBusy && callbacks.onCheckUpdates) {
                 callbacks.onCheckUpdates();
             }
         }
         if (st.phase == UpdatePhase::Available || st.phase == UpdatePhase::ReadyToRestart) {
-            ImGui::SameLine(0.0f, 10.0f);
-            if (fluentPrimaryButton("Update & Restart", ImVec2(164.0f, 34.0f), false)) {
+            if (!stackSliders) {
+                ImGui::SameLine(0.0f, 10.0f);
+            } else {
+                ImGui::Dummy(ImVec2(0.0f, 6.0f));
+            }
+            if (fluentPrimaryButton("Update & Restart", ImVec2(stackSliders ? -1.0f : 164.0f, 36.0f), false)) {
                 if (callbacks.onInstallUpdate) callbacks.onInstallUpdate();
             }
         }
 
-        ImGui::SameLine(0.0f, 12.0f);
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 7.0f);
+        if (!stackSliders) {
+            ImGui::SameLine(0.0f, 12.0f);
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 7.0f);
+        } else {
+            ImGui::Dummy(ImVec2(0.0f, 4.0f));
+        }
         ImGui::PushFont(fontSmall_);
+        ImGui::PushTextWrapPos(0.0f);
         if (st.phase == UpdatePhase::Error && !st.errorText.empty()) {
             ImGui::TextColored(kColWarn, "%s", st.errorText.c_str());
         } else if (!st.statusText.empty()) {
@@ -3264,6 +3538,7 @@ void UiManager::renderCaptureAppSettingsCards(AppConfig& config, UiViewState& vi
         } else {
             ImGui::TextColored(kColTextMuted, "Repo: %s", config.updates.repo.c_str());
         }
+        ImGui::PopTextWrapPos();
         ImGui::PopFont();
     }
     ImGui::EndChild();
@@ -3276,18 +3551,22 @@ void UiManager::renderCaptureAppSettingsCards(AppConfig& config, UiViewState& vi
 // ============================================================================
 void UiManager::renderLogsView(UiViewState& viewState, bool embedded) {
     auto drawLogBody = [&]() {
+        const float logAvailW = ImGui::GetContentRegionAvail().x;
+        const bool narrowLog = (logAvailW < 540.0f);
         const char* lvlLabels[] = { "All", "Info+", "Warn+", "Errors" };
         const float barStartY = ImGui::GetCursorPosY();
         const float segH = 34.0f * uiScale_;
-        const bool showBumpers = handheldMode_ || (viewState.connectedGamepads > 0);
+        const bool showBumpers = !narrowLog && (handheldMode_ || (viewState.connectedGamepads > 0));
         if (showBumpers) {
             ImGui::SetCursorPosY(barStartY + (segH - 26.0f * uiScale_) * 0.5f);
             drawBumperChip("L2", fontSmall_);
             ImGui::SameLine(0.0f, 6.0f);
             ImGui::SetCursorPosY(barStartY);
         }
+        const float clearW = (narrowLog ? 74.0f : 92.0f) * uiScale_;
+        const float segW = narrowLog ? std::max(180.0f, logAvailW - clearW - 8.0f) : (300.0f * uiScale_);
         ImGui::PushFont(fontSmall_);
-        fluentSegmentedControl("##log_lvl", &logFilterLevel_, lvlLabels, 4, 300.0f * uiScale_, segH, false);
+        fluentSegmentedControl("##log_lvl", &logFilterLevel_, lvlLabels, 4, segW, segH, false);
         ImGui::PopFont();
         if (showBumpers) {
             ImGui::SameLine(0.0f, 6.0f);
@@ -3295,8 +3574,11 @@ void UiManager::renderLogsView(UiViewState& viewState, bool embedded) {
             drawBumperChip("R2", fontSmall_);
         }
 
-        const float clearW = 92.0f * uiScale_;
-        ImGui::SameLine(std::max(420.0f * uiScale_, ImGui::GetWindowWidth() - clearW - ImGui::GetStyle().WindowPadding.x));
+        if (narrowLog) {
+            ImGui::SameLine(0.0f, 8.0f);
+        } else {
+            ImGui::SameLine(std::max(420.0f * uiScale_, ImGui::GetWindowWidth() - clearW - ImGui::GetStyle().WindowPadding.x));
+        }
         ImGui::SetCursorPosY(barStartY);
         if (fluentSecondaryButton("Clear", ImVec2(clearW, segH))) {
             Logger::instance().clear();
@@ -3343,12 +3625,23 @@ void UiManager::renderLogsView(UiViewState& viewState, bool embedded) {
         ImGui::TextUnformatted("Diagnostics & Logs");
         ImGui::PopFont();
         ImGui::PushFont(fontSmall_);
-        ImGui::TextColored(kColTextMuted, "Real-time WebRTC, Media Foundation NVDEC, D3D11, and WASAPI telemetry.");
+        ImGui::PushStyleColor(ImGuiCol_Text, kColTextMuted);
+#ifdef _WIN32
+        ImGui::TextWrapped("Real-time WebRTC, Media Foundation NVDEC, D3D11, and WASAPI telemetry.");
+#elif defined(__ANDROID__)
+        ImGui::TextWrapped("Real-time WebRTC, MediaCodec HW decode, OpenGL ES 3.0, and AAudio telemetry.");
+#elif defined(__APPLE__)
+        ImGui::TextWrapped("Real-time WebRTC, VideoToolbox, Metal/OpenGL, and CoreAudio telemetry.");
+#else
+        ImGui::TextWrapped("Real-time WebRTC, VA-API / V4L2 decode, OpenGL, and PipeWire telemetry.");
+#endif
+        ImGui::PopStyleColor();
         ImGui::PopFont();
         ImGui::Dummy(ImVec2(0.0f, 10.0f));
         drawLogBody();
     } else {
-        ImGui::SetNextWindowSize(ImVec2(780.0f, 340.0f), ImGuiCond_FirstUseEver);
+        const ImGuiViewport* vp = ImGui::GetMainViewport();
+        ImGui::SetNextWindowSize(ImVec2(std::min(780.0f, vp->Size.x - 24.0f), std::min(340.0f, vp->Size.y * 0.65f)), ImGuiCond_FirstUseEver);
         ImGui::SetNextWindowBgAlpha(0.95f);
         if (ImGui::Begin("XcitedStream Diagnostics", &viewState.showLogWindow)) {
             drawLogBody();
@@ -3361,7 +3654,13 @@ void UiManager::renderLogsView(UiViewState& viewState, bool embedded) {
 // In-Stream Top-Left Glass Pill Perf HUD (F9) with Live Sparkline
 // ============================================================================
 void UiManager::renderPerfHud(const AppConfig& /*config*/, const UiViewState& viewState) {
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    const bool narrowHud = (vp->Size.x < 620.0f);
+#ifdef __ANDROID__
+    ImGui::SetNextWindowPos(ImVec2(14.0f, 34.0f), ImGuiCond_Always);
+#else
     ImGui::SetNextWindowPos(ImVec2(16.0f, 16.0f), ImGuiCond_Always);
+#endif
     ImGui::SetNextWindowBgAlpha(0.80f);
 
     constexpr ImGuiWindowFlags kHudFlags =
@@ -3375,7 +3674,7 @@ void UiManager::renderPerfHud(const AppConfig& /*config*/, const UiViewState& vi
     ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.047f, 0.063f, 0.082f, 1.0f));
     ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 1.0f, 1.0f, 0.14f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 12.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 10.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(narrowHud ? 10.0f : 14.0f, 8.0f));
 
     if (ImGui::Begin("##PerfHud", nullptr, kHudFlags)) {
         const auto& s = viewState.stats;
@@ -3383,16 +3682,18 @@ void UiManager::renderPerfHud(const AppConfig& /*config*/, const UiViewState& vi
         // Top Row: FPS + Res + Bitrate + Hardware Pills + Live Sparkline
         ImGui::PushFont(fontMono_);
         ImGui::TextColored(kColEmeraldHi, "%.1f FPS", s.fps);
-        ImGui::SameLine(0.0f, 10.0f);
+        ImGui::SameLine(0.0f, narrowHud ? 8.0f : 10.0f);
         ImGui::TextColored(kColTextPrimary, "%ux%u", s.videoWidth, s.videoHeight);
-        ImGui::SameLine(0.0f, 10.0f);
+        ImGui::SameLine(0.0f, narrowHud ? 8.0f : 10.0f);
         ImGui::TextColored(kColInfo, "%.1f Mbps", s.bitrateMbps);
         ImGui::PopFont();
 
         ImGui::PushFont(fontSmall_);
-        ImGui::SameLine(0.0f, 10.0f);
+        ImGui::SameLine(0.0f, narrowHud ? 6.0f : 10.0f);
 #ifdef _WIN32
         const char* defaultHwLabel = s.hardwareDecodeActive ? "NVDEC" : "SW";
+#elif defined(__ANDROID__)
+        const char* defaultHwLabel = s.hardwareDecodeActive ? "MEDIACODEC" : "SW";
 #elif defined(__APPLE__)
         const char* defaultHwLabel = s.hardwareDecodeActive ? "VTB" : "SW";
 #elif defined(__aarch64__) || defined(__arm64__)
@@ -3405,7 +3706,7 @@ void UiManager::renderPerfHud(const AppConfig& /*config*/, const UiViewState& vi
                       s.hardwareDecodeActive ? ImVec4(0.086f, 0.639f, 0.290f, 0.25f) : ImVec4(0.60f, 0.36f, 0.08f, 0.35f),
                       s.hardwareDecodeActive ? kColEmeraldHi : kColWarn);
 
-        if (s.tearingEnabled) {
+        if (s.tearingEnabled && !narrowHud) {
             ImGui::SameLine(0.0f, 5.0f);
             drawPillBadge("VRR", ImVec4(0.22f, 0.74f, 0.97f, 0.18f), kColInfo);
         }
@@ -3413,7 +3714,7 @@ void UiManager::renderPerfHud(const AppConfig& /*config*/, const UiViewState& vi
             ImGui::SameLine(0.0f, 5.0f);
             drawPillBadge("RTX VSR", ImVec4(0.086f, 0.639f, 0.290f, 0.28f), kColEmeraldHi);
         }
-        if (s.nacksSent > 0) {
+        if (s.nacksSent > 0 && !narrowHud) {
             ImGui::SameLine(0.0f, 5.0f);
             char nackLabel[32];
             std::snprintf(nackLabel, sizeof(nackLabel), "NACK %llu/%llu",
@@ -3428,9 +3729,9 @@ void UiManager::renderPerfHud(const AppConfig& /*config*/, const UiViewState& vi
             drawPillBadge(recLabel, ImVec4(0.86f, 0.20f, 0.20f, 0.85f), kColTextPrimary);
         }
 
-        // Live 60-sample mini bitrate/stability sparkline on the right
-        ImGui::SameLine(0.0f, 12.0f);
-        {
+        // Live 60-sample mini bitrate/stability sparkline on the right (skip on narrow portrait cover screen)
+        if (!narrowHud) {
+            ImGui::SameLine(0.0f, 12.0f);
             const float spW = 74.0f;
             const float spH = 20.0f;
             const ImVec2 p0 = ImGui::GetCursorScreenPos();
@@ -3464,11 +3765,17 @@ void UiManager::renderPerfHud(const AppConfig& /*config*/, const UiViewState& vi
 
         // Bottom Telemetry Row
         ImGui::PushFont(fontMono_);
-        ImGui::TextColored(kColTextMuted,
-                           handheldMode_
-                               ? "DEC %.2fms  ·  REN %.2fms  ·  RTT %.1fms  ·  JIT %.1fms  ·  LOSS %.2f%%   [View+Menu Overlay]"
-                               : "DEC %.2fms  ·  REN %.2fms  ·  RTT %.1fms  ·  JIT %.1fms  ·  LOSS %.2f%%   [F8 Menu]",
-                           s.decodeTimeMs, s.renderTimeMs, s.rttMs, s.jitterMs, s.packetLossPct);
+        if (narrowHud) {
+            ImGui::TextColored(kColTextMuted,
+                               "DEC %.1fms · RTT %.0fms · JIT %.1fms · LOSS %.1f%%",
+                               s.decodeTimeMs, s.rttMs, s.jitterMs, s.packetLossPct);
+        } else {
+            ImGui::TextColored(kColTextMuted,
+                               handheldMode_
+                                   ? "DEC %.2fms  ·  REN %.2fms  ·  RTT %.1fms  ·  JIT %.1fms  ·  LOSS %.2f%%   [View+Menu Overlay]"
+                                   : "DEC %.2fms  ·  REN %.2fms  ·  RTT %.1fms  ·  JIT %.1fms  ·  LOSS %.2f%%   [F8 Menu]",
+                               s.decodeTimeMs, s.renderTimeMs, s.rttMs, s.jitterMs, s.packetLossPct);
+        }
         ImGui::PopFont();
     }
     ImGui::End();
@@ -3507,9 +3814,10 @@ void UiManager::renderInStreamDrawer(AppConfig& config, UiViewState& viewState, 
     bgDl->AddRectFilled(vp->Pos, ImVec2(vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y),
                         ImGui::GetColorU32(ImVec4(0.015f, 0.024f, 0.035f, 0.44f * drawerAnim_)));
 
-    const float drawerW = useHandheldDrawer
-                              ? std::clamp(vp->Size.x * 0.46f, 520.0f, 760.0f)
-                              : std::clamp(vp->Size.x * 0.32f, 390.0f, 450.0f);
+    const float desiredDrawerW = useHandheldDrawer
+                                     ? std::clamp(vp->Size.x * 0.48f, 440.0f, 700.0f)
+                                     : std::clamp(vp->Size.x * 0.32f, 390.0f, 450.0f);
+    const float drawerW = std::min(vp->Size.x * 0.94f, desiredDrawerW);
     const float slideOffset = (1.0f - drawerAnim_) * (drawerW + 24.0f);
 
     ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + vp->Size.x - drawerW + slideOffset, vp->Pos.y), ImGuiCond_Always);
@@ -3534,47 +3842,60 @@ void UiManager::renderInStreamDrawer(AppConfig& config, UiViewState& viewState, 
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, drawerAnim_);
 
     if (ImGui::Begin("##InStreamDrawer", nullptr, kDrawerFlags)) {
+#ifdef __ANDROID__
+        ImGui::Dummy(ImVec2(0.0f, 20.0f));
+#endif
+        const float headerY = ImGui::GetCursorPosY();
         // Branded Header
         if (void* texId = logoImGuiTextureId()) {
             ImGui::Image(reinterpret_cast<ImTextureID>(texId), ImVec2(26.0f * uiScale_, 26.0f * uiScale_));
             ImGui::SameLine(0.0f, 10.0f);
         }
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 2.0f);
+        ImGui::SetCursorPosY(headerY + 2.0f);
         ImGui::PushFont(fontHeading_);
         ImGui::TextUnformatted("Stream Controls");
         ImGui::PopFont();
 
-        const float closeW = 116.0f * uiScale_;
+        const float closeW = 110.0f * uiScale_;
         ImGui::SameLine(ImGui::GetWindowWidth() - closeW - 18.0f * uiScale_);
-        ImGui::SetCursorPosY(12.0f * uiScale_);
+        ImGui::SetCursorPosY(headerY - 2.0f);
         if (fluentSecondaryButton(useHandheldDrawer ? "Resume (B)" : "Close F8", ImVec2(closeW, 36.0f * uiScale_))) {
             viewState.showInStreamDrawer = false;
         }
 
         drawHairlineDivider();
 
+#ifdef __ANDROID__
+        const bool showDrawerBumpers = (viewState.connectedGamepads > 0) && (drawerW >= 400.0f);
+#else
         const bool showDrawerBumpers = useHandheldDrawer || (viewState.connectedGamepads > 0);
+#endif
         const float drawerFooterH = showDrawerBumpers ? (42.0f * uiScale_) : 0.0f;
 
         if (useHandheldDrawer) {
-            // Steam Deck Quick Access 4-Tab Layout: [L1] Quick | Video | Audio | Input [R1]
+            // Quick Access 4-Tab Layout: Quick | Video | Audio | Input
             const char* handheldTabs[] = { "Quick", "Video", "Audio", "Input" };
             const float tabH = 40.0f * uiScale_;
             const float availW = ImGui::GetContentRegionAvail().x;
-            const float segW = std::max(240.0f, availW - 108.0f * uiScale_);
+            const bool showTabBumpers = (availW >= 420.0f);
+            const float segW = showTabBumpers ? std::max(220.0f, availW - 108.0f * uiScale_) : availW;
             const float startY = ImGui::GetCursorPosY();
-            ImGui::SetCursorPosY(startY + (tabH - 28.0f * uiScale_) * 0.5f);
-            drawBumperChip("L1", fontSmall_);
-            ImGui::SameLine(0.0f, 6.0f);
-            ImGui::SetCursorPosY(startY);
+            if (showTabBumpers) {
+                ImGui::SetCursorPosY(startY + (tabH - 28.0f * uiScale_) * 0.5f);
+                drawBumperChip("L1", fontSmall_);
+                ImGui::SameLine(0.0f, 6.0f);
+                ImGui::SetCursorPosY(startY);
+            }
             ImGui::PushFont(fontSemibold_);
             if (fluentSegmentedControl("##drawer_tabs_hh", &activeDrawerTab_, handheldTabs, 4, segW, tabH, true)) {
                 focusDrawerNextFrame_ = true;
             }
             ImGui::PopFont();
-            ImGui::SameLine(0.0f, 6.0f);
-            ImGui::SetCursorPosY(startY + (tabH - 28.0f * uiScale_) * 0.5f);
-            drawBumperChip("R1", fontSmall_);
+            if (showTabBumpers) {
+                ImGui::SameLine(0.0f, 6.0f);
+                ImGui::SetCursorPosY(startY + (tabH - 28.0f * uiScale_) * 0.5f);
+                drawBumperChip("R1", fontSmall_);
+            }
             ImGui::SetCursorPosY(startY + tabH + 10.0f);
 
             bool changed = false;
@@ -3646,7 +3967,9 @@ void UiManager::renderInStreamDrawer(AppConfig& config, UiViewState& viewState, 
                         ImGui::PopFont();
                         ImGui::SameLine(0.0f, 10.0f);
                         ImGui::PushFont(fontSmall_);
-#ifdef __APPLE__
+#ifdef __ANDROID__
+                        const char* defaultDrawerHwBadge = s.hardwareDecodeActive ? "MediaCodec HW" : "SW Decode";
+#elif defined(__APPLE__)
                         const char* defaultDrawerHwBadge = s.hardwareDecodeActive ? "VideoToolbox HW" : "SW Decode";
 #elif defined(__aarch64__) || defined(__arm64__)
                         const char* defaultDrawerHwBadge = s.hardwareDecodeActive ? "IRIS V4L2 HW" : "SW Decode";
@@ -3860,7 +4183,9 @@ void UiManager::renderToast(UiViewState& viewState) {
     bool dismiss = false;
     if (ImGui::Begin("##ToastPill", nullptr, kToastFlags)) {
         ImGui::PushFont(fontSemibold_);
+        ImGui::PushTextWrapPos(std::max(200.0f, vp->Size.x - 84.0f));
         ImGui::TextColored(kColEmeraldHi, "%s", viewState.toastMessage.c_str());
+        ImGui::PopTextWrapPos();
         ImGui::PopFont();
 
         ImGui::SameLine(0.0f, 14.0f);

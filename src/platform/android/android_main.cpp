@@ -744,6 +744,7 @@ struct AndroidAppContext {
             renderer.renderFrame(
                 config.video,
                 [this]() {
+                    ui.setAndroidViewport(renderer.backbufferWidth(), renderer.backbufferHeight(), 0.0f);
                     ui.render(config, viewState, callbacks);
                 },
                 viewState.stats);

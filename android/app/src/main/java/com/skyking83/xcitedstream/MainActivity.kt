@@ -59,6 +59,9 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, InputManager.I
         surfaceView.holder.addCallback(this)
         surfaceView.isFocusable = true
         surfaceView.isFocusableInTouchMode = true
+        surfaceView.setOnTouchListener { _, event ->
+            handleSurfaceTouch(event)
+        }
         setContentView(surfaceView)
 
         inputManager = getSystemService(Context.INPUT_SERVICE) as? InputManager
@@ -139,7 +142,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, InputManager.I
         bridge.nativeOnSurfaceDestroyed()
     }
 
-    override fun onTouchEvent(event: MotionEvent): Boolean {
+    private fun handleSurfaceTouch(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
                 bridge.nativeOnTouch(event.x, event.y, true)
@@ -150,6 +153,11 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, InputManager.I
                 return true
             }
         }
+        return false
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (handleSurfaceTouch(event)) return true
         return super.onTouchEvent(event)
     }
 

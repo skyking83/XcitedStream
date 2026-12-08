@@ -180,7 +180,8 @@ private:
 #ifdef __ANDROID__
     uint32_t androidViewportW_ = 1280;
     uint32_t androidViewportH_ = 720;
-    float androidDensity_ = 2.5f;
+    float androidDensity_ = 2.625f;
+    float androidLogicalScale_ = 2.25f;
 #endif
 };
 
