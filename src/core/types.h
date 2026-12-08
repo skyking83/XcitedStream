@@ -128,6 +128,7 @@ struct AppConfig {
     bool startFullscreen = false;
     bool minimizeToTray = true;
     bool showPerfHud = true;
+    float uiScaleMultiplier = 1.0f;   // Optional user UI zoom multiplier (0.70..1.40, used on Android/mobile)
 
     VideoSettings video;
     AudioSettings audio;

@@ -226,6 +226,7 @@ AppConfig ConfigManager::load(const std::string& path) {
         cfg.startFullscreen = j.value("startFullscreen", cfg.startFullscreen);
         cfg.minimizeToTray = j.value("minimizeToTray", cfg.minimizeToTray);
         cfg.showPerfHud = j.value("showPerfHud", cfg.showPerfHud);
+        cfg.uiScaleMultiplier = std::clamp(j.value("uiScaleMultiplier", cfg.uiScaleMultiplier), 0.70f, 1.40f);
 
         if (j.contains("video")) {
             auto& v = j["video"];
@@ -325,6 +326,7 @@ bool ConfigManager::save(const AppConfig& cfg, const std::string& path) {
         j["startFullscreen"] = cfg.startFullscreen;
         j["minimizeToTray"] = cfg.minimizeToTray;
         j["showPerfHud"] = cfg.showPerfHud;
+        j["uiScaleMultiplier"] = cfg.uiScaleMultiplier;
 
         j["video"] = {
             {"resolution", static_cast<int>(cfg.video.resolution)},

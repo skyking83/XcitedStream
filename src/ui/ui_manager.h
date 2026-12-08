@@ -181,7 +181,8 @@ private:
     uint32_t androidViewportW_ = 1280;
     uint32_t androidViewportH_ = 720;
     float androidDensity_ = 2.625f;
-    float androidLogicalScale_ = 2.25f;
+    float androidLogicalScale_ = 2.40f;
+    float androidUserScale_ = 1.0f;
 #endif
 };
 

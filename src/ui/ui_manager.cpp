@@ -1013,15 +1013,15 @@ void UiManager::loadFonts() {
     const char* monoPath = findFirst(monoCandidates);
 
 #ifdef __ANDROID__
-    // Rasterize Roboto at 3.0x native OLED density so fonts remain razor-sharp across
-    // both phone cover screens (~3.1x) and unfolded 8" foldable displays (~3.6x).
-    const float s = 3.0f;
+    // Rasterize Roboto at 2.5x native OLED density so fonts remain razor-sharp across
+    // both phone cover screens (~2.4x) and unfolded 8" foldable displays (~2.2x-2.6x).
+    const float s = 2.5f;
     io.Fonts->TexDesiredWidth = 2048;
-    const float szBody = 17.5f;
-    const float szSmall = 15.0f;
-    const float szHeading = 22.5f;
-    const float szTitle = 27.5f;
-    const float szMono = 15.0f;
+    const float szBody = 16.5f;
+    const float szSmall = 14.0f;
+    const float szHeading = 21.5f;
+    const float szTitle = 26.5f;
+    const float szMono = 14.5f;
 #else
     const float s = std::clamp(uiScale_, 1.0f, 1.6f);
     const float szBody = 16.5f;
@@ -1197,16 +1197,16 @@ bool UiManager::handleWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 }
 #elif defined(__ANDROID__)
 namespace {
-float computeAndroidLogicalScale(uint32_t widthPx, uint32_t heightPx, float density) {
-    // Android density = dpi / 160, whereas ImGui desktop 1.0x = 96 dpi (1.667x ratio).
-    // Multiply by 1.42x for crisp mobile/foldable legibility, then bound the logical short
-    // side to [340, 560] dp so narrow cover screens never clip and 8" foldables stay big & crisp.
+float computeAndroidLogicalScale(uint32_t widthPx, uint32_t heightPx, float density, float userMult) {
+    // Match native Android dp scale (~0.96x of displayMetrics.density) so phones get ~420dp
+    // logical width and 8" foldables get ~820-920dp spacious tablet proportions, scaled by
+    // the user's optional UI Scale preference (70%-140%).
     const float clampedDens = std::clamp(density, 1.0f, 4.5f);
     const float shortPx = static_cast<float>(std::min(std::max(widthPx, 320u), std::max(heightPx, 240u)));
-    const float desired = clampedDens * 1.42f;
-    const float minScaleForShort = shortPx / 560.0f;
+    const float baseScale = std::clamp(clampedDens * 0.96f, 1.5f, 3.0f);
+    const float desired = baseScale * std::clamp(userMult, 0.70f, 1.40f);
     const float maxScaleForShort = std::max(1.5f, shortPx / 340.0f);
-    return std::clamp(std::max(desired, minScaleForShort), 1.5f, std::min(4.25f, maxScaleForShort));
+    return std::clamp(desired, 1.25f, std::min(3.80f, maxScaleForShort));
 }
 } // namespace
 
@@ -1216,7 +1216,7 @@ bool UiManager::initAndroid(uint32_t width, uint32_t height, float density) {
     androidViewportW_ = std::max(width, 320u);
     androidViewportH_ = std::max(height, 240u);
     androidDensity_ = std::clamp(density, 1.0f, 4.5f);
-    androidLogicalScale_ = computeAndroidLogicalScale(androidViewportW_, androidViewportH_, androidDensity_);
+    androidLogicalScale_ = computeAndroidLogicalScale(androidViewportW_, androidViewportH_, androidDensity_, androidUserScale_);
 
     handheldMode_ = true;
     uiScale_ = 1.0f; // DisplayFramebufferScale handles full DPI scaling uniformly
@@ -1263,7 +1263,7 @@ void UiManager::setAndroidViewport(uint32_t width, uint32_t height, float densit
     if (density > 0.5f) {
         androidDensity_ = std::clamp(density, 1.0f, 4.5f);
     }
-    androidLogicalScale_ = computeAndroidLogicalScale(androidViewportW_, androidViewportH_, androidDensity_);
+    androidLogicalScale_ = computeAndroidLogicalScale(androidViewportW_, androidViewportH_, androidDensity_, androidUserScale_);
     if (initialized_) {
         ImGuiIO& io = ImGui::GetIO();
         io.DisplaySize = ImVec2(
@@ -1499,6 +1499,8 @@ void UiManager::render(AppConfig& config, UiViewState& viewState, const UiCallba
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplWin32_NewFrame();
 #elif defined(__ANDROID__)
+    androidUserScale_ = std::clamp(config.uiScaleMultiplier, 0.70f, 1.40f);
+    androidLogicalScale_ = computeAndroidLogicalScale(androidViewportW_, androidViewportH_, androidDensity_, androidUserScale_);
     io.DisplaySize = ImVec2(
         static_cast<float>(androidViewportW_) / androidLogicalScale_,
         static_cast<float>(androidViewportH_) / androidLogicalScale_);
@@ -3504,6 +3506,25 @@ void UiManager::renderCaptureAppSettingsCards(AppConfig& config, UiViewState& vi
         ImGui::PopFont();
         drawHairlineDivider();
 
+#ifdef __ANDROID__
+        {
+            const float sliderW = stackSliders ? ImGui::GetContentRegionAvail().x : std::min(320.0f, ImGui::GetContentRegionAvail().x * 0.55f);
+            const float startY = ImGui::GetCursorPosY();
+            ImGui::PushFont(fontSemibold_);
+            ImGui::TextUnformatted("Interface UI Scale");
+            ImGui::PopFont();
+            if (!stackSliders) {
+                ImGui::SameLine();
+                ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - sliderW, startY));
+            }
+            int pct = static_cast<int>(std::lround(std::clamp(config.uiScaleMultiplier, 0.70f, 1.40f) * 100.0f));
+            if (fluentSliderInt("##ui_scale_pct", &pct, 75, 135, "%d%%", sliderW)) {
+                config.uiScaleMultiplier = static_cast<float>(pct) / 100.0f;
+                changed = true;
+            }
+        }
+        drawHairlineDivider();
+#endif
         toggleRow("##start_fs", "Start in Borderless Fullscreen", "Launch directly into full-screen mode.", &config.startFullscreen);
 #ifdef _WIN32
         drawHairlineDivider();
