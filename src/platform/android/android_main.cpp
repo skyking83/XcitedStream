@@ -312,18 +312,16 @@ struct AndroidAppContext {
                 }
                 if (shuttingDown.load()) return;
 
-                bool pending = false;
-                bool slowDown = false;
-                bool ok = false;
+                int pollRc = 0;
                 AuthState snapshot;
                 {
                     std::lock_guard<std::mutex> lock(authOpMutex);
                     if (auth) {
-                        ok = auth->pollDeviceCodeOnce(dcInfo, pending, slowDown, err);
+                        pollRc = auth->pollDeviceCodeOnce(dcInfo.deviceCode, err);
                         snapshot = auth->state();
                     }
                 }
-                if (ok) {
+                if (pollRc > 0) {
                     {
                         std::lock_guard<std::mutex> lock(asyncMutex);
                         pendingAuth = snapshot;
@@ -339,7 +337,7 @@ struct AndroidAppContext {
                     wakeRenderThread();
                     return;
                 }
-                if (!pending) {
+                if (pollRc < 0) {
                     {
                         std::lock_guard<std::mutex> lock(asyncMutex);
                         pendingDeviceCodeActive = false;
@@ -349,9 +347,6 @@ struct AndroidAppContext {
                     }
                     wakeRenderThread();
                     return;
-                }
-                if (slowDown) {
-                    std::this_thread::sleep_for(std::chrono::seconds(3));
                 }
             }
         });
@@ -633,7 +628,7 @@ struct AndroidAppContext {
             const std::string repo = config.updates.repo.empty() ? AutoUpdater::defaultRepo() : config.updates.repo;
             androidOpenUrl("https://github.com/" + repo + "/releases/latest");
         };
-        callbacks.onCancelUpdate = [this]() {};
+        callbacks.onCancelUpdate = []() {};
     }
 
     void runRenderLoop() {

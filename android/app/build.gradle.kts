@@ -24,6 +24,7 @@ android {
 
         externalNativeBuild {
             cmake {
+                targets += listOf("xcitedstream")
                 cppFlags += listOf("-std=c++20")
                 arguments += listOf(
                     "-DANDROID_STL=c++_static",

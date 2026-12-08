@@ -124,7 +124,7 @@ ImU32 toU32(const ImVec4& c, float alphaMul = 1.0f) {
     return ImGui::GetColorU32(ImVec4(c.x, c.y, c.z, c.w * alphaMul));
 }
 
-bool detectSteamDeckHandheld() {
+[[maybe_unused]] bool detectSteamDeckHandheld() {
 #if !defined(_WIN32) && !defined(__APPLE__) && !defined(__ANDROID__)
     auto envTruthy = [](const char* name) {
         const char* v = std::getenv(name);
