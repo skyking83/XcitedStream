@@ -4473,7 +4473,7 @@ void UiManager::renderFoldableTabletopDeck(AppConfig& config,
         ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
         ImGuiWindowFlags_NoBringToFrontOnFocus;
 
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, kColBg);
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, kColCanvas);
     ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.133f, 0.820f, 0.392f, 0.30f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
@@ -4707,7 +4707,7 @@ void UiManager::renderAndroidTouchGamepad(const AppConfig& config,
 
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     if (solidBackdrop) {
-        dl->AddRectFilled(ImVec2(0.0f, regionTopY), ImVec2(w, regionBottomY), toU32(kColBg));
+        dl->AddRectFilled(ImVec2(0.0f, regionTopY), ImVec2(w, regionBottomY), toU32(kColCanvas));
     }
 
     // Proportional ergonomic layout that adapts cleanly to cover landscape, 8" flat, and Tabletop bottom half
