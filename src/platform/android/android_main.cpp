@@ -99,10 +99,14 @@ struct AndroidAppContext {
     std::condition_variable wakeCv;
     std::atomic<bool> frameReadyWake{false};
 
-    // Touch input queue (UI thread -> render thread)
+    // Touch input queue & multi-touch snapshot (UI thread -> render thread)
     std::mutex touchMutex;
     std::deque<TouchEventItem> touchQueue;
+    std::vector<UiManager::TouchPointer> pendingMultiTouch;
+    FoldState pendingFoldState;
+    bool hasPendingFoldState = false;
     std::atomic<bool> toggleDrawerRequested{false};
+    std::atomic<bool> cancelUpdateDownload{false};
 
     // Async UI state updates
     std::mutex asyncMutex;
@@ -432,7 +436,7 @@ struct AndroidAppContext {
                 st.phase = UpdatePhase::Available;
                 st.available = res.info;
                 st.statusText = "New Android APK available (" + res.info.shortCommit + ")";
-                postToast("New Android APK (" + res.info.shortCommit + ") available on GitHub Releases!");
+                postToast("Update available (" + res.info.shortCommit + ") — tap Update & Restart!");
             }
             {
                 std::lock_guard<std::mutex> lock(asyncMutex);
@@ -441,6 +445,88 @@ struct AndroidAppContext {
             }
             updateWorkerRunning.store(false);
             wakeRenderThread();
+        });
+    }
+
+    void startUpdateInstallAsync() {
+        const UpdateInfo info = viewState.updateStatus.available;
+        if (info.downloadUrl.empty()) {
+            const std::string repo = config.updates.repo.empty() ? AutoUpdater::defaultRepo() : config.updates.repo;
+            androidOpenUrl("https://github.com/" + repo + "/releases/latest");
+            return;
+        }
+        if (updateWorkerRunning.exchange(true)) return;
+        if (updateThread.joinable()) updateThread.join();
+        cancelUpdateDownload.store(false);
+
+        auto pushStatus = [this](const UpdateStatus& st) {
+            {
+                std::lock_guard<std::mutex> lock(asyncMutex);
+                pendingUpdateStatus = st;
+                hasPendingUpdateStatus = true;
+            }
+            wakeRenderThread();
+        };
+
+        updateThread = std::thread([this, info, pushStatus]() {
+            UpdateStatus st{};
+            st.phase = UpdatePhase::Downloading;
+            st.available = info;
+            st.totalBytes = info.assetSizeBytes;
+            st.statusText = "Downloading APK (" + info.shortCommit + ")...";
+            pushStatus(st);
+
+            const std::string token = AutoUpdater::resolveEffectiveToken();
+            std::string stagedPath;
+            std::string err;
+            bool cancelled = false;
+            const bool dlOk = AutoUpdater::downloadAndStage(
+                info,
+                token,
+                stagedPath,
+                err,
+                cancelled,
+                [&](uint64_t downloaded, uint64_t total) -> bool {
+                    if (cancelUpdateDownload.load() || shuttingDown.load()) return false;
+                    st.downloadedBytes = downloaded;
+                    if (total > 0) st.totalBytes = total;
+                    pushStatus(st);
+                    return true;
+                });
+
+            if (cancelled) {
+                st.phase = UpdatePhase::Available;
+                st.statusText = "Download cancelled.";
+                pushStatus(st);
+                updateWorkerRunning.store(false);
+                return;
+            }
+            if (!dlOk) {
+                st.phase = UpdatePhase::Error;
+                st.errorText = err;
+                pushStatus(st);
+                postToast("Update download failed: " + err);
+                updateWorkerRunning.store(false);
+                return;
+            }
+
+            st.phase = UpdatePhase::Applying;
+            st.statusText = "SHA-256 verified! Opening Android installer...";
+            pushStatus(st);
+
+            std::string applyErr;
+            if (!AutoUpdater::applyStagedUpdate(stagedPath, info, applyErr)) {
+                st.phase = UpdatePhase::Available;
+                st.errorText = applyErr;
+                pushStatus(st);
+                postToast(applyErr);
+            } else {
+                st.phase = UpdatePhase::ReadyToRestart;
+                st.statusText = "Tap Install in Android's dialog to finish updating.";
+                pushStatus(st);
+                postToast("Android installer opened — tap Update!");
+            }
+            updateWorkerRunning.store(false);
         });
     }
 
@@ -455,6 +541,7 @@ struct AndroidAppContext {
     void drainAsyncUpdates() {
         bool doRefreshAfterAuth = false;
         bool doApplyAutoTune = false;
+        bool consolesJustArrived = false;
         {
             std::lock_guard<std::mutex> lock(asyncMutex);
             if (hasPendingAuth) { viewState.auth = pendingAuth; hasPendingAuth = false; }
@@ -468,6 +555,7 @@ struct AndroidAppContext {
                 viewState.consoles = std::move(pendingConsoles);
                 viewState.loadingConsoles = false;
                 hasPendingConsoles = false;
+                consolesJustArrived = true;
             }
             if (hasPendingSessionState) {
                 viewState.sessionState = pendingSessionState;
@@ -500,8 +588,15 @@ struct AndroidAppContext {
 
         if (doApplyAutoTune && viewState.autoTuneReport.completed) {
             config = viewState.autoTuneReport.recommendedConfig;
+            config.autoTuneHasRun = true;
             if (callbacks.onConfigChanged) callbacks.onConfigChanged();
             showToastOnRenderThread("Applied optimal settings (" + viewState.autoTuneReport.summaryTier + ")");
+        }
+
+        if (consolesJustArrived && config.autoTuneOnStartup && !config.autoTuneHasRun && !viewState.autoTuneRunning) {
+            config.autoTuneHasRun = true;
+            ConfigManager::save(config);
+            startAutoTuneAsync(true);
         }
 
         if (doRefreshAfterAuth && viewState.auth.signedIn && viewState.auth.hasXHome) {
@@ -513,12 +608,16 @@ struct AndroidAppContext {
             appliedSessionState = viewState.sessionState;
             if (appliedSessionState == SessionState::Streaming) {
                 viewState.showInStreamDrawer = false;
+                viewState.tabletopOverrideSet = false;
+                androidSetStreamingPerfMode(true);
                 audio.startPlayback(config.audio);
                 showToastOnRenderThread("Stream connected. Press View+Menu or Back for overlay.");
             } else if (prev == SessionState::Streaming &&
                        (appliedSessionState == SessionState::Disconnected ||
                         appliedSessionState == SessionState::Error)) {
                 viewState.showInStreamDrawer = false;
+                androidSetStreamingPerfMode(false);
+                input.setVirtualGamepadState(GamepadState{}, false);
                 stopStreamMedia();
                 session.disconnect();
                 if (!viewState.sessionStatusText.empty() && viewState.sessionStatusText != "Disconnected") {
@@ -624,11 +723,8 @@ struct AndroidAppContext {
             }
         };
         callbacks.onCheckUpdates = [this]() { startUpdateCheckAsync(true); };
-        callbacks.onInstallUpdate = [this]() {
-            const std::string repo = config.updates.repo.empty() ? AutoUpdater::defaultRepo() : config.updates.repo;
-            androidOpenUrl("https://github.com/" + repo + "/releases/latest");
-        };
-        callbacks.onCancelUpdate = []() {};
+        callbacks.onInstallUpdate = [this]() { startUpdateInstallAsync(); };
+        callbacks.onCancelUpdate = [this]() { cancelUpdateDownload.store(true); };
     }
 
     void runRenderLoop() {
@@ -695,16 +791,36 @@ struct AndroidAppContext {
                 continue;
             }
 
-            // Drain queued touch events on the EGL/ImGui thread
+            // Drain queued touch events, multi-touch pointers & foldable posture on the EGL/ImGui thread
             {
                 std::deque<TouchEventItem> localTouches;
+                std::vector<UiManager::TouchPointer> localPointers;
+                bool foldUpdated = false;
+                FoldState localFold{};
                 {
                     std::lock_guard<std::mutex> lock(touchMutex);
                     localTouches.swap(touchQueue);
+                    localPointers = pendingMultiTouch;
+                    if (hasPendingFoldState) {
+                        localFold = pendingFoldState;
+                        hasPendingFoldState = false;
+                        foldUpdated = true;
+                    }
+                }
+                if (foldUpdated) {
+                    const FoldPosture prevPosture = viewState.foldState.posture;
+                    viewState.foldState = localFold;
+                    if (prevPosture != localFold.posture) {
+                        viewState.tabletopOverrideSet = false;
+                        if (localFold.posture == FoldPosture::Tabletop && config.enableFoldableTabletop) {
+                            showToastOnRenderThread("Foldable Tabletop Mode active");
+                        }
+                    }
                 }
                 for (const auto& t : localTouches) {
                     ui.feedAndroidTouch(t.x, t.y, t.down);
                 }
+                ui.setAndroidTouchPointers(localPointers);
             }
 
             // Feed gamepad nav to ImGui when in menus or overlay drawer
@@ -741,6 +857,15 @@ struct AndroidAppContext {
             viewState.connectedGamepads = input.connectedGamepadCount();
             viewState.stats = stats;
 
+            // In Foldable Tabletop split mode, restrict Xbox video strictly to the upper half above the hinge
+            const bool splitTabletop =
+                isStreaming &&
+                config.enableFoldableTabletop &&
+                viewState.foldState.posture == FoldPosture::Tabletop &&
+                viewState.foldState.hingeTop >= 120 &&
+                viewState.foldState.hingeBottom < static_cast<int>(renderer.backbufferHeight()) - 120;
+            renderer.setVideoTopHalfHeight(splitTabletop ? static_cast<uint32_t>(viewState.foldState.hingeTop) : 0u);
+
             renderer.renderFrame(
                 config.video,
                 [this]() {
@@ -748,6 +873,8 @@ struct AndroidAppContext {
                     ui.render(config, viewState, callbacks);
                 },
                 viewState.stats);
+
+            input.setVirtualGamepadState(viewState.virtualGamepadState, viewState.virtualGamepadActive);
 
             // Event-driven sleep when idle in launcher; immediate wake on new video frame or touch
             if (!isStreaming) {
@@ -811,13 +938,23 @@ Java_com_skyking83_xcitedstream_NativeBridge_nativeInit(
 
     auto app = std::make_unique<AndroidAppContext>();
     app->config = ConfigManager::load();
-    // Smart first-launch defaults for OLED phones & foldables
+    // Smart first-launch top-tier defaults for OLED phones & foldables
     if (!std::filesystem::exists(ConfigManager::getConfigPath())) {
         app->config.video.resolution = ResolutionTier::Res1080pHQ;
         app->config.video.maxBitrateKbps = 30000;
         app->config.video.upscaler = UpscalerMode::FidelityFXCAS;
         app->config.video.casSharpness = 0.55f;
         app->config.video.theaterAmbientGlow = true;
+        app->config.video.forceLowLatencyJitter = true;
+        app->config.video.enableRtcpNack = true;
+        app->config.input.unorderedInput = true;
+        app->config.input.touchControlsMode = TouchControlsMode::Auto;
+        app->config.input.touchControlsHaptics = true;
+        app->config.enableFoldableTabletop = true;
+        app->config.tabletopPreferCompanionWithGamepad = true;
+        app->config.autoTuneOnStartup = true;
+        app->config.updates.autoCheck = true;
+        app->config.updates.autoInstall = true;
         ConfigManager::save(app->config);
     }
 
@@ -920,6 +1057,57 @@ Java_com_skyking83_xcitedstream_NativeBridge_nativeOnTouch(
 }
 
 JNIEXPORT void JNICALL
+Java_com_skyking83_xcitedstream_NativeBridge_nativeOnMultiTouch(
+    JNIEnv* env, jobject /*thiz*/, jintArray jIds, jfloatArray jXs, jfloatArray jYs, jint count) {
+    using namespace xcited;
+    std::lock_guard<std::mutex> lock(g_appMutex);
+    if (!g_app) return;
+
+    std::vector<UiManager::TouchPointer> pts;
+    const jsize n = std::clamp<jsize>(static_cast<jsize>(count), 0, 10);
+    if (n > 0 && jIds && jXs && jYs) {
+        jint ids[10]{};
+        jfloat xs[10]{};
+        jfloat ys[10]{};
+        env->GetIntArrayRegion(jIds, 0, n, ids);
+        env->GetFloatArrayRegion(jXs, 0, n, xs);
+        env->GetFloatArrayRegion(jYs, 0, n, ys);
+        pts.reserve(static_cast<size_t>(n));
+        for (jsize i = 0; i < n; ++i) {
+            pts.push_back(UiManager::TouchPointer{ static_cast<int>(ids[i]), xs[i], ys[i] });
+        }
+    }
+    {
+        std::lock_guard<std::mutex> tl(g_app->touchMutex);
+        g_app->pendingMultiTouch = std::move(pts);
+    }
+    g_app->wakeRenderThread();
+}
+
+JNIEXPORT void JNICALL
+Java_com_skyking83_xcitedstream_NativeBridge_nativeOnFoldPostureChanged(
+    JNIEnv* /*env*/, jobject /*thiz*/,
+    jint postureMode, jint hingeLeft, jint hingeTop, jint hingeRight, jint hingeBottom, jboolean isSeparating) {
+    using namespace xcited;
+    std::lock_guard<std::mutex> lock(g_appMutex);
+    if (!g_app) return;
+
+    FoldState fs{};
+    fs.posture = static_cast<FoldPosture>(std::clamp<jint>(postureMode, 0, 2));
+    fs.hingeLeft = static_cast<int>(hingeLeft);
+    fs.hingeTop = static_cast<int>(hingeTop);
+    fs.hingeRight = static_cast<int>(hingeRight);
+    fs.hingeBottom = static_cast<int>(hingeBottom);
+    fs.isSeparating = (isSeparating == JNI_TRUE);
+    {
+        std::lock_guard<std::mutex> tl(g_app->touchMutex);
+        g_app->pendingFoldState = fs;
+        g_app->hasPendingFoldState = true;
+    }
+    g_app->wakeRenderThread();
+}
+
+JNIEXPORT void JNICALL
 Java_com_skyking83_xcitedstream_NativeBridge_nativeOnKeyEvent(
     JNIEnv* /*env*/, jobject /*thiz*/, jint keyCode, jboolean down) {
     using namespace xcited;
@@ -976,6 +1164,8 @@ Java_com_skyking83_xcitedstream_NativeBridge_nativeShutdown(
 
     LOG_INFO("App", "XcitedStream Android shutting down...");
     app->shuttingDown.store(true);
+    app->cancelUpdateDownload.store(true);
+    androidSetStreamingPerfMode(false);
     app->session.disconnect();
     app->stopVideoDecodeThread();
     app->audio.shutdown();

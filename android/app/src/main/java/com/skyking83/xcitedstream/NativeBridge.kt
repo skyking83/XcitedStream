@@ -14,8 +14,11 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
+import android.os.VibratorManager
+import android.provider.Settings
 import android.view.InputDevice
 import android.view.Surface
+import androidx.core.content.FileProvider
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -29,6 +32,7 @@ class NativeBridge(private val context: Context) {
     private val surfaceLock = Any()
     private var videoSurfaceTexture: SurfaceTexture? = null
     private var videoSurface: Surface? = null
+    private var lowLatencyWifiLock: WifiManager.WifiLock? = null
 
     companion object {
         init {
@@ -49,6 +53,15 @@ class NativeBridge(private val context: Context) {
     external fun nativeOnSurfaceChanged(width: Int, height: Int, density: Float)
     external fun nativeOnSurfaceDestroyed()
     external fun nativeOnTouch(x: Float, y: Float, down: Boolean)
+    external fun nativeOnMultiTouch(ids: IntArray, xs: FloatArray, ys: FloatArray, count: Int)
+    external fun nativeOnFoldPostureChanged(
+        postureMode: Int,
+        hingeLeft: Int,
+        hingeTop: Int,
+        hingeRight: Int,
+        hingeBottom: Int,
+        isSeparating: Boolean
+    )
     external fun nativeOnKeyEvent(keyCode: Int, down: Boolean)
     external fun nativeOnMotionAxes(
         lx: Float, ly: Float, rx: Float, ry: Float,
@@ -348,6 +361,80 @@ class NativeBridge(private val context: Context) {
                         return
                     }
                 }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    fun installApk(apkPath: String): Boolean {
+        return try {
+            val apkFile = File(apkPath)
+            if (!apkFile.exists()) return false
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
+                val settingsIntent = Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:${context.packageName}")
+                ).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(settingsIntent)
+                return false
+            }
+
+            val apkUri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                apkFile
+            )
+            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(apkUri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(installIntent)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun triggerHapticTick(heavy: Boolean) {
+        try {
+            val effect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                VibrationEffect.createPredefined(
+                    if (heavy) VibrationEffect.EFFECT_HEAVY_CLICK else VibrationEffect.EFFECT_CLICK
+                )
+            } else {
+                VibrationEffect.createOneShot(if (heavy) 24L else 12L, if (heavy) 160 else 95)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                vm?.defaultVibrator?.vibrate(effect)
+            } else {
+                @Suppress("DEPRECATION")
+                val vib = context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                vib?.vibrate(effect)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    fun setStreamingPerfMode(active: Boolean) {
+        try {
+            if (active) {
+                if (lowLatencyWifiLock == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                    lowLatencyWifiLock = wm?.createWifiLock(
+                        WifiManager.WIFI_MODE_FULL_LOW_LATENCY,
+                        "XcitedStream:LowLatency"
+                    )?.apply {
+                        setReferenceCounted(false)
+                    }
+                }
+                lowLatencyWifiLock?.let { if (!it.isHeld) it.acquire() }
+            } else {
+                lowLatencyWifiLock?.let { if (it.isHeld) it.release() }
             }
         } catch (_: Exception) {
         }

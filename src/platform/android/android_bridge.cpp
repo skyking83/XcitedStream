@@ -25,6 +25,9 @@ jmethodID g_midOpenUrl = nullptr;
 jmethodID g_midSetClipboard = nullptr;
 jmethodID g_midProbeNetwork = nullptr;
 jmethodID g_midTriggerRumble = nullptr;
+jmethodID g_midTriggerHapticTick = nullptr;
+jmethodID g_midInstallApk = nullptr;
+jmethodID g_midSetStreamingPerfMode = nullptr;
 jmethodID g_midCreateVideoSurface = nullptr;
 jmethodID g_midUpdateVideoTexImage = nullptr;
 jmethodID g_midDestroyVideoSurface = nullptr;
@@ -141,6 +144,9 @@ void androidBridgeInit(JNIEnv* env,
     g_midSetClipboard = env->GetMethodID(g_bridgeClass, "setClipboardText", "(Ljava/lang/String;)V");
     g_midProbeNetwork = env->GetMethodID(g_bridgeClass, "probeNetwork", "()[Ljava/lang/Object;");
     g_midTriggerRumble = env->GetMethodID(g_bridgeClass, "triggerRumble", "(FFFF)V");
+    g_midTriggerHapticTick = env->GetMethodID(g_bridgeClass, "triggerHapticTick", "(Z)V");
+    g_midInstallApk = env->GetMethodID(g_bridgeClass, "installApk", "(Ljava/lang/String;)Z");
+    g_midSetStreamingPerfMode = env->GetMethodID(g_bridgeClass, "setStreamingPerfMode", "(Z)V");
     g_midCreateVideoSurface = env->GetMethodID(g_bridgeClass, "createVideoSurface", "(I)Landroid/view/Surface;");
     g_midUpdateVideoTexImage = env->GetMethodID(g_bridgeClass, "updateVideoTexImage", "([F)Z");
     g_midDestroyVideoSurface = env->GetMethodID(g_bridgeClass, "destroyVideoSurface", "()V");
@@ -415,6 +421,37 @@ void androidTriggerRumble(float leftMotor, float rightMotor, float leftTrigger, 
     JNIEnv* env = jni.get();
     env->CallVoidMethod(g_bridgeObj, g_midTriggerRumble, leftMotor, rightMotor, leftTrigger, rightTrigger);
     clearExceptionIfAny(env, "triggerRumble");
+}
+
+void androidTriggerHapticTick(bool heavy) {
+    ScopedJniEnv jni;
+    if (!jni || !g_bridgeObj || !g_midTriggerHapticTick) return;
+    JNIEnv* env = jni.get();
+    env->CallVoidMethod(g_bridgeObj, g_midTriggerHapticTick, static_cast<jboolean>(heavy ? JNI_TRUE : JNI_FALSE));
+    clearExceptionIfAny(env, "triggerHapticTick");
+}
+
+bool androidInstallApk(const std::string& apkPath) {
+    if (apkPath.empty()) return false;
+    ScopedJniEnv jni;
+    if (!jni || !g_bridgeObj || !g_midInstallApk) return false;
+    JNIEnv* env = jni.get();
+    jstring jPath = env->NewStringUTF(apkPath.c_str());
+    const jboolean ok = env->CallBooleanMethod(g_bridgeObj, g_midInstallApk, jPath);
+    env->DeleteLocalRef(jPath);
+    if (env->ExceptionCheck()) {
+        clearExceptionIfAny(env, "installApk");
+        return false;
+    }
+    return ok == JNI_TRUE;
+}
+
+void androidSetStreamingPerfMode(bool active) {
+    ScopedJniEnv jni;
+    if (!jni || !g_bridgeObj || !g_midSetStreamingPerfMode) return;
+    JNIEnv* env = jni.get();
+    env->CallVoidMethod(g_bridgeObj, g_midSetStreamingPerfMode, static_cast<jboolean>(active ? JNI_TRUE : JNI_FALSE));
+    clearExceptionIfAny(env, "setStreamingPerfMode");
 }
 
 ANativeWindow* androidCreateVideoSurface(uint32_t oesTexId) {

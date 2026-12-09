@@ -21,6 +21,11 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#elif defined(__ANDROID__)
+#include "platform/android/android_bridge.h"
+#include <limits.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #elif defined(__APPLE__)
 #include <limits.h>
 #include <mach-o/dyld.h>
@@ -556,14 +561,22 @@ bool AutoUpdater::downloadAndStage(
     outStagedPath.clear();
 
     const UpdateTarget target = currentTarget();
+#ifndef __ANDROID__
     const std::string exePath = getCurrentExecutablePath();
     if (exePath.empty()) {
         outError = "Could not determine running executable path.";
         return false;
     }
+#endif
 
 #ifdef _WIN32
     const std::string downloadTarget = exePath + ".new";
+#elif defined(__ANDROID__)
+    const std::filesystem::path stagingDir = std::filesystem::path(androidGetCacheDir()) / "updates";
+    std::error_code ec;
+    std::filesystem::remove_all(stagingDir, ec);
+    std::filesystem::create_directories(stagingDir, ec);
+    const std::string downloadTarget = (stagingDir / info.assetName).string();
 #else
     const std::filesystem::path stagingDir = std::filesystem::path(ConfigManager::getAppDataDir()) / "update_staging";
     std::error_code ec;
@@ -605,6 +618,8 @@ bool AutoUpdater::downloadAndStage(
         bool validHeader = false;
         if (target == UpdateTarget::WindowsX64) {
             validHeader = (got >= 2 && magic[0] == 'M' && magic[1] == 'Z');
+        } else if (target == UpdateTarget::AndroidArm64Apk) {
+            validHeader = (got >= 4 && magic[0] == 'P' && magic[1] == 'K' && magic[2] == 0x03 && magic[3] == 0x04);
         } else if (target == UpdateTarget::LinuxAppImage || target == UpdateTarget::LinuxArm64AppImage) {
             validHeader = (got >= 4 && magic[0] == 0x7F && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F');
         } else {
@@ -631,7 +646,7 @@ bool AutoUpdater::downloadAndStage(
         LOG_INFO("Updater", "SHA-256 verified OK: " + actualSha.substr(0, 16) + "...");
     }
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__ANDROID__)
     outStagedPath = downloadTarget;
 #else
     if (target == UpdateTarget::LinuxAppImage || target == UpdateTarget::LinuxArm64AppImage) {
@@ -694,11 +709,13 @@ bool AutoUpdater::applyStagedUpdate(
     std::string& outError)
 {
     outError.clear();
+#ifndef __ANDROID__
     const std::string exePath = getCurrentExecutablePath();
     if (exePath.empty()) {
         outError = "Could not determine running executable path.";
         return false;
     }
+#endif
 
 #ifdef _WIN32
     const std::wstring wCur = utf8ToWideLocal(exePath);
@@ -724,10 +741,17 @@ bool AutoUpdater::applyStagedUpdate(
     LOG_INFO("Updater", "Windows binary atomically replaced with commit " + info.shortCommit + ".");
     return true;
 #elif defined(__ANDROID__)
-    (void)stagedPath;
-    (void)info;
-    outError = "Android APK updates are installed by opening the latest APK from GitHub Releases.";
-    return false;
+    if (stagedPath.empty() || !std::filesystem::exists(stagedPath)) {
+        outError = "Staged APK file not found.";
+        return false;
+    }
+    if (!androidInstallApk(stagedPath)) {
+        outError = "Allow 'Install unknown apps' for XcitedStream in Android Settings, then tap Update again.";
+        return false;
+    }
+    recordAppliedCommit(info.shortCommit);
+    LOG_INFO("Updater", "Launched Android PackageInstaller for commit " + info.shortCommit + ".");
+    return true;
 #elif defined(__APPLE__)
     std::error_code ec;
     const std::filesystem::path currentApp = detectMacAppBundlePath(exePath);

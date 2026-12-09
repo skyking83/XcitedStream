@@ -505,8 +505,13 @@ void AndroidGlRenderer::drawVideoQuad(const VideoSettings& settings) {
         return;
     }
 
+    const uint32_t vpW = backbufferW_;
+    const bool splitTop = (videoTopHalfPx_ >= 120u && videoTopHalfPx_ < backbufferH_ - 80u);
+    const uint32_t vpH = splitTop ? videoTopHalfPx_ : backbufferH_;
+    const GLint vpY = splitTop ? static_cast<GLint>(backbufferH_ - videoTopHalfPx_) : 0;
+
     const float srcAspect = static_cast<float>(vw) / static_cast<float>(vh);
-    const float dstAspect = static_cast<float>(backbufferW_) / static_cast<float>(backbufferH_);
+    const float dstAspect = static_cast<float>(vpW) / static_cast<float>(vpH);
 
     float uvScaleX = 1.0f;
     float uvScaleY = 1.0f;
@@ -560,9 +565,14 @@ void AndroidGlRenderer::drawVideoQuad(const VideoSettings& settings) {
     if (activeProg->program == 0) return;
 
     glDisable(GL_DEPTH_TEST);
-    glDisable(GL_SCISSOR_TEST);
     glDisable(GL_BLEND);
-    glViewport(0, 0, static_cast<GLsizei>(backbufferW_), static_cast<GLsizei>(backbufferH_));
+    glViewport(0, vpY, static_cast<GLsizei>(vpW), static_cast<GLsizei>(vpH));
+    if (splitTop) {
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(0, vpY, static_cast<GLsizei>(vpW), static_cast<GLsizei>(vpH));
+    } else {
+        glDisable(GL_SCISSOR_TEST);
+    }
 
     glUseProgram(activeProg->program);
     if (activeProg->locUvScaleOffset >= 0) {
@@ -594,6 +604,10 @@ void AndroidGlRenderer::drawVideoQuad(const VideoSettings& settings) {
     glBindVertexArray(0);
     glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
     glUseProgram(0);
+    if (splitTop) {
+        glDisable(GL_SCISSOR_TEST);
+        glViewport(0, 0, static_cast<GLsizei>(backbufferW_), static_cast<GLsizei>(backbufferH_));
+    }
 }
 
 void AndroidGlRenderer::renderFrame(const VideoSettings& settings,

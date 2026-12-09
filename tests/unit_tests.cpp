@@ -652,18 +652,42 @@ void testAutoUpdaterManifestAndSha256() {
     std::filesystem::remove(tmpFile);
     EXPECT_EQ(digest, std::string("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
 
-    // Verify update settings round-trip in config.json
+    // Verify top-tier default flags & foldable/touch config round-trip in config.json
     auto tmpCfg = (std::filesystem::temp_directory_path() / "xcited_upd_cfg.json").string();
+    AppConfig defaults;
+    EXPECT_EQ(defaults.updates.autoCheck, true);
+    EXPECT_EQ(defaults.updates.autoInstall, true);
+    EXPECT_EQ(defaults.autoTuneOnStartup, true);
+    EXPECT_EQ(defaults.enableFoldableTabletop, true);
+    EXPECT_EQ(defaults.tabletopPreferCompanionWithGamepad, true);
+    EXPECT_EQ(defaults.video.enableRtcpNack, true);
+    EXPECT_EQ(defaults.video.forceLowLatencyJitter, true);
+    EXPECT_EQ(defaults.input.unorderedInput, true);
+    EXPECT_EQ(defaults.input.touchControlsMode, TouchControlsMode::Auto);
+    EXPECT_EQ(defaults.input.touchControlsHaptics, true);
+
     AppConfig cfg;
     cfg.updates.autoCheck = true;
     cfg.updates.autoInstall = false;
     cfg.updates.repo = "skyking83/XcitedStream";
+    cfg.autoTuneOnStartup = false;
+    cfg.autoTuneHasRun = true;
+    cfg.enableFoldableTabletop = false;
+    cfg.input.touchControlsMode = TouchControlsMode::AlwaysOn;
+    cfg.input.touchControlsOpacity = 0.75f;
+    cfg.uiScaleMultiplier = 1.15f;
     EXPECT_TRUE(ConfigManager::save(cfg, tmpCfg));
     AppConfig loaded = ConfigManager::load(tmpCfg);
     std::filesystem::remove(tmpCfg);
     EXPECT_EQ(loaded.updates.autoCheck, true);
     EXPECT_EQ(loaded.updates.autoInstall, false);
     EXPECT_EQ(loaded.updates.repo, std::string("skyking83/XcitedStream"));
+    EXPECT_EQ(loaded.autoTuneOnStartup, false);
+    EXPECT_EQ(loaded.autoTuneHasRun, true);
+    EXPECT_EQ(loaded.enableFoldableTabletop, false);
+    EXPECT_EQ(loaded.input.touchControlsMode, TouchControlsMode::AlwaysOn);
+    EXPECT_TRUE(std::fabs(loaded.input.touchControlsOpacity - 0.75f) < 0.001f);
+    EXPECT_TRUE(std::fabs(loaded.uiScaleMultiplier - 1.15f) < 0.001f);
 
     ++gPassed;
 }

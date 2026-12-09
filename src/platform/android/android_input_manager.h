@@ -25,6 +25,9 @@ public:
     void onKeyEvent(int keyCode, bool down);
     void onMotionAxes(float lx, float ly, float rx, float ry, float lt, float rt, float hatX, float hatY);
 
+    // Called from UI render thread with live multi-touch virtual Xbox gamepad state
+    void setVirtualGamepadState(const GamepadState& state, bool active);
+
     // Called at 125 Hz by StreamSession::inputLoopThread
     std::vector<GamepadState> pollGamepads();
     GamepadState latestGamepadSnapshot() const;
@@ -39,8 +42,10 @@ private:
 
     mutable std::mutex mutex_;
     GamepadState rawState_{};
+    GamepadState virtualState_{};
     InputSettings settings_{};
     std::atomic<bool> controllerConnected_{false};
+    std::atomic<bool> virtualActive_{false};
 
     // View + Menu chord detection to toggle in-stream overlay drawer cleanly from any controller
     bool overlayChordActive_ = false;

@@ -891,6 +891,14 @@ struct AppContext {
 
         if (doApplyAutoTune) {
             applyAutoTuneReport();
+            config.autoTuneHasRun = true;
+            ConfigManager::save(config);
+        }
+
+        if (consolesJustArrived && config.autoTuneOnStartup && !config.autoTuneHasRun && !viewState.autoTuneRunning) {
+            config.autoTuneHasRun = true;
+            ConfigManager::save(config);
+            startAutoTuneAsync(true);
         }
 
         if (doRefreshAfterAuth && viewState.auth.signedIn) {

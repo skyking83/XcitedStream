@@ -1281,6 +1281,15 @@ void UiManager::feedAndroidTouch(float x, float y, bool down) {
     io.AddMouseButtonEvent(0, down);
 }
 
+void UiManager::setAndroidTouchPointers(const std::vector<TouchPointer>& physicalPointers) {
+    activeTouchPointers_.clear();
+    const float inv = (androidLogicalScale_ > 0.1f) ? (1.0f / androidLogicalScale_) : 1.0f;
+    activeTouchPointers_.reserve(physicalPointers.size());
+    for (const auto& p : physicalPointers) {
+        activeTouchPointers_.push_back(TouchPointer{ p.id, p.x * inv, p.y * inv });
+    }
+}
+
 void UiManager::feedAndroidGamepadNav(const GamepadState& gp) {
     if (!initialized_) return;
     ImGuiIO& io = ImGui::GetIO();
@@ -1514,8 +1523,18 @@ void UiManager::render(AppConfig& config, UiViewState& viewState, const UiCallba
     ImGui::NewFrame();
 
     if (!isStreaming) {
+        viewState.virtualGamepadActive = false;
+        viewState.virtualGamepadState = GamepadState{};
+#ifdef __ANDROID__
+        leftStickPointerId_ = -1;
+        rightStickPointerId_ = -1;
+        prevVirtualButtonMask_ = 0;
+#endif
         renderLauncher(config, viewState, callbacks);
     } else {
+#ifdef __ANDROID__
+        renderAndroidInStreamOverlays(config, viewState, callbacks);
+#endif
         if (config.showPerfHud) {
             renderPerfHud(config, viewState);
         }
@@ -3297,6 +3316,63 @@ void UiManager::renderInputSettingsCards(AppConfig& config, bool compact, bool& 
     ImGui::PopStyleColor();
     ImGui::Spacing();
 
+#ifdef __ANDROID__
+    // Card 2 (Android): Foldable Tabletop Mode & Multi-Touch Virtual Gamepad
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, kColCard);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(compact ? 14.0f : 20.0f, compact ? 12.0f : 16.0f));
+    ImGui::BeginChild("##card_fold_touch", ImVec2(0.0f, 0.0f),
+                      ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding);
+    {
+        ImGui::PushFont(fontSemibold_);
+        ImGui::TextColored(kColEmeraldHi, "Foldable Tabletop & Touch Controls");
+        ImGui::PopFont();
+        drawHairlineDivider();
+
+        ImGui::PushFont(fontSmall_);
+        ImGui::TextColored(kColTextMuted, "Virtual Xbox Touch Gamepad");
+        ImGui::PopFont();
+        const char* touchModes[] = { "Auto", "Always On", "Off" };
+        int tmIdx = std::clamp(static_cast<int>(config.input.touchControlsMode), 0, 2);
+        if (fluentSegmentedControl("##touch_gp_mode", &tmIdx, touchModes, 3, 0.0f, 36.0f * uiScale_, true)) {
+            config.input.touchControlsMode = static_cast<TouchControlsMode>(tmIdx);
+            changed = true;
+        }
+        ImGui::Spacing();
+
+        const float opSliderW = stackSliders ? ImGui::GetContentRegionAvail().x : std::min(300.0f, ImGui::GetContentRegionAvail().x * 0.52f);
+        const float opY = ImGui::GetCursorPosY();
+        ImGui::PushFont(fontSemibold_);
+        ImGui::TextUnformatted("Touch Overlay Opacity");
+        ImGui::PopFont();
+        if (!stackSliders) {
+            ImGui::SameLine();
+            ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - opSliderW, opY));
+        }
+        int opPct = static_cast<int>(std::lround(std::clamp(config.input.touchControlsOpacity, 0.20f, 0.90f) * 100.0f));
+        if (fluentSliderInt("##touch_op", &opPct, 20, 90, "%d%%", opSliderW)) {
+            config.input.touchControlsOpacity = static_cast<float>(opPct) / 100.0f;
+            changed = true;
+        }
+
+        drawHairlineDivider();
+        toggleRow("##touch_haptics", "Touch Button Haptics",
+                  "Subtle tactile click vibration when pressing virtual Xbox controls.",
+                  &config.input.touchControlsHaptics);
+        drawHairlineDivider();
+        toggleRow("##fold_tabletop", "Foldable Tabletop Split Mode",
+                  "When half-folded horizontally (e.g. Pixel Fold), streams 16:9 video above the hinge and puts controls below.",
+                  &config.enableFoldableTabletop);
+        drawHairlineDivider();
+        toggleRow("##fold_companion", "Companion Deck w/ Paired Controller",
+                  "Shows live telemetry & 1-tap quick controls on the bottom half when a Bluetooth/USB controller is connected.",
+                  &config.tabletopPreferCompanionWithGamepad);
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor();
+    ImGui::Spacing();
+#endif
+
     if (!(compact && handheldMode_)) {
         // Card 2: Keyboard & Mouse
         ImGui::PushStyleColor(ImGuiCol_ChildBg, kColCard);
@@ -3525,6 +3601,10 @@ void UiManager::renderCaptureAppSettingsCards(AppConfig& config, UiViewState& vi
         }
         drawHairlineDivider();
 #endif
+        toggleRow("##auto_tune_startup", "Auto-Tune Optimal Settings on First Launch",
+                  "Automatically probes your console, GPU, display & network on first run to apply optimal settings.",
+                  &config.autoTuneOnStartup);
+        drawHairlineDivider();
         toggleRow("##start_fs", "Start in Borderless Fullscreen", "Launch directly into full-screen mode.", &config.startFullscreen);
 #ifdef _WIN32
         drawHairlineDivider();
@@ -4297,5 +4377,666 @@ void UiManager::renderToast(UiViewState& viewState) {
         viewState.toastExpireTimeSec = 0.0;
     }
 }
+
+#ifdef __ANDROID__
+// ============================================================================
+// Android Foldable Tabletop Split Deck & Multi-Touch Virtual Xbox Controller
+// ============================================================================
+void UiManager::renderAndroidInStreamOverlays(AppConfig& config, UiViewState& viewState, const UiCallbacks& callbacks) {
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    const float invScale = (androidLogicalScale_ > 0.1f) ? (1.0f / androidLogicalScale_) : 1.0f;
+
+    const bool isTabletop =
+        config.enableFoldableTabletop &&
+        viewState.foldState.posture == FoldPosture::Tabletop &&
+        viewState.foldState.hingeTop >= 120 &&
+        viewState.foldState.hingeBottom < static_cast<int>(androidViewportH_) - 120;
+
+    if (isTabletop) {
+        const float deckTopY = static_cast<float>(viewState.foldState.hingeBottom) * invScale;
+        renderFoldableTabletopDeck(config, viewState, callbacks, deckTopY);
+        return;
+    }
+
+    // Flat phone / unfolded 8" tablet mode
+    const bool showTouchPad =
+        !viewState.showInStreamDrawer &&
+        (config.input.touchControlsMode == TouchControlsMode::AlwaysOn ||
+         (config.input.touchControlsMode == TouchControlsMode::Auto && viewState.connectedGamepads == 0));
+
+    if (showTouchPad) {
+        renderAndroidTouchGamepad(config, viewState, callbacks, 0.0f, vp->Size.y, false);
+    } else {
+        viewState.virtualGamepadActive = false;
+        viewState.virtualGamepadState = GamepadState{};
+        leftStickPointerId_ = -1;
+        rightStickPointerId_ = -1;
+        prevVirtualButtonMask_ = 0;
+
+        // Subtle top-center floating menu pill so touch users can always summon Stream Controls
+        if (!viewState.showInStreamDrawer) {
+            ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + vp->Size.x * 0.5f, vp->Pos.y + 30.0f),
+                                    ImGuiCond_Always, ImVec2(0.5f, 0.0f));
+            ImGui::SetNextWindowBgAlpha(0.58f);
+            constexpr ImGuiWindowFlags kPillFlags =
+                ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav;
+            ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.055f, 0.075f, 0.102f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 1.0f, 1.0f, 0.14f));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 16.0f);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 4.0f));
+            if (ImGui::Begin("##FloatingOverlayPill", nullptr, kPillFlags)) {
+                ImGui::PushFont(fontSmall_);
+                if (fluentSecondaryButton("Controls", ImVec2(82.0f, 26.0f))) {
+                    viewState.showInStreamDrawer = true;
+                }
+                ImGui::PopFont();
+            }
+            ImGui::End();
+            ImGui::PopStyleVar(2);
+            ImGui::PopStyleColor(2);
+        }
+    }
+}
+
+void UiManager::renderFoldableTabletopDeck(AppConfig& config,
+                                           UiViewState& viewState,
+                                           const UiCallbacks& callbacks,
+                                           float deckTopY) {
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    const float deckH = std::max(140.0f, vp->Size.y - deckTopY);
+
+    // Choose default lower-half experience:
+    //  - No physical controller paired -> Dedicated Virtual Xbox Touch Controller (Nintendo DS / GBA SP feel!)
+    //  - Physical Bluetooth/USB controller paired -> Rich Tabletop Companion Deck (telemetry + 1-tap controls)
+    //  - User can flip between both anytime via the header switcher!
+    bool useTouchPad = false;
+    if (viewState.tabletopOverrideSet) {
+        useTouchPad = viewState.tabletopPreferTouchOverride;
+    } else if (config.input.touchControlsMode == TouchControlsMode::AlwaysOn) {
+        useTouchPad = true;
+    } else if (config.input.touchControlsMode == TouchControlsMode::Off) {
+        useTouchPad = false;
+    } else {
+        useTouchPad = !(viewState.connectedGamepads > 0 && config.tabletopPreferCompanionWithGamepad);
+    }
+
+    const float headerH = 44.0f;
+
+    // Dedicated OLED bottom deck backdrop + glowing emerald hinge hairline + mode switcher bar
+    ImGui::SetNextWindowPos(ImVec2(vp->Pos.x, vp->Pos.y + deckTopY), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(vp->Size.x, useTouchPad ? headerH : deckH), ImGuiCond_Always);
+    ImGui::SetNextWindowBgAlpha(1.0f);
+
+    constexpr ImGuiWindowFlags kDeckFlags =
+        ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+        ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
+        ImGuiWindowFlags_NoBringToFrontOnFocus;
+
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, kColBg);
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.133f, 0.820f, 0.392f, 0.30f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 8.0f));
+
+    bool configChanged = false;
+    if (ImGui::Begin("##FoldTabletopDeck", nullptr, kDeckFlags)) {
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const ImVec2 winPos = ImGui::GetWindowPos();
+        const ImVec2 winSz = ImGui::GetWindowSize();
+        // Subtle glowing emerald hinge accent line
+        dl->AddRectFilledMultiColor(
+            ImVec2(winPos.x, winPos.y),
+            ImVec2(winPos.x + winSz.x, winPos.y + 2.5f),
+            toU32(kColEmerald, 0.15f), toU32(kColEmeraldHi, 0.75f),
+            toU32(kColEmeraldHi, 0.75f), toU32(kColEmerald, 0.15f));
+
+        // Top Deck Bar: Tabletop Badge | Live Telemetry | Mode Switcher | Overlay Button
+        ImGui::PushFont(fontSmall_);
+        const ImVec4 badgeBd(0.133f, 0.820f, 0.392f, 0.45f);
+        drawPillBadge("TABLETOP", kColEmeraldTint, kColEmeraldHi, &badgeBd);
+
+        const auto& s = viewState.stats;
+        if (winSz.x >= 520.0f) {
+            ImGui::SameLine(0.0f, 10.0f);
+            ImGui::PushFont(fontMono_);
+            ImGui::TextColored(kColTextMuted, "%.0f FPS · %.1f Mbps · %.0fms RTT", s.fps, s.bitrateMbps, s.rttMs);
+            ImGui::PopFont();
+        }
+
+        const float menuBtnW = 86.0f;
+        const float switchW = 196.0f;
+        const float rightX = std::max(110.0f, winSz.x - (menuBtnW + switchW + 24.0f));
+        ImGui::SameLine(rightX);
+        int deckMode = useTouchPad ? 0 : 1;
+        const char* modeLabels[] = { "Touch Pad", "Companion" };
+        if (fluentSegmentedControl("##tt_mode", &deckMode, modeLabels, 2, switchW, 28.0f, true)) {
+            viewState.tabletopOverrideSet = true;
+            viewState.tabletopPreferTouchOverride = (deckMode == 0);
+            useTouchPad = (deckMode == 0);
+        }
+        ImGui::SameLine(0.0f, 8.0f);
+        if (fluentSecondaryButton("Menu", ImVec2(menuBtnW, 28.0f))) {
+            viewState.showInStreamDrawer = !viewState.showInStreamDrawer;
+        }
+        ImGui::PopFont();
+
+        if (!useTouchPad) {
+            drawHairlineDivider();
+            const float bodyAvailW = ImGui::GetContentRegionAvail().x;
+            const float bodyAvailH = ImGui::GetContentRegionAvail().y;
+            const bool twoCol = (bodyAvailW >= 540.0f);
+            const float colGap = 12.0f;
+            const float leftW = twoCol ? (bodyAvailW - colGap) * 0.48f : bodyAvailW;
+            const float rightW = twoCol ? (bodyAvailW - colGap - leftW) : bodyAvailW;
+
+            // Left Column: Live Stream Telemetry Sparkline + Cinema Color Controls
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, kColCard);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 12.0f));
+            ImGui::BeginChild("##TTTelemetry", ImVec2(leftW, twoCol ? bodyAvailH : 0.0f),
+                              ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding |
+                                  (twoCol ? ImGuiChildFlags_None : ImGuiChildFlags_AutoResizeY));
+            {
+                ImGui::PushFont(fontSemibold_);
+                ImGui::TextColored(kColEmeraldHi, "Stream Telemetry");
+                ImGui::PopFont();
+                ImGui::SameLine(0.0f, 8.0f);
+                ImGui::PushFont(fontSmall_);
+                const char* hwLabel = !s.hardwareDecoderName.empty() ? s.hardwareDecoderName.c_str() : "MEDIACODEC";
+                drawPillBadge(hwLabel, kColEmeraldTint, kColEmeraldHi);
+                ImGui::PopFont();
+
+                ImGui::PushFont(fontMono_);
+                ImGui::TextColored(kColTextPrimary, "%.1f FPS  ·  %ux%u  ·  %.1f Mbps",
+                                   s.fps, s.videoWidth, s.videoHeight, s.bitrateMbps);
+                ImGui::TextColored(kColTextMuted, "DEC %.2fms · REN %.2fms · RTT %.1fms · LOSS %.2f%%",
+                                   s.decodeTimeMs, s.renderTimeMs, s.rttMs, s.packetLossPct);
+                ImGui::PopFont();
+
+                // Large live bitrate sparkline
+                const float spW = ImGui::GetContentRegionAvail().x;
+                const float spH = 44.0f;
+                const ImVec2 p0 = ImGui::GetCursorScreenPos();
+                ImGui::Dummy(ImVec2(spW, spH));
+                ImDrawList* sdl = ImGui::GetWindowDrawList();
+                sdl->AddRectFilled(p0, ImVec2(p0.x + spW, p0.y + spH), toU32(kColSurface), 6.0f);
+                if (historyCount_ >= 2) {
+                    float maxVal = 10.0f;
+                    for (size_t k = 0; k < historyCount_; ++k) {
+                        const size_t idx = (historyHead_ + kSparklineSamples - historyCount_ + k) % kSparklineSamples;
+                        maxVal = std::max(maxVal, bitrateHistory_[idx]);
+                    }
+                    ImVec2 pts[kSparklineSamples];
+                    for (size_t k = 0; k < historyCount_; ++k) {
+                        const size_t idx = (historyHead_ + kSparklineSamples - historyCount_ + k) % kSparklineSamples;
+                        const float x = p0.x + 4.0f + (spW - 8.0f) * (static_cast<float>(k) / static_cast<float>(historyCount_ - 1));
+                        const float norm = std::clamp(bitrateHistory_[idx] / maxVal, 0.0f, 1.0f);
+                        const float y = p0.y + spH - 4.0f - norm * (spH - 10.0f);
+                        pts[k] = ImVec2(x, y);
+                    }
+                    for (size_t k = 0; k < historyCount_; ++k) {
+                        sdl->AddLine(ImVec2(pts[k].x, p0.y + spH - 4.0f), pts[k],
+                                     ImGui::GetColorU32(ImVec4(0.133f, 0.820f, 0.392f, 0.22f)), 1.5f);
+                    }
+                    sdl->AddPolyline(pts, static_cast<int>(historyCount_), toU32(kColEmeraldHi), 0, 2.0f);
+                }
+
+                ImGui::Spacing();
+                ImGui::PushFont(fontSmall_);
+                ImGui::TextColored(kColTextMuted, "OLED Cinema Color Grade");
+                ImGui::PopFont();
+                const float gGap = 6.0f;
+                const float gBtnW = (ImGui::GetContentRegionAvail().x - gGap * 2.0f) / 3.0f;
+                if (fluentSecondaryButton("Neutral", ImVec2(gBtnW, 30.0f))) {
+                    config.video.vibrance = 0.0f;
+                    config.video.contrastBoost = 0.0f;
+                    config.video.theaterAmbientGlow = false;
+                    configChanged = true;
+                }
+                ImGui::SameLine(0.0f, gGap);
+                if (fluentSecondaryButton("OLED Punch", ImVec2(gBtnW, 30.0f))) {
+                    config.video.vibrance = 0.14f;
+                    config.video.contrastBoost = 0.08f;
+                    config.video.theaterAmbientGlow = true;
+                    configChanged = true;
+                }
+                ImGui::SameLine(0.0f, gGap);
+                if (fluentSecondaryButton("Vivid", ImVec2(gBtnW, 30.0f))) {
+                    config.video.vibrance = 0.28f;
+                    config.video.contrastBoost = 0.14f;
+                    config.video.theaterAmbientGlow = true;
+                    configChanged = true;
+                }
+            }
+            ImGui::EndChild();
+            ImGui::PopStyleVar();
+            ImGui::PopStyleColor();
+
+            if (twoCol) {
+                ImGui::SameLine(0.0f, colGap);
+            } else {
+                ImGui::Spacing();
+            }
+
+            // Right Column: 3x2 Quick Action Deck
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, kColCard);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 12.0f));
+            ImGui::BeginChild("##TTActions", ImVec2(rightW, twoCol ? bodyAvailH : 0.0f),
+                              ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding |
+                                  (twoCol ? ImGuiChildFlags_None : ImGuiChildFlags_AutoResizeY));
+            {
+                const float gap = 8.0f;
+                const float tW = (ImGui::GetContentRegionAvail().x - gap * 2.0f) / 3.0f;
+                const float tH = std::clamp((ImGui::GetContentRegionAvail().y - gap) * 0.48f, 64.0f, 96.0f);
+
+                if (fluentQuickTile("##tt_guide", drawIconGuide, "Xbox Guide", "Home",
+                                    ImVec2(tW, tH), true, false, fontSmall_)) {
+                    if (callbacks.onSendGuideButton) callbacks.onSendGuideButton();
+                }
+                ImGui::SameLine(0.0f, gap);
+                if (fluentQuickTile("##tt_hud", drawIconHud, "Perf HUD", config.showPerfHud ? "On" : "Off",
+                                    ImVec2(tW, tH), config.showPerfHud, false, fontSmall_)) {
+                    config.showPerfHud = !config.showPerfHud;
+                    configChanged = true;
+                }
+                ImGui::SameLine(0.0f, gap);
+                if (fluentQuickTile("##tt_disc", drawIconPower, "End Stream", "Exit",
+                                    ImVec2(tW, tH), false, true, fontSmall_)) {
+                    if (callbacks.onDisconnect) callbacks.onDisconnect();
+                }
+
+                ImGui::Dummy(ImVec2(0.0f, gap * 0.5f));
+                if (fluentQuickTile("##tt_kf", drawIconKeyframe, "Keyframe", "Refresh",
+                                    ImVec2(tW, tH), false, false, fontSmall_)) {
+                    if (callbacks.onRequestKeyframe) callbacks.onRequestKeyframe();
+                }
+                ImGui::SameLine(0.0f, gap);
+                if (fluentQuickTile("##tt_mic", drawIconMic, config.audio.micMuted ? "Unmute" : "Mute Mic",
+                                    config.audio.micEnabled ? "Active" : "Off",
+                                    ImVec2(tW, tH), !config.audio.micMuted && config.audio.micEnabled, false, fontSmall_)) {
+                    if (!config.audio.micEnabled) {
+                        config.audio.micEnabled = true;
+                        config.audio.micMuted = false;
+                    } else {
+                        config.audio.micMuted = !config.audio.micMuted;
+                    }
+                    configChanged = true;
+                }
+                ImGui::SameLine(0.0f, gap);
+                if (fluentQuickTile("##tt_amb", drawIconFullscreen, "Ambilight",
+                                    config.video.theaterAmbientGlow ? "On" : "Off",
+                                    ImVec2(tW, tH), config.video.theaterAmbientGlow, false, fontSmall_)) {
+                    config.video.theaterAmbientGlow = !config.video.theaterAmbientGlow;
+                    configChanged = true;
+                }
+            }
+            ImGui::EndChild();
+            ImGui::PopStyleVar();
+            ImGui::PopStyleColor();
+        }
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(3);
+    ImGui::PopStyleColor(2);
+
+    if (configChanged && callbacks.onConfigChanged) {
+        callbacks.onConfigChanged();
+    }
+
+    if (useTouchPad && !viewState.showInStreamDrawer) {
+        renderAndroidTouchGamepad(config, viewState, callbacks, deckTopY + headerH, vp->Size.y, true);
+    } else {
+        viewState.virtualGamepadActive = false;
+        viewState.virtualGamepadState = GamepadState{};
+        leftStickPointerId_ = -1;
+        rightStickPointerId_ = -1;
+        prevVirtualButtonMask_ = 0;
+    }
+}
+
+void UiManager::renderAndroidTouchGamepad(const AppConfig& config,
+                                          UiViewState& viewState,
+                                          const UiCallbacks& callbacks,
+                                          float regionTopY,
+                                          float regionBottomY,
+                                          bool solidBackdrop) {
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    const float w = vp->Size.x;
+    const float h = std::max(120.0f, regionBottomY - regionTopY);
+    const float alpha = solidBackdrop ? 0.92f : std::clamp(config.input.touchControlsOpacity, 0.20f, 0.90f);
+
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    if (solidBackdrop) {
+        dl->AddRectFilled(ImVec2(0.0f, regionTopY), ImVec2(w, regionBottomY), toU32(kColBg));
+    }
+
+    // Proportional ergonomic layout that adapts cleanly to cover landscape, 8" flat, and Tabletop bottom half
+    const float minSide = std::min(w * 0.50f, h);
+    const float stickR = std::clamp(minSide * 0.22f, 38.0f, 64.0f);
+    const float knobR = stickR * 0.44f;
+    const float btnR = std::clamp(minSide * 0.088f, 19.0f, 28.0f);
+    const float dpadR = std::clamp(minSide * 0.165f, 32.0f, 52.0f);
+    const float padX = std::clamp(w * 0.045f, 14.0f, 34.0f);
+    const float padY = std::clamp(h * 0.06f, 10.0f, 26.0f);
+
+    const bool wide = (w >= 480.0f);
+    const float topRowY = regionTopY + padY + 18.0f;
+    const float shoulderW = std::clamp(w * 0.125f, 52.0f, 84.0f);
+    const float shoulderH = 30.0f;
+
+    // Trigger & Bumper rectangles
+    const ImVec2 ltMin(padX, topRowY);
+    const ImVec2 ltMax(padX + shoulderW, topRowY + shoulderH);
+    const ImVec2 lbMin(padX + shoulderW + 10.0f, topRowY);
+    const ImVec2 lbMax(padX + shoulderW * 2.0f + 10.0f, topRowY + shoulderH);
+
+    const ImVec2 rtMax(w - padX, topRowY + shoulderH);
+    const ImVec2 rtMin(rtMax.x - shoulderW, topRowY);
+    const ImVec2 rbMax(rtMin.x - 10.0f, topRowY + shoulderH);
+    const ImVec2 rbMin(rbMax.x - shoulderW, topRowY);
+
+    // Dual thumbsticks + D-Pad + ABXY centers
+    const ImVec2 lsCenter(padX + stickR + 8.0f,
+                          wide ? (regionTopY + h * 0.50f) : (regionBottomY - stickR - padY - 12.0f));
+    const ImVec2 dpadCenter(wide ? (lsCenter.x + stickR + dpadR + 14.0f) : (padX + dpadR + 8.0f),
+                            wide ? (regionBottomY - dpadR - padY - 4.0f) : (lsCenter.y - stickR - dpadR - 14.0f));
+
+    const float abxySpread = btnR * 2.15f;
+    const ImVec2 abxyCenter(w - padX - abxySpread - btnR - 4.0f,
+                            wide ? (regionTopY + h * 0.47f) : (regionBottomY - abxySpread - btnR - padY - 10.0f));
+    const ImVec2 rsCenter(wide ? (abxyCenter.x - abxySpread - stickR - 6.0f) : (w - padX - stickR - 8.0f),
+                          wide ? (regionBottomY - stickR - padY - 4.0f) : (abxyCenter.y - abxySpread - stickR - 16.0f));
+
+    const ImVec2 posA(abxyCenter.x, abxyCenter.y + abxySpread);
+    const ImVec2 posB(abxyCenter.x + abxySpread, abxyCenter.y);
+    const ImVec2 posX(abxyCenter.x - abxySpread, abxyCenter.y);
+    const ImVec2 posY(abxyCenter.x, abxyCenter.y - abxySpread);
+
+    // Center micro buttons (View | Guide | Menu | Overlay)
+    const float centerY = solidBackdrop ? (regionTopY + 26.0f) : (regionTopY + padY + 32.0f);
+    const float cx = w * 0.5f;
+    const ImVec2 viewPos(cx - 64.0f, centerY);
+    const ImVec2 guidePos(cx, centerY);
+    const ImVec2 menuPos(cx + 64.0f, centerY);
+    const float microR = 17.0f;
+
+    // L3 / R3 click pills
+    const ImVec2 l3Pos(lsCenter.x, lsCenter.y + stickR + 18.0f);
+    const ImVec2 r3Pos(rsCenter.x, rsCenter.y + stickR + 18.0f);
+    const float clickR = 14.0f;
+
+    // Floating Drawer Menu trigger in flat mode
+    const ImVec2 drawerBtnMin(cx - 42.0f, regionBottomY - 34.0f);
+    const ImVec2 drawerBtnMax(cx + 42.0f, regionBottomY - 8.0f);
+
+    // Evaluate multi-touch pointers
+    GamepadState gs{};
+    gs.index = 0;
+    gs.connected = true;
+
+    auto pointerStillDown = [&](int id, float& outX, float& outY) -> bool {
+        if (id < 0) return false;
+        for (const auto& p : activeTouchPointers_) {
+            if (p.id == id) {
+                outX = p.x;
+                outY = p.y;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    auto distSq = [](float ax, float ay, float bx, float by) {
+        const float dx = ax - bx;
+        const float dy = ay - by;
+        return dx * dx + dy * dy;
+    };
+
+    auto inRect = [](float px, float py, ImVec2 rMin, ImVec2 rMax) {
+        return px >= rMin.x && px <= rMax.x && py >= rMin.y && py <= rMax.y;
+    };
+
+    // Maintain locked stick pointer IDs first
+    float lsPx = 0.0f, lsPy = 0.0f;
+    if (!pointerStillDown(leftStickPointerId_, lsPx, lsPy)) {
+        leftStickPointerId_ = -1;
+    }
+    float rsPx = 0.0f, rsPy = 0.0f;
+    if (!pointerStillDown(rightStickPointerId_, rsPx, rsPy)) {
+        rightStickPointerId_ = -1;
+    }
+
+    // Assign free pointers to sticks or buttons
+    bool drawerTapped = false;
+    for (const auto& p : activeTouchPointers_) {
+        if (p.y < regionTopY) continue;
+        if (p.id == leftStickPointerId_ || p.id == rightStickPointerId_) continue;
+
+        if (leftStickPointerId_ < 0 && distSq(p.x, p.y, lsCenter.x, lsCenter.y) <= (stickR * 1.25f) * (stickR * 1.25f)) {
+            leftStickPointerId_ = p.id;
+            leftStickOriginX_ = lsCenter.x;
+            leftStickOriginY_ = lsCenter.y;
+            lsPx = p.x;
+            lsPy = p.y;
+            continue;
+        }
+        if (rightStickPointerId_ < 0 && distSq(p.x, p.y, rsCenter.x, rsCenter.y) <= (stickR * 1.25f) * (stickR * 1.25f)) {
+            rightStickPointerId_ = p.id;
+            rightStickOriginX_ = rsCenter.x;
+            rightStickOriginY_ = rsCenter.y;
+            rsPx = p.x;
+            rsPy = p.y;
+            continue;
+        }
+
+        // Shoulders & Triggers
+        if (inRect(p.x, p.y, ltMin, ltMax)) gs.leftTrigger = 1.0f;
+        if (inRect(p.x, p.y, lbMin, lbMax)) gs.leftShoulder = true;
+        if (inRect(p.x, p.y, rtMin, rtMax)) gs.rightTrigger = 1.0f;
+        if (inRect(p.x, p.y, rbMin, rbMax)) gs.rightShoulder = true;
+
+        // ABXY diamond
+        const float hitR = btnR * 1.25f;
+        if (distSq(p.x, p.y, posA.x, posA.y) <= hitR * hitR) gs.a = true;
+        if (distSq(p.x, p.y, posB.x, posB.y) <= hitR * hitR) gs.b = true;
+        if (distSq(p.x, p.y, posX.x, posX.y) <= hitR * hitR) gs.x = true;
+        if (distSq(p.x, p.y, posY.x, posY.y) <= hitR * hitR) gs.y = true;
+
+        // D-Pad (supports smooth 8-way diagonals!)
+        const float ddx = p.x - dpadCenter.x;
+        const float ddy = p.y - dpadCenter.y;
+        const float dLen = std::sqrt(ddx * ddx + ddy * ddy);
+        if (dLen <= dpadR * 1.25f && dLen >= dpadR * 0.18f) {
+            if (ddx < -dpadR * 0.25f) gs.dpadLeft = true;
+            if (ddx >  dpadR * 0.25f) gs.dpadRight = true;
+            if (ddy < -dpadR * 0.25f) gs.dpadUp = true;
+            if (ddy >  dpadR * 0.25f) gs.dpadDown = true;
+        }
+
+        // Center micro buttons
+        if (distSq(p.x, p.y, viewPos.x, viewPos.y) <= (microR * 1.3f) * (microR * 1.3f)) gs.view = true;
+        if (distSq(p.x, p.y, guidePos.x, guidePos.y) <= (microR * 1.3f) * (microR * 1.3f)) gs.nexus = true;
+        if (distSq(p.x, p.y, menuPos.x, menuPos.y) <= (microR * 1.3f) * (microR * 1.3f)) gs.menu = true;
+
+        // L3 / R3
+        if (l3Pos.y + clickR <= regionBottomY && distSq(p.x, p.y, l3Pos.x, l3Pos.y) <= (clickR * 1.35f) * (clickR * 1.35f)) {
+            gs.leftThumb = true;
+        }
+        if (r3Pos.y + clickR <= regionBottomY && distSq(p.x, p.y, r3Pos.x, r3Pos.y) <= (clickR * 1.35f) * (clickR * 1.35f)) {
+            gs.rightThumb = true;
+        }
+
+        // Flat mode bottom-center overlay drawer button
+        if (!solidBackdrop && inRect(p.x, p.y, drawerBtnMin, drawerBtnMax)) {
+            drawerTapped = true;
+        }
+    }
+
+    // Compute normalized analog stick vectors (Xbox Y is +1 up)
+    ImVec2 lsKnob = lsCenter;
+    if (leftStickPointerId_ >= 0) {
+        float dx = lsPx - leftStickOriginX_;
+        float dy = lsPy - leftStickOriginY_;
+        const float len = std::sqrt(dx * dx + dy * dy);
+        if (len > stickR) {
+            dx = (dx / len) * stickR;
+            dy = (dy / len) * stickR;
+        }
+        lsKnob = ImVec2(lsCenter.x + dx, lsCenter.y + dy);
+        gs.leftThumbX = std::clamp(dx / stickR, -1.0f, 1.0f);
+        gs.leftThumbY = std::clamp(-dy / stickR, -1.0f, 1.0f);
+    }
+
+    ImVec2 rsKnob = rsCenter;
+    if (rightStickPointerId_ >= 0) {
+        float dx = rsPx - rightStickOriginX_;
+        float dy = rsPy - rightStickOriginY_;
+        const float len = std::sqrt(dx * dx + dy * dy);
+        if (len > stickR) {
+            dx = (dx / len) * stickR;
+            dy = (dy / len) * stickR;
+        }
+        rsKnob = ImVec2(rsCenter.x + dx, rsCenter.y + dy);
+        gs.rightThumbX = std::clamp(dx / stickR, -1.0f, 1.0f);
+        gs.rightThumbY = std::clamp(-dy / stickR, -1.0f, 1.0f);
+    }
+
+    // Subtle Android haptic click on rising edge of virtual buttons
+    uint32_t mask = 0;
+    if (gs.a) mask |= (1u << 0);
+    if (gs.b) mask |= (1u << 1);
+    if (gs.x) mask |= (1u << 2);
+    if (gs.y) mask |= (1u << 3);
+    if (gs.leftShoulder) mask |= (1u << 4);
+    if (gs.rightShoulder) mask |= (1u << 5);
+    if (gs.leftTrigger > 0.5f) mask |= (1u << 6);
+    if (gs.rightTrigger > 0.5f) mask |= (1u << 7);
+    if (gs.dpadUp) mask |= (1u << 8);
+    if (gs.dpadDown) mask |= (1u << 9);
+    if (gs.dpadLeft) mask |= (1u << 10);
+    if (gs.dpadRight) mask |= (1u << 11);
+    if (gs.view) mask |= (1u << 12);
+    if (gs.menu) mask |= (1u << 13);
+    if (gs.nexus) mask |= (1u << 14);
+    if (gs.leftThumb) mask |= (1u << 15);
+    if (gs.rightThumb) mask |= (1u << 16);
+    if (drawerTapped) mask |= (1u << 17);
+
+    const uint32_t newlyPressed = mask & ~prevVirtualButtonMask_;
+    if (newlyPressed != 0 && config.input.touchControlsHaptics) {
+        const bool heavy = (newlyPressed & ((1u << 6) | (1u << 7) | (1u << 14))) != 0;
+        androidTriggerHapticTick(heavy);
+    }
+    if ((newlyPressed & (1u << 17)) != 0) {
+        viewState.showInStreamDrawer = true;
+    }
+    if ((newlyPressed & (1u << 14)) != 0 && callbacks.onSendGuideButton) {
+        callbacks.onSendGuideButton();
+    }
+    prevVirtualButtonMask_ = mask;
+
+    viewState.virtualGamepadActive = true;
+    viewState.virtualGamepadState = gs;
+
+    // ---- Draw Crisp Fluent Dark Translucent Virtual Xbox Controller ----
+    auto drawPill = [&](ImVec2 rMin, ImVec2 rMax, const char* label, bool active) {
+        const ImVec4 fill = active ? ImVec4(0.086f, 0.639f, 0.290f, alpha * 0.85f)
+                                   : ImVec4(0.08f, 0.11f, 0.15f, alpha * 0.72f);
+        const ImVec4 border = active ? ImVec4(0.133f, 0.820f, 0.392f, alpha)
+                                     : ImVec4(1.0f, 1.0f, 1.0f, alpha * 0.26f);
+        dl->AddRectFilled(rMin, rMax, ImGui::GetColorU32(fill), 12.0f);
+        dl->AddRect(rMin, rMax, ImGui::GetColorU32(border), 12.0f, 0, active ? 2.0f : 1.2f);
+        ImGui::PushFont(fontSemibold_);
+        const ImVec2 ts = ImGui::CalcTextSize(label);
+        dl->AddText(ImVec2((rMin.x + rMax.x - ts.x) * 0.5f, (rMin.y + rMax.y - ts.y) * 0.5f),
+                    ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, std::min(1.0f, alpha + 0.25f))), label);
+        ImGui::PopFont();
+    };
+
+    auto drawCircleBtn = [&](ImVec2 center, float r, const char* label, ImVec4 accent, bool active) {
+        const ImVec4 fill = active
+                                ? ImVec4(accent.x, accent.y, accent.z, std::min(1.0f, alpha * 0.88f))
+                                : ImVec4(0.08f, 0.11f, 0.15f, alpha * 0.72f);
+        const ImVec4 border = ImVec4(accent.x, accent.y, accent.z, active ? 1.0f : alpha * 0.78f);
+        dl->AddCircleFilled(center, r, ImGui::GetColorU32(fill), 28);
+        dl->AddCircle(center, r, ImGui::GetColorU32(border), 28, active ? 2.4f : 1.5f);
+        ImGui::PushFont(r >= 18.0f ? fontSemibold_ : fontSmall_);
+        const ImVec2 ts = ImGui::CalcTextSize(label);
+        dl->AddText(ImVec2(center.x - ts.x * 0.5f, center.y - ts.y * 0.5f),
+                    ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, std::min(1.0f, alpha + 0.30f))), label);
+        ImGui::PopFont();
+    };
+
+    auto drawStick = [&](ImVec2 center, ImVec2 knob, const char* tag, bool engaged) {
+        dl->AddCircleFilled(center, stickR, ImGui::GetColorU32(ImVec4(0.06f, 0.085f, 0.12f, alpha * 0.55f)), 36);
+        dl->AddCircle(center, stickR,
+                      ImGui::GetColorU32(engaged ? ImVec4(0.133f, 0.820f, 0.392f, std::min(1.0f, alpha + 0.2f))
+                                                 : ImVec4(1.0f, 1.0f, 1.0f, alpha * 0.25f)),
+                      36, engaged ? 2.0f : 1.3f);
+        dl->AddCircleFilled(knob, knobR,
+                            ImGui::GetColorU32(engaged ? ImVec4(0.10f, 0.65f, 0.31f, std::min(1.0f, alpha + 0.18f))
+                                                       : ImVec4(0.18f, 0.24f, 0.32f, alpha * 0.88f)),
+                            28);
+        dl->AddCircle(knob, knobR, ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, alpha * 0.45f)), 28, 1.4f);
+        ImGui::PushFont(fontSmall_);
+        const ImVec2 ts = ImGui::CalcTextSize(tag);
+        dl->AddText(ImVec2(knob.x - ts.x * 0.5f, knob.y - ts.y * 0.5f),
+                    ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, std::min(1.0f, alpha + 0.2f))), tag);
+        ImGui::PopFont();
+    };
+
+    // Draw Shoulders & Triggers
+    drawPill(ltMin, ltMax, "LT", gs.leftTrigger > 0.5f);
+    drawPill(lbMin, lbMax, "LB", gs.leftShoulder);
+    drawPill(rtMin, rtMax, "RT", gs.rightTrigger > 0.5f);
+    drawPill(rbMin, rbMax, "RB", gs.rightShoulder);
+
+    // Draw Dual Thumbsticks
+    drawStick(lsCenter, lsKnob, "L", leftStickPointerId_ >= 0);
+    drawStick(rsCenter, rsKnob, "R", rightStickPointerId_ >= 0);
+
+    // Draw D-Pad Cross
+    {
+        const float armW = dpadR * 0.56f;
+        const ImU32 baseCol = ImGui::GetColorU32(ImVec4(0.08f, 0.11f, 0.15f, alpha * 0.72f));
+        const ImU32 hiCol = ImGui::GetColorU32(ImVec4(0.133f, 0.820f, 0.392f, std::min(1.0f, alpha * 0.88f)));
+        const ImU32 bdCol = ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, alpha * 0.28f));
+
+        dl->AddRectFilled(ImVec2(dpadCenter.x - armW * 0.5f, dpadCenter.y - dpadR),
+                          ImVec2(dpadCenter.x + armW * 0.5f, dpadCenter.y - armW * 0.45f), gs.dpadUp ? hiCol : baseCol, 6.0f);
+        dl->AddRectFilled(ImVec2(dpadCenter.x - armW * 0.5f, dpadCenter.y + armW * 0.45f),
+                          ImVec2(dpadCenter.x + armW * 0.5f, dpadCenter.y + dpadR), gs.dpadDown ? hiCol : baseCol, 6.0f);
+        dl->AddRectFilled(ImVec2(dpadCenter.x - dpadR, dpadCenter.y - armW * 0.5f),
+                          ImVec2(dpadCenter.x - armW * 0.45f, dpadCenter.y + armW * 0.5f), gs.dpadLeft ? hiCol : baseCol, 6.0f);
+        dl->AddRectFilled(ImVec2(dpadCenter.x + armW * 0.45f, dpadCenter.y - armW * 0.5f),
+                          ImVec2(dpadCenter.x + dpadR, dpadCenter.y + armW * 0.5f), gs.dpadRight ? hiCol : baseCol, 6.0f);
+        dl->AddCircleFilled(dpadCenter, armW * 0.58f, baseCol, 16);
+        dl->AddCircle(dpadCenter, dpadR, bdCol, 32, 1.1f);
+    }
+
+    // Draw Classic Xbox Color-Coded ABXY Diamond
+    drawCircleBtn(posA, btnR, "A", ImVec4(0.133f, 0.820f, 0.392f, 1.0f), gs.a);
+    drawCircleBtn(posB, btnR, "B", ImVec4(0.937f, 0.267f, 0.267f, 1.0f), gs.b);
+    drawCircleBtn(posX, btnR, "X", ImVec4(0.220f, 0.620f, 0.980f, 1.0f), gs.x);
+    drawCircleBtn(posY, btnR, "Y", ImVec4(0.961f, 0.720f, 0.160f, 1.0f), gs.y);
+
+    // Draw View / Xbox Guide / Menu
+    drawCircleBtn(viewPos, microR, "VW", ImVec4(0.75f, 0.82f, 0.90f, 1.0f), gs.view);
+    drawCircleBtn(guidePos, microR + 3.0f, "X", kColEmeraldHi, gs.nexus);
+    drawCircleBtn(menuPos, microR, "MN", ImVec4(0.75f, 0.82f, 0.90f, 1.0f), gs.menu);
+
+    // Draw L3 / R3 click pills if room allows
+    if (l3Pos.y + clickR <= regionBottomY) {
+        drawCircleBtn(l3Pos, clickR, "L3", ImVec4(0.72f, 0.78f, 0.86f, 1.0f), gs.leftThumb);
+    }
+    if (r3Pos.y + clickR <= regionBottomY) {
+        drawCircleBtn(r3Pos, clickR, "R3", ImVec4(0.72f, 0.78f, 0.86f, 1.0f), gs.rightThumb);
+    }
+
+    if (!solidBackdrop) {
+        drawPill(drawerBtnMin, drawerBtnMax, "Menu", drawerTapped);
+    }
+}
+#endif
 
 } // namespace xcited

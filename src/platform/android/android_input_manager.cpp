@@ -125,6 +125,20 @@ void AndroidInputManager::onMotionAxes(float lx, float ly, float rx, float ry,
     rawState_.dpadDown = (hatY > 0.5f);
 }
 
+void AndroidInputManager::setVirtualGamepadState(const GamepadState& state, bool active) {
+    virtualActive_.store(active, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (active) {
+        virtualState_ = state;
+        virtualState_.index = 0;
+        virtualState_.connected = true;
+    } else {
+        virtualState_ = GamepadState{};
+        virtualState_.index = 0;
+        virtualState_.connected = false;
+    }
+}
+
 float AndroidInputManager::applyStickDeadzone(float v, float dz) {
     const float a = std::fabs(v);
     if (a <= dz) return 0.0f;
@@ -139,19 +153,54 @@ float AndroidInputManager::applyTriggerDeadzone(float v, float dz) {
 
 GamepadState AndroidInputManager::latestGamepadSnapshot() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    GamepadState out = rawState_;
-    out.leftThumbX = applyStickDeadzone(out.leftThumbX, settings_.leftStickDeadzone);
-    out.leftThumbY = applyStickDeadzone(out.leftThumbY, settings_.leftStickDeadzone);
-    out.rightThumbX = applyStickDeadzone(out.rightThumbX, settings_.rightStickDeadzone);
-    out.rightThumbY = applyStickDeadzone(out.rightThumbY, settings_.rightStickDeadzone);
-    out.leftTrigger = applyTriggerDeadzone(out.leftTrigger, settings_.triggerDeadzone);
-    out.rightTrigger = applyTriggerDeadzone(out.rightTrigger, settings_.triggerDeadzone);
+    GamepadState out{};
+    out.index = 0;
+    const bool hasPhys = controllerConnected_.load(std::memory_order_acquire);
+    const bool hasVirt = virtualActive_.load(std::memory_order_acquire);
+    out.connected = hasPhys || hasVirt;
+
+    if (hasPhys) {
+        out = rawState_;
+        out.leftThumbX = applyStickDeadzone(out.leftThumbX, settings_.leftStickDeadzone);
+        out.leftThumbY = applyStickDeadzone(out.leftThumbY, settings_.leftStickDeadzone);
+        out.rightThumbX = applyStickDeadzone(out.rightThumbX, settings_.rightStickDeadzone);
+        out.rightThumbY = applyStickDeadzone(out.rightThumbY, settings_.rightStickDeadzone);
+        out.leftTrigger = applyTriggerDeadzone(out.leftTrigger, settings_.triggerDeadzone);
+        out.rightTrigger = applyTriggerDeadzone(out.rightTrigger, settings_.triggerDeadzone);
+    }
+
+    if (hasVirt) {
+        const auto& v = virtualState_;
+        out.connected = true;
+        out.nexus = out.nexus || v.nexus;
+        out.menu = out.menu || v.menu;
+        out.view = out.view || v.view;
+        out.a = out.a || v.a;
+        out.b = out.b || v.b;
+        out.x = out.x || v.x;
+        out.y = out.y || v.y;
+        out.dpadUp = out.dpadUp || v.dpadUp;
+        out.dpadDown = out.dpadDown || v.dpadDown;
+        out.dpadLeft = out.dpadLeft || v.dpadLeft;
+        out.dpadRight = out.dpadRight || v.dpadRight;
+        out.leftShoulder = out.leftShoulder || v.leftShoulder;
+        out.rightShoulder = out.rightShoulder || v.rightShoulder;
+        out.leftThumb = out.leftThumb || v.leftThumb;
+        out.rightThumb = out.rightThumb || v.rightThumb;
+        if (std::fabs(v.leftThumbX) > std::fabs(out.leftThumbX)) out.leftThumbX = v.leftThumbX;
+        if (std::fabs(v.leftThumbY) > std::fabs(out.leftThumbY)) out.leftThumbY = v.leftThumbY;
+        if (std::fabs(v.rightThumbX) > std::fabs(out.rightThumbX)) out.rightThumbX = v.rightThumbX;
+        if (std::fabs(v.rightThumbY) > std::fabs(out.rightThumbY)) out.rightThumbY = v.rightThumbY;
+        out.leftTrigger = std::max(out.leftTrigger, v.leftTrigger);
+        out.rightTrigger = std::max(out.rightTrigger, v.rightTrigger);
+    }
     return out;
 }
 
 std::vector<GamepadState> AndroidInputManager::pollGamepads() {
     std::vector<GamepadState> out;
-    if (!controllerConnected_.load(std::memory_order_acquire)) {
+    if (!controllerConnected_.load(std::memory_order_acquire) &&
+        !virtualActive_.load(std::memory_order_acquire)) {
         return out;
     }
     out.push_back(latestGamepadSnapshot());

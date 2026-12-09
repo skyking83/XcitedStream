@@ -46,6 +46,27 @@ enum class AspectRatioMode {
     CustomZoom,     // User-adjustable zoom factor
 };
 
+enum class TouchControlsMode {
+    Auto = 0,       // Automatically show touch gamepad when no physical controller is connected
+    AlwaysOn = 1,   // Always show touch gamepad while streaming
+    Off = 2,        // Never show touch gamepad
+};
+
+enum class FoldPosture {
+    Flat = 0,       // Normal phone / flat unfolded tablet
+    Tabletop = 1,   // Half-folded horizontally (top half video, bottom half controls/deck)
+    Book = 2,       // Half-folded vertically
+};
+
+struct FoldState {
+    FoldPosture posture = FoldPosture::Flat;
+    int hingeLeft = 0;
+    int hingeTop = 0;
+    int hingeRight = 0;
+    int hingeBottom = 0;
+    bool isSeparating = false;
+};
+
 struct VideoSettings {
     ResolutionTier resolution = ResolutionTier::Res1440p;
     CodecProfilePreference codecProfile = CodecProfilePreference::H264High;
@@ -95,6 +116,10 @@ struct InputSettings {
     bool enableKbmVirtualGamepad = false;
     bool enableNativeKbm = true;      // For supported xCloud titles
     float mouseSensitivity = 1.0f;
+
+    TouchControlsMode touchControlsMode = TouchControlsMode::Auto;
+    float touchControlsOpacity = 0.60f; // 0.20 .. 0.90
+    bool touchControlsHaptics = true;
 };
 
 struct HotkeySettings {
@@ -129,6 +154,10 @@ struct AppConfig {
     bool minimizeToTray = true;
     bool showPerfHud = true;
     float uiScaleMultiplier = 1.0f;   // Optional user UI zoom multiplier (0.70..1.40, used on Android/mobile)
+    bool autoTuneOnStartup = true;    // Automatically run Auto-Tune once on first launch for optimal hardware defaults
+    bool autoTuneHasRun = false;      // Recorded after initial Auto-Tune so subsequent manual tweaks are preserved
+    bool enableFoldableTabletop = true; // Split video above hinge & deck/gamepad below hinge on half-folded devices
+    bool tabletopPreferCompanionWithGamepad = true; // Show telemetry/quick deck below hinge when physical gamepad is paired
 
     VideoSettings video;
     AudioSettings audio;

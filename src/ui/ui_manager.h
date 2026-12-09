@@ -72,6 +72,13 @@ struct UiViewState {
     AutoTuneReport autoTuneReport;
 
     UpdateStatus updateStatus;
+
+    // Foldable posture & virtual touch gamepad state (used on Android phones & foldables)
+    FoldState foldState;
+    bool tabletopPreferTouchOverride = false;
+    bool tabletopOverrideSet = false;
+    bool virtualGamepadActive = false;
+    GamepadState virtualGamepadState;
 };
 
 class UiManager {
@@ -83,10 +90,17 @@ public:
     bool init(HWND hwnd, ID3D11Device* device, ID3D11DeviceContext* context);
     bool handleWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 #elif defined(__ANDROID__)
+    struct TouchPointer {
+        int id = -1;
+        float x = 0.0f;
+        float y = 0.0f;
+    };
     bool initAndroid(uint32_t width, uint32_t height, float density);
     void setAndroidViewport(uint32_t width, uint32_t height, float density);
     void feedAndroidTouch(float x, float y, bool down);
+    void setAndroidTouchPointers(const std::vector<TouchPointer>& physicalPointers);
     void feedAndroidGamepadNav(const GamepadState& gp);
+    float androidLogicalScale() const { return androidLogicalScale_; }
 #else
     bool initLinux(SDL_Window* window, void* glContext);
     bool handleSdlEvent(const SDL_Event* event);
@@ -132,6 +146,19 @@ private:
     void renderPerfHud(const AppConfig& config, const UiViewState& viewState);
     void renderInStreamDrawer(AppConfig& config, UiViewState& viewState, const UiCallbacks& callbacks);
     void renderToast(UiViewState& viewState);
+#ifdef __ANDROID__
+    void renderAndroidInStreamOverlays(AppConfig& config, UiViewState& viewState, const UiCallbacks& callbacks);
+    void renderAndroidTouchGamepad(const AppConfig& config,
+                                   UiViewState& viewState,
+                                   const UiCallbacks& callbacks,
+                                   float regionTopY,
+                                   float regionBottomY,
+                                   bool solidBackdrop);
+    void renderFoldableTabletopDeck(AppConfig& config,
+                                    UiViewState& viewState,
+                                    const UiCallbacks& callbacks,
+                                    float deckTopY);
+#endif
 
     bool initialized_ = false;
     bool handheldMode_ = false;
@@ -183,6 +210,14 @@ private:
     float androidDensity_ = 2.625f;
     float androidLogicalScale_ = 2.40f;
     float androidUserScale_ = 1.0f;
+    std::vector<TouchPointer> activeTouchPointers_;
+    int leftStickPointerId_ = -1;
+    int rightStickPointerId_ = -1;
+    float leftStickOriginX_ = 0.0f;
+    float leftStickOriginY_ = 0.0f;
+    float rightStickOriginX_ = 0.0f;
+    float rightStickOriginY_ = 0.0f;
+    uint32_t prevVirtualButtonMask_ = 0;
 #endif
 };
 

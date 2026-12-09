@@ -64,6 +64,12 @@ AndroidNetworkInfo androidProbeNetwork();
 
 // Triggers haptic rumble on active physical controller (or phone vibrator fallback if enabled)
 void androidTriggerRumble(float leftMotor, float rightMotor, float leftTrigger, float rightTrigger);
+// Subtle phone haptic tick for virtual touch gamepad presses
+void androidTriggerHapticTick(bool heavy);
+// Launches Android's native PackageInstaller for a SHA-256-verified staged APK
+bool androidInstallApk(const std::string& apkPath);
+// Acquires/releases Android WIFI_MODE_FULL_LOW_LATENCY lock while actively streaming
+void androidSetStreamingPerfMode(bool active);
 
 #ifdef __ANDROID__
 // Zero-copy SurfaceTexture <-> AMediaCodec bridge:

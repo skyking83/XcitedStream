@@ -227,6 +227,11 @@ AppConfig ConfigManager::load(const std::string& path) {
         cfg.minimizeToTray = j.value("minimizeToTray", cfg.minimizeToTray);
         cfg.showPerfHud = j.value("showPerfHud", cfg.showPerfHud);
         cfg.uiScaleMultiplier = std::clamp(j.value("uiScaleMultiplier", cfg.uiScaleMultiplier), 0.70f, 1.40f);
+        cfg.autoTuneOnStartup = j.value("autoTuneOnStartup", cfg.autoTuneOnStartup);
+        cfg.autoTuneHasRun = j.value("autoTuneHasRun", cfg.autoTuneHasRun);
+        cfg.enableFoldableTabletop = j.value("enableFoldableTabletop", cfg.enableFoldableTabletop);
+        cfg.tabletopPreferCompanionWithGamepad =
+            j.value("tabletopPreferCompanionWithGamepad", cfg.tabletopPreferCompanionWithGamepad);
 
         if (j.contains("video")) {
             auto& v = j["video"];
@@ -277,6 +282,10 @@ AppConfig ConfigManager::load(const std::string& path) {
             cfg.input.enableKbmVirtualGamepad = in.value("enableKbmVirtualGamepad", cfg.input.enableKbmVirtualGamepad);
             cfg.input.enableNativeKbm = in.value("enableNativeKbm", cfg.input.enableNativeKbm);
             cfg.input.mouseSensitivity = in.value("mouseSensitivity", cfg.input.mouseSensitivity);
+            cfg.input.touchControlsMode = static_cast<TouchControlsMode>(
+                std::clamp(in.value("touchControlsMode", static_cast<int>(cfg.input.touchControlsMode)), 0, 2));
+            cfg.input.touchControlsOpacity = std::clamp(in.value("touchControlsOpacity", cfg.input.touchControlsOpacity), 0.20f, 0.90f);
+            cfg.input.touchControlsHaptics = in.value("touchControlsHaptics", cfg.input.touchControlsHaptics);
         }
 
         if (j.contains("hotkeys")) {
@@ -327,6 +336,10 @@ bool ConfigManager::save(const AppConfig& cfg, const std::string& path) {
         j["minimizeToTray"] = cfg.minimizeToTray;
         j["showPerfHud"] = cfg.showPerfHud;
         j["uiScaleMultiplier"] = cfg.uiScaleMultiplier;
+        j["autoTuneOnStartup"] = cfg.autoTuneOnStartup;
+        j["autoTuneHasRun"] = cfg.autoTuneHasRun;
+        j["enableFoldableTabletop"] = cfg.enableFoldableTabletop;
+        j["tabletopPreferCompanionWithGamepad"] = cfg.tabletopPreferCompanionWithGamepad;
 
         j["video"] = {
             {"resolution", static_cast<int>(cfg.video.resolution)},
@@ -374,6 +387,9 @@ bool ConfigManager::save(const AppConfig& cfg, const std::string& path) {
             {"enableKbmVirtualGamepad", cfg.input.enableKbmVirtualGamepad},
             {"enableNativeKbm", cfg.input.enableNativeKbm},
             {"mouseSensitivity", cfg.input.mouseSensitivity},
+            {"touchControlsMode", static_cast<int>(cfg.input.touchControlsMode)},
+            {"touchControlsOpacity", cfg.input.touchControlsOpacity},
+            {"touchControlsHaptics", cfg.input.touchControlsHaptics},
         };
 
         j["hotkeys"] = {

@@ -36,6 +36,9 @@ public:
 
     void notifyVideoFrame(uint32_t videoW, uint32_t videoH);
     void clearFrame();
+    // When > 0 (e.g. Pixel Fold Tabletop mode), restricts Xbox video rendering strictly
+    // to the upper display half [0 .. topHeightPx) above the physical hinge.
+    void setVideoTopHalfHeight(uint32_t topHeightPx) { videoTopHalfPx_ = topHeightPx; }
 
     void renderFrame(const VideoSettings& settings,
                      const std::function<void()>& overlayCallback,
@@ -72,6 +75,7 @@ private:
     bool hasWindowSurface_ = false;
     uint32_t backbufferW_ = 1280;
     uint32_t backbufferH_ = 720;
+    uint32_t videoTopHalfPx_ = 0;
     std::string adapterName_;
 
     uint32_t vao_ = 0;

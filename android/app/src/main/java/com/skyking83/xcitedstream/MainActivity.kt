@@ -17,18 +17,29 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.window.layout.FoldingFeature
+import androidx.window.layout.WindowInfoTracker
+import androidx.window.layout.WindowLayoutInfo
+import kotlinx.coroutines.launch
 
 class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, InputManager.InputDeviceListener {
 
     private lateinit var bridge: NativeBridge
     private lateinit var surfaceView: SurfaceView
     private var inputManager: InputManager? = null
+    private val touchIds = IntArray(10)
+    private val touchXs = FloatArray(10)
+    private val touchYs = FloatArray(10)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         applyImmersiveMode()
+        requestHighRefreshRate()
 
         bridge = NativeBridge(applicationContext)
 
@@ -68,6 +79,17 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, InputManager.I
         inputManager?.registerInputDeviceListener(this, null)
         bridge.nativeOnControllerPresence(hasConnectedGamepad())
 
+        // Live Jetpack WindowManager FoldingFeature observer (Pixel 9 Pro Fold Tabletop / Book / Flat)
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                WindowInfoTracker.getOrCreate(this@MainActivity)
+                    .windowLayoutInfo(this@MainActivity)
+                    .collect { layoutInfo ->
+                        dispatchFoldPosture(layoutInfo)
+                    }
+            }
+        }
+
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (!bridge.nativeOnBackPressed()) {
@@ -80,12 +102,14 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, InputManager.I
     override fun onResume() {
         super.onResume()
         applyImmersiveMode()
+        requestHighRefreshRate()
         bridge.nativeOnControllerPresence(hasConnectedGamepad())
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         applyImmersiveMode()
+        requestHighRefreshRate()
         // Seamless fold/unfold resize on Pixel 9 Pro Fold & other foldables without restarting the stream
         val w = surfaceView.width
         val h = surfaceView.height
@@ -100,6 +124,50 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, InputManager.I
             bridge.nativeShutdown()
         }
         super.onDestroy()
+    }
+
+    private fun requestHighRefreshRate() {
+        try {
+            val disp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                display
+            } else {
+                @Suppress("DEPRECATION")
+                windowManager.defaultDisplay
+            } ?: return
+            val curMode = disp.mode
+            val bestMode = disp.supportedModes
+                .filter { it.physicalWidth == curMode.physicalWidth && it.physicalHeight == curMode.physicalHeight }
+                .maxByOrNull { it.refreshRate }
+            if (bestMode != null && bestMode.modeId != window.attributes.preferredDisplayModeId) {
+                val lp = window.attributes
+                lp.preferredDisplayModeId = bestMode.modeId
+                window.attributes = lp
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun dispatchFoldPosture(layoutInfo: WindowLayoutInfo) {
+        val fold = layoutInfo.displayFeatures.filterIsInstance<FoldingFeature>().firstOrNull()
+        if (fold == null) {
+            bridge.nativeOnFoldPostureChanged(0, 0, 0, 0, 0, false)
+            return
+        }
+        val postureMode = when {
+            fold.state == FoldingFeature.State.HALF_OPENED &&
+                fold.orientation == FoldingFeature.Orientation.HORIZONTAL -> 1 // Tabletop
+            fold.state == FoldingFeature.State.HALF_OPENED &&
+                fold.orientation == FoldingFeature.Orientation.VERTICAL -> 2 // Book
+            else -> 0 // Flat
+        }
+        val loc = IntArray(2)
+        surfaceView.getLocationInWindow(loc)
+        val b = fold.bounds
+        val left = (b.left - loc[0]).coerceAtLeast(0)
+        val top = (b.top - loc[1]).coerceAtLeast(0)
+        val right = (b.right - loc[0]).coerceAtLeast(left)
+        val bottom = (b.bottom - loc[1]).coerceAtLeast(top)
+        bridge.nativeOnFoldPostureChanged(postureMode, left, top, right, bottom, fold.isSeparating)
     }
 
     private fun applyImmersiveMode() {
@@ -143,9 +211,38 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback, InputManager.I
     }
 
     private fun handleSurfaceTouch(event: MotionEvent): Boolean {
-        when (event.actionMasked) {
+        val action = event.actionMasked
+        val actionIndex = event.actionIndex
+
+        // 1. Forward full multi-touch pointer snapshot for virtual Xbox controller
+        var activeCount = 0
+        if (action != MotionEvent.ACTION_CANCEL) {
+            val ptrCount = event.pointerCount.coerceAtMost(touchIds.size)
+            for (i in 0 until ptrCount) {
+                if ((action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP) && i == actionIndex) {
+                    continue
+                }
+                touchIds[activeCount] = event.getPointerId(i)
+                touchXs[activeCount] = event.getX(i)
+                touchYs[activeCount] = event.getY(i)
+                activeCount++
+            }
+        }
+        bridge.nativeOnMultiTouch(touchIds, touchXs, touchYs, activeCount)
+
+        // 2. Forward primary pointer to ImGui menus / drawer / companion deck
+        when (action) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
                 bridge.nativeOnTouch(event.x, event.y, true)
+                return true
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                bridge.nativeOnTouch(event.getX(0), event.getY(0), true)
+                return true
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                val keepIdx = if (actionIndex == 0 && event.pointerCount > 1) 1 else 0
+                bridge.nativeOnTouch(event.getX(keepIdx), event.getY(keepIdx), true)
                 return true
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
